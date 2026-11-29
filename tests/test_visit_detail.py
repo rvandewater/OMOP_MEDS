@@ -167,7 +167,7 @@ def test_visit_detail_segments_become_start_and_end_events(tmp_path: Path, versi
 
     codes = pl.read_parquet(cohort / "metadata" / "codes.parquet")
     described = dict(
-        codes.filter(pl.col("table_name") == "visit_detail")
+        codes.filter(pl.col("tables").list.contains("visit_detail"))
         .select("code", "description")
         .iter_rows()
     )
