@@ -66,6 +66,8 @@ markers = [
 [project.scripts]
 # Profiles an OMOP input and the machine, and recommends settings (read-only).
 omop-meds-precheck = "OMOP_MEDS.precheck:main"
+# Merges a site overlay into the OMOP spec and writes the spec to run.
+omop-meds-spec = "OMOP_MEDS.spec_overlay:main"
 # Deprecated: both run `meds-extract-run spec=OMOP` with the old runner's arguments, until 0.7.0.
 MEDS_extract-OMOP = "OMOP_MEDS.__main__:main"
 OMOP_MEDS = "OMOP_MEDS.__main__:main"

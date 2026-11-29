@@ -15,6 +15,7 @@ def run_omop(
     env: dict[str, str] | None = None,
     check: bool = True,
     timeout: float | None = None,
+    spec: str = "OMOP",
 ) -> subprocess.CompletedProcess:
     """`meds-extract-run spec=OMOP output_dir=OUTPUT_DIR do_download=false input_dir=INPUT_DIR ARGS...`.
 
@@ -23,7 +24,7 @@ def run_omop(
     """
     command = [
         str(SCRIPTS_DIR / "meds-extract-run"),
-        "spec=OMOP",
+        f"spec={spec}",
         f"output_dir={output_dir}",
     ]
     if input_dir is not None:
