@@ -1,0 +1,98 @@
+# Date-only and midnight times
+
+OMOP requires an event's date but not its time: every event table has a required `<x>_date` and an optional
+`<x>_datetime`. For an unknown time of day, the CDM gives two conventions:
+
+- its [general conventions](https://ohdsi.github.io/CommonDataModel/dataModelConventions.html#time-span-of-available-data)
+    fill the time with **00:00:00** ("if time is unknown the default time of 00:00:00 should be chosen");
+- its field-level conventions (e.g. [`condition_occurrence`](https://ohdsi.github.io/CommonDataModel/cdm54.html#condition_occurrence))
+    leave `<x>_datetime` **NULL**.
+
+Exports follow either, or both, often per source system: billing diagnoses and problem lists are date-only, lab
+results are timed to the minute. OMOP_MEDS covers sources that follow either.
+
+## Why it matters
+
+A model that predicts at a given time may only see events that happened before it. An event placed at 00:00 on its
+date sorts before everything else that day, so a diagnosis billed after discharge would be visible to a prediction
+made that morning: a temporal leak.
+
+## Unknown times
+
+A time is **unknown** when its `<x>_datetime` is empty, or exactly 00:00:00 when
+[`midnight_is_unknown_time`](#midnight-times-midnight_is_unknown_time) says so. An event with an unknown time is timed:
+
+| Event                                                                                                                                                             | Unknown time becomes                                                                                                                   |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| point events and results, interval ends, era starts and ends (conditions, drugs, devices, procedures, measurements, observations, specimens, eras), deaths, notes | **23:59:59** on its date: the latest time it can have happened, so it never leaks into the rest of its day                             |
+| starts of the intervals that anchor the others: `visit_occurrence`, `visit_detail`, `observation_period`                                                          | **00:00** on its date, so an admission stays before that day's events: an early anchor gives a prediction less information, never more |
+| `MEDS_BIRTH`                                                                                                                                                      | unchanged: [THEMIS](https://ohdsi.github.io/Themis/missing_birthdatetime.html) sets an unknown birth time to midnight                  |
+
+An observation period from 00:00 on its first date to 23:59:59 on its last holds every event of those days, as the
+CDM requires ("no record can be outside of a valid OBSERVATION_PERIOD"). Events of the same code and value on the
+same date with unknown times become identical rows, which MEDS keeps once.
+
+```yaml
+# event_configs.yaml
+measurement:
+  measurement:
+    # the datetime, else the end of the date
+    time: $measurement_datetime ?? ($measurement_date @ 11:59:59 p.m.)
+visit_occurrence:
+  visit:
+    # an anchoring start: the datetime, else the start of the date
+    time: $visit_start_datetime ?? $visit_start_date
+```
+
+The full rule set is in [Time handling](../reference/time-handling.md).
+
+!!! info "New in 0.7.0 (unreleased)"
+
+    The start-of-day fallback for visit, `visit_detail` and observation-period starts, the end-of-day fallback for
+    eras and observation-period ends, and `midnight_is_unknown_time` came with
+    [PR #60](https://github.com/rvandewater/OMOP_MEDS/pull/60) ([#54](https://github.com/rvandewater/OMOP_MEDS/issues/54)),
+    after the 0.6.0 release. In 0.6.x, every empty `<x>_datetime` fell back to 23:59:59, eras and observation
+    periods were timed at 00:00, and midnights were always kept.
+
+## Midnight times: `midnight_is_unknown_time`
+
+```bash
+meds-extract-run spec=OMOP ... "overrides=['++stage_cfg.midnight_is_unknown_time=auto']"
+```
+
+- **`false`** (default) keeps every midnight, as [meds_etl](https://github.com/Medical-Event-Data-Standard/meds_etl)
+    does. If the source fills unknown times with midnight, those events sort before the rest of their day and can leak
+    into predictions made that day; the run's log says so.
+- **`auto`** decides from the data. A real time is no more likely to be 00:00:00 than another whole hour, but a
+    date-only source (billing, problem lists, histories) puts every row there. So each `<x>_datetime` column is judged
+    per [`<x>_type_concept_id`](https://ohdsi.github.io/Themis/type_concepts.html), the provenance of its rows: its
+    midnights are unknown times when 00:00:00 is at least 5 times as common as the mean of the other 23 whole hours
+    (with one pseudo-count per hour, so a handful of midnights is no evidence). A type concept with fewer than 1,000
+    rows is judged with its whole column. This takes one extra streaming pass over each table's datetime and type
+    columns (batch by batch for batched tables). Every decision is logged and recorded in `metadata/dataset.json`
+    under `omop_meds.midnight_decisions`: the table, column and type concept (null: the whole column), its rows, the
+    share at 00:00:00, the ratio to the other whole hours and the verdict. The thresholds are
+    `MIDNIGHT_EXCESS_RATIO` and `MIN_GROUP_ROWS` in [`OMOP_MEDS.unknown_times`](../api/OMOP_MEDS/unknown_times.md).
+- **`true`** treats every midnight as unknown. A real event at midnight then moves to 23:59:59 the same day.
+
+On Stanford's STARR-OMOP (EHRSHOT, INSPECT), `auto` finds date-only sources (encounter and billing diagnoses,
+billing procedures, histories, medication orders) next to timed ones (lab results, medication administrations) whose
+midnights are as common as other hours. On the public MIMIC-IV OMOP demo it keeps every midnight.
+
+A note whose `note_datetime` is a midnight judged unknown has an unknown time: it is timed at 23:59:59 on its
+`note_date`, and its last edit overrides that only when it is later (see [Notes](notes.md)). The
+[pre-check](precheck.md) profiles a source and recommends a value.
+
+!!! tip "Checking a new export"
+
+    A run with `auto` on a [few persons](index.md#debug-on-a-few-persons-first) shows, in `midnight_decisions`, which
+    columns and type concepts look date-only. `true` fits an export whose every midnight is filled in; `false`
+    reproduces a build made before 0.7.0.
+
+## Related
+
+- [Notes and leakage-safe note times](notes.md): last-edit timestamps.
+- [Differences with meds_etl_omop](../reference/meds-etl-omop.md#prior-art-on-unknown-times): how meds_etl and FEMR
+    handle unknown times.
+- THEMIS conventions on [dates](https://ohdsi.github.io/Themis/tag_dates.html) and
+    [observation periods for EHR data](https://ohdsi.github.io/Themis/obs_periods_for_ehr.html).

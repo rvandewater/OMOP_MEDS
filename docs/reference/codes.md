@@ -1,0 +1,82 @@
+# How codes are built
+
+A MEDS code is a string. OMOP_MEDS builds it from the OMOP concept of each row, so that codes from different OMOP
+sites that use the same [standard concepts](https://ohdsi.github.io/TheBookOfOhdsi/StandardizedVocabularies.html#standardConcepts)
+are the same strings.
+
+## `vocabulary_id//concept_code`
+
+An event's code is `<vocabulary_id>//<concept_code>` of its concept, from the
+[`concept`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept) table:
+
+| OMOP row                     | Concept                          | MEDS code                 |
+| ---------------------------- | -------------------------------- | ------------------------- |
+| a hemoglobin `measurement`   | LOINC 718-7                      | `LOINC//718-7`            |
+| `condition_occurrence` start | SNOMED 44054006, type 2 diabetes | `SNOMED//44054006//start` |
+| `visit_occurrence` start     | Visit IP, inpatient visit        | `Visit//IP//start`        |
+
+- The concept is the standard (mapped) concept, else the source concept, or the other way round with
+    [`prefer_source`](../convert/concepts.md).
+- Tables of intervals give two events, `//start` and `//end`: `visit_occurrence`, `visit_detail`,
+    `condition_occurrence`, `drug_exposure`, `device_exposure`, `observation_period` and the three eras. Point
+    events (`measurement`, `observation`, `procedure_occurrence`, `specimen`, `note`) have no suffix.
+- Codes end in the `concept_code`, never in the `concept_id`, so they can be matched against the vocabulary itself
+    (e.g. by suMEDS). Up to 0.6, drug exposures and eras ended in the `concept_id`.
+- Notes are coded by their note class (`note_class_concept_id`), else their note type.
+
+## `VISIT_DETAIL//` prefix
+
+[`visit_detail`](https://ohdsi.github.io/CommonDataModel/cdm54.html#visit_detail) uses the same Visit concepts as
+`visit_occurrence`, so its codes carry a prefix: a transfer to an inpatient unit is `VISIT_DETAIL//Visit//IP//start`,
+an inpatient admission `Visit//IP//start`. See [Visits](../convert/visits.md#visit_detail-icu-stays-and-transfers).
+
+## Fallbacks: `OMOP_<table>//` and `UNK`
+
+| Situation                                                              | Code                                       | Example                                                                |
+| ---------------------------------------------------------------------- | ------------------------------------------ | ---------------------------------------------------------------------- |
+| no concept at all: every concept column 0 or null                      | `OMOP_<table>//UNK`                        | `OMOP_observation//UNK`, `VISIT_DETAIL//OMOP_visit_detail//UNK//start` |
+| concepts not in the `concept` table, every concept column filled       | `OMOP_<table>//<first column>:<id>[,<id>]` | `OMOP_measurement//measurement_concept_id:60,61`                       |
+| concept not in the `concept` table, the other concept column 0 or null | `OMOP_<table>//UNK`                        |                                                                        |
+
+The fallback code names the table, so codes of different tables never collide, and its column and concept IDs, so
+you can look the concept up later (e.g. in [Athena](https://athena.ohdsi.org)). In `codes.parquet` it keeps its
+`concept_id`, and the [Athena fallback](../convert/code-metadata.md#athena-fallback) can describe it.
+
+Every part of a code is coalesced with `?? 'UNK'` in the [event config](event-config.md): MEDS-Extract ≥ 0.7 drops
+an event whose code has a null part, so without the fallback such events would disappear.
+
+## Person codes
+
+| Code                                             | From                                                                                                                                                                  |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MEDS_BIRTH`                                     | `birth_datetime`, else `year_of_birth`, `month_of_birth`, `day_of_birth` ([MEDS canonical code](https://github.com/Medical-Event-Data-Standard/meds#canonical-codes)) |
+| `MEDS_DEATH`                                     | the [`death`](https://ohdsi.github.io/CommonDataModel/cdm54.html#death) table                                                                                         |
+| `GENDER//Male`, `GENDER//Female`, `GENDER//<id>` | `gender_source_concept_id` (8507 and 8532 named), else `gender_concept_id`; static (no time)                                                                          |
+| `RACE//<race_concept_id>`                        | `person.race_concept_id`; static                                                                                                                                      |
+| `ETHNICITY//<ethnicity_concept_id>`              | `person.ethnicity_concept_id`; static                                                                                                                                 |
+
+Only `RACE//` and `ETHNICITY//` end in a `concept_id`.
+
+!!! note "Gender comes from the source concept"
+
+    The `GENDER//` code is read from `gender_source_concept_id` when the table has that column, which every CDM
+    version does. Exports that leave it 0 get `GENDER//0` for everyone, although their standard `gender_concept_id`
+    is filled; the MIMIC-IV demo is one. Map `GENDER//0` with the `person` table if you need the standard gender.
+
+## Code metadata
+
+`metadata/codes.parquet` lists every code in the data once, with its `occurrence_count` and the OMOP tables it comes
+from (`tables`), and links it to the OMOP concept it was built from (`concept_id`). From the source database's own
+vocabulary tables, each code gets:
+
+- `description`: the `concept_name` in the `concept` table;
+- `parent_codes`: the `vocabulary_id//concept_code` of every concept it "Maps to" in
+    [`concept_relationship`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept_relationship). A standard
+    concept maps to itself, so a code ending in its `concept_id` gets its own vocabulary code (e.g. `LOINC//718-7`),
+    while a code that already is that vocabulary code does not list itself;
+- `vocabulary_id` and `concept_code` of the concept.
+
+The file validates against [`meds.CodeMetadataSchema`](https://github.com/Medical-Event-Data-Standard/meds#the-codemetadataschema-schema).
+Concepts missing from the source's `concept` table keep their `concept_id` but get no description; the
+[Athena fallback](../convert/code-metadata.md#athena-fallback) fills them, and
+[suMEDS](../convert/code-metadata.md#sumeds-enrichment) adds vocabulary ancestors.

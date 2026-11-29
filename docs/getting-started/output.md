@@ -1,0 +1,75 @@
+# Read the output
+
+The output follows the [MEDS 0.4 schemas](https://github.com/Medical-Event-Data-Standard/meds#the-schemas) and its
+[layout on disk](https://github.com/Medical-Event-Data-Standard/meds#organization-on-disk). Everything below can be
+read with [Polars](https://pola.rs/) (installed with OMOP_MEDS).
+
+## `data/`: the events
+
+`data/<split>/<shard>.parquet` holds the events, sorted by subject and time, one shard per
+[split](../convert/splits.md) and up to 10,000 subjects per shard.
+
+```python
+import polars as pl
+
+events = pl.scan_parquet("demo_meds/data/**/*.parquet")
+events.group_by("table_name").len().collect()
+```
+
+| Column                | Type     | Meaning                                                                                                                      |
+| --------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `subject_id`          | int64    | the OMOP `person_id`                                                                                                         |
+| `time`                | datetime | when the event happened; null for static facts (gender, race, ethnicity); see [time handling](../reference/time-handling.md) |
+| `code`                | string   | e.g. `LOINC//718-7`, `Visit//IP//start`; see [how codes are built](../reference/codes.md)                                    |
+| `numeric_value`       | float32  | `value_as_number`, a drug `quantity`, ...                                                                                    |
+| `text_value`          | string   | a text or concept-name value, a note title, a visit's care site                                                              |
+| `unit`                | string   | the unit's concept code, else its source value                                                                               |
+| `visit_occurrence_id` | int64    | the OMOP visit the event belongs to                                                                                          |
+| `link_id`             | int64    | the OMOP `note_id` of a note event, to join it back to its text                                                              |
+| `table_name`          | string   | the OMOP table the event comes from (`person_death` for birth, death and gender)                                             |
+| `source_block`        | string   | the event-config block that made the event, e.g. `observation/observation`                                                   |
+
+`subject_id`, `time`, `code` and `numeric_value` are the MEDS core columns; the others are extension columns, which
+`dataset.json` lists by role.
+
+## `metadata/codes.parquet`: one row per code
+
+Every code in the data, once, with its OMOP concept:
+
+| Column                          | Meaning                                                                                             |
+| ------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `code`                          | the code as in `data/`                                                                              |
+| `description`                   | the concept's `concept_name`                                                                        |
+| `parent_codes`                  | the `vocabulary_id//concept_code` of every concept it "Maps to", then suMEDS's vocabulary ancestors |
+| `concept_id`                    | the OMOP concept the code was built from                                                            |
+| `vocabulary_id`, `concept_code` | the concept's vocabulary and code                                                                   |
+| `occurrence_count`              | how many events have the code                                                                       |
+| `tables`                        | the OMOP tables it comes from                                                                       |
+
+It validates against [`meds.CodeMetadataSchema`](https://github.com/Medical-Event-Data-Standard/meds#the-codemetadataschema-schema).
+How it is filled, and how to fill its gaps, is in [How codes are built](../reference/codes.md#code-metadata) and
+[Athena fallback and suMEDS enrichment](../convert/code-metadata.md).
+
+## `metadata/dataset.json`: what built the dataset
+
+The MEDS [dataset metadata](https://github.com/Medical-Event-Data-Standard/meds#the-datasetmetadataschema-schema)
+(`dataset_name`, `dataset_version`, `meds_version`, `created_at`, the extension columns), with
+`etl_name: OMOP_MEDS`, `etl_version`, and an `omop_meds` block that records the options, input tables, source
+release and library versions of the build. See [Provenance and versioning](../convert/provenance.md).
+
+```bash
+python -c "import json, sys; print(json.dumps(json.load(open(sys.argv[1])), indent=2))" demo_meds/metadata/dataset.json
+```
+
+## `metadata/subject_splits.parquet`
+
+`subject_id` and `split` (`train`, `tuning` or `held_out`; 80/10/10 by default). See
+[Subject splits](../convert/splits.md).
+
+## Logs and run files
+
+`.logs/pipeline.log` is the run's log, next to one `<stage>.done` marker per finished stage.
+`.meds_extract_run/pipeline.yaml` is the pipeline config the run synthesized from the spec, with every value
+inlined. Warnings that matter (a missing table, a failed enrichment) are written to the log, not to the console.
+Each stage's own logs live in its working directory, `<output_dir>/<stage>/.logs`, which a successful run deletes
+unless you [keep the intermediate outputs](../convert/index.md#intermediate-outputs-and-resuming).

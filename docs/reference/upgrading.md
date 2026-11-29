@@ -1,0 +1,61 @@
+# Upgrading
+
+## From the `OMOP_MEDS` runner
+
+The `OMOP_MEDS` and `MEDS_extract-OMOP` commands are deprecated and will be removed in 0.7.0. They now run
+`meds-extract-run spec=OMOP` (and print the command), translating the arguments below. Their output stays in
+`$ROOT_OUTPUT_DIR/MEDS_cohort`; the pre-MEDS tables move from `$ROOT_OUTPUT_DIR/pre_MEDS` to
+`$ROOT_OUTPUT_DIR/MEDS_cohort/omop_pre_meds`, and are deleted after a successful run unless
+`do_cleanup_intermediates=False`.
+
+| `OMOP_MEDS` runner                                                                | `meds-extract-run spec=OMOP`                                                                          |
+| --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `raw_input_dir=RAW root_output_dir=ROOT`                                          | `output_dir=ROOT/MEDS_cohort do_download=false input_dir=RAW`                                         |
+| `do_download=True do_demo=True`                                                   | `dataset_key=demo` (data in `download_dest_dir=`)                                                     |
+| `DATASET_NAME=...` (environment)                                                  | `"overrides=['etl_metadata.dataset_name=...']"`                                                       |
+| `RAW_DATASET_VERSION=...` (environment)                                           | `dataset_version=...`                                                                                 |
+| `++prefer_source=True`, `++limit_subjects=50`, `athena_csv_dir=...`, `pre_meds_*` | `"overrides=['++stage_cfg.prefer_source=true']"`, ...                                                 |
+| `do_enrich=False`                                                                 | `'skip_stages=[sumeds_enrich]'`                                                                       |
+| `'sumeds_args=[--strict]'`, `'sumeds_args=[--offline]'`                           | `"overrides=['++stage_cfg.strict=true']"`, `...offline=true`                                          |
+| `N_WORKERS=8` (environment)                                                       | `stage_runner_fp=runner.yaml` (see [Parallel workers](../convert/large-datasets.md#parallel-workers)) |
+| `N_SUBJECTS_PER_SHARD=100000` (environment)                                       | `"overrides=['++stage_cfg.n_subjects_per_shard=100000']"`                                             |
+| `do_overwrite=True`                                                               | a new `output_dir`                                                                                    |
+| `do_cleanup_intermediates=False` (now the default is to clean up)                 | `"overrides=['cleanup_intermediates=false']"`                                                         |
+
+`OMOP_VERSION` is read as before. The recorded `dataset_version` no longer ends in `:OMOP_<version>`. The
+translation is `OMOP_MEDS.__main__.translate` (see the [API reference](../api/OMOP_MEDS/cli.md)).
+
+## From a single pre-MEDS config
+
+`configs/pre_MEDS_minimal.yaml`, with its `5.3:` / `5.4:` blocks, and the unused `configs/pre_MEDS.yaml` were
+replaced by one file per version. If you changed `pre_MEDS_minimal.yaml`, copy each table block into
+`omop_<version>.yaml` without the version level, and the top-level settings into `common.yaml`. In Python,
+`OMOP_MEDS.PRE_MEDS_CFG` became `OMOP_MEDS.omop_versions.pre_meds_config_path(version)`, and `OMOP_MEDS.premeds_cfg`
+now holds only the shared settings.
+
+The table lists in `configs/OMOP.yaml` (`OMOP_MEDS.OMOP_CFG`, `OMOP_MEDS.omop_cfg`) were replaced by the schemas'
+`get_table_names()`, and `OMOP_MEDS.omop_versions.OMOPSchemaV55` by `omop_schema.schema.v5_5.OMOPSchemaV55`.
+
+The OMOP 5.4 `visit_occurrence` and `visit_detail` blocks asked for `admitted_source_value` and
+`admitted_source_concept_id` instead of the CDM 5.4 `admitted_from_source_value` and `admitted_from_concept_id`, so
+pre-MEDS output from OMOP 5.4 data lacked them. They are now kept; no event reads them, so the MEDS events are
+unchanged.
+
+## From MEDS-Extract 0.6
+
+MEDS-Extract 0.7 changed the pipeline and event (MESSY) config formats. The configs shipped here are already ported,
+and the output events are unchanged on the demo and Synthea test datasets. If you maintain a modified
+`event_configs.yaml` or `ETL.yaml`, port it the same way:
+
+- `subject_id_col: person_id` becomes `_defaults: {subject_id: $person_id}`.
+- In `ETL.yaml`, `event_conversion_config_fp` becomes `MESSY_config_fp`, `shard_events` becomes
+    `convert_to_parquet`, and `extract_code_metadata` must come before `merge_to_MEDS_cohort`.
+- Pre-MEDS tables written in several batches (large `measurement` / `observation` / `note` tables) are now a
+    `pre_MEDS/<table>/` directory of parts instead of `pre_MEDS/<table>.parquet/`, the layout MEDS-Extract 0.7+ reads.
+    Older pre-MEDS output in the old layout is renamed automatically when the ETL resumes.
+- A null component in an f-string code now drops the event instead of rendering as `UNK`. Coalesce every component
+    to keep the old behaviour, e.g. `code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}"`.
+    Dropped rows are counted only in the stage logs under `$MEDS_DIR/convert_to_MEDS_events/.logs`.
+- The first MEDS-Extract stage, `convert_to_parquet`, replaced `shard_events`, whose `row_chunksize` /
+    `infer_schema_length` settings no longer exist; per-stage memory is bounded by the number of subjects per shard
+    instead.
