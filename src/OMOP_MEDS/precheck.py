@@ -1,0 +1,385 @@
+"""`omop-meds-precheck`: profile an OMOP input and the machine, and recommend settings for a conversion (#63).
+
+It is read-only: nothing is written into the input (the demo's `2b_` view and the midnight profile go to a
+temporary directory). Its report is aggregate-only: counts, shares, column and table names, and the names of
+type concepts; never a value of a data table, nor a path.
+
+Hardware changes only performance settings (`POLARS_MAX_THREADS`, batching), never what is in the output; the
+data-driven settings are deterministic for the data. The recommendations are advice: nothing is applied.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import gzip
+import json
+import logging
+import os
+import shutil
+import tempfile
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+from omegaconf import OmegaConf
+from omop_schema.scan import table_name_from_path
+from pyarrow import parquet as pq
+
+from .omop_versions import (
+    SUPPORTED_OMOP_VERSIONS,
+    get_schema_loader,
+    load_pre_meds_tables,
+    normalize_omop_version,
+)
+from .pre_meds import decide_unknown_midnights, find_omop_root, unprefixed_view
+from .pre_meds_data_loader import ShardedTableDataLoader, load_raw_file
+from .pre_meds_utils import get_table_path
+from .stages import PRE_MEDS_DEFAULTS, VOCABULARY_TABLES, _first_row
+from .unknown_times import describe, read_decisions
+
+#: Bytes of intermediates per row of the converted tables: converting INSPECT (about 245M events) needed about
+#: 12 GB of intermediates. A rough scale for the disk check, not a bound.
+BYTES_PER_ROW = 12e9 / 245e6
+#: RAM per Polars thread: INSPECT converted well within 24 GB with POLARS_MAX_THREADS=4, the one data point.
+RAM_PER_THREAD = 24 * 2**30 // 4
+#: Below this RAM, the batching defaults (`PRE_MEDS_DEFAULTS`) are scaled down in proportion.
+KNOWN_GOOD_RAM = 24 * 2**30
+#: Tables whose rows tell whether the source fills them (care sites, visit specialties, notes).
+POPULATED_TABLES = ("care_site", "visit_detail", "note", "provider")
+DATA_SUFFIXES = (".parquet", ".csv", ".csv.gz")
+
+
+def _data_files(fp: Path) -> list[Path]:
+    """The files `scan_table` reads of a table: its CSV files, else its Parquet files."""
+    files = sorted(p for p in fp.rglob("*") if p.is_file()) if fp.is_dir() else [fp]
+    files = [p for p in files if p.name.lower().endswith(DATA_SUFFIXES)]
+    return [p for p in files if not p.name.lower().endswith(".parquet")] or files
+
+
+def _columns_and_rows(files: list[Path]) -> tuple[list[str], int | None]:
+    """The column names as written (union over shards), and the rows from Parquet footers (None for CSV)."""
+    names: dict[str, None] = {}
+    rows: int | None = 0
+    for fp in files:
+        if fp.name.lower().endswith(".parquet"):
+            meta = pq.ParquetFile(fp).metadata
+            names.update(dict.fromkeys(meta.schema.names))
+            rows += meta.num_rows
+        else:
+            opener = gzip.open if fp.name.lower().endswith(".gz") else open
+            with opener(fp, "rt", encoding="utf-8-sig", newline="") as f:
+                names.update(dict.fromkeys(next(csv.reader(f), [])))
+            rows = None
+    return list(names), rows
+
+
+def inventory(root: Path) -> dict[str, dict[str, Any]]:
+    """Per table (file or shard directory) in `root`: format, files, bytes, raw column names and Parquet rows."""
+    tables = {}
+    for entry in sorted(root.iterdir()):
+        files = _data_files(entry)
+        if not files:
+            continue
+        formats = sorted({f.name.lower().split(".", 1)[1] for f in files})
+        columns, rows = _columns_and_rows(files)
+        tables[table_name_from_path(entry)] = {
+            "format": "/".join(formats) + (" shards" if entry.is_dir() else ""),
+            "files": len(files),
+            "bytes": sum(f.stat().st_size for f in files),
+            "rows": rows,
+            "columns": columns,
+        }
+    return tables
+
+
+def fitting_versions(table: str, columns: set[str]) -> list[str] | None:
+    """The OMOP versions whose `table` has every column of `columns` that any version's `table` has; None for
+    a table no version has.
+
+    Examples:
+        >>> fitting_versions("visit_detail", {"visit_detail_id", "admitting_source_concept_id"})
+        ['5.3']
+        >>> fitting_versions("visit_occurrence", {"admitted_from_concept_id"}), fitting_versions("x", set())
+        (['5.4', '5.5'], None)
+    """
+    schemas = {v: get_schema_loader(v) for v in SUPPORTED_OMOP_VERSIONS}
+    per_version = {
+        v: set(s.get_polars_schema(table))
+        for v, s in schemas.items()
+        if table in s.get_table_names()
+    }
+    if not per_version:
+        return None
+    cdm = columns & set().union(*per_version.values())
+    return [v for v, cols in per_version.items() if cdm <= cols]
+
+
+def choose_version(fits: dict[str, list[str]], hint: str | None) -> str:
+    """The version most tables fit; of a tie, `hint` (the `cdm_source` version), else the lowest.
+
+    Examples:
+        >>> choose_version({"visit_occurrence": ["5.4", "5.5"], "person": ["5.3", "5.4", "5.5"]}, None)
+        '5.4'
+        >>> choose_version({"visit_occurrence": ["5.4", "5.5"], "visit_detail": ["5.3"]}, "5.5")
+        '5.5'
+    """
+    counts = Counter(v for vs in fits.values() for v in vs)
+    order = list(SUPPORTED_OMOP_VERSIONS)
+    return max(order, key=lambda v: (counts[v], v == hint, -order.index(v)))
+
+
+def table_checks(fp: Path, schema: Any, pair: list[str]) -> dict[str, Any]:
+    """One streaming aggregate: the rows, and the share of concept 0 or null in the standard and source concept
+    columns `pair` (what `prefer_source` chooses between)."""
+    lf = load_raw_file(fp, schema)
+    present = [c for c in pair if c in lf.collect_schema().names()]
+    row = (
+        lf.select(
+            pl.len().alias("rows"),
+            *((pl.col(c).fill_null(0) == 0).mean().alias(c) for c in present),
+        )
+        .collect(engine="streaming")
+        .row(0, named=True)
+    )
+    shares = {c: round(row[c], 4) for c in present if row["rows"]}
+    return {"rows": row["rows"]} | ({"zero_or_null_concepts": shares} if shares else {})
+
+
+def midnight_decisions(
+    root: Path, schema: Any, tables: list[str], tmp: Path
+) -> list[dict]:
+    """The decisions `midnight_is_unknown_time: auto` takes, from the run's own code (`decide_unknown_midnights`)
+    with the default batching; its decision file goes to `tmp`."""
+    loader = ShardedTableDataLoader(
+        schema,
+        chunked_tables=PRE_MEDS_DEFAULTS["pre_meds_chunked_tables"],
+        batching_row_threshold=PRE_MEDS_DEFAULTS["pre_meds_batching_row_threshold"],
+        batch_mode=PRE_MEDS_DEFAULTS["pre_meds_batch_mode"],
+        batch_size_shards=PRE_MEDS_DEFAULTS["pre_meds_batch_size_shards"],
+        batch_input_rows=PRE_MEDS_DEFAULTS["pre_meds_batch_input_rows"],
+    )
+    fps = [get_table_path(root, t) for t in tables]
+    decide_unknown_midnights(root, tmp, [fp for fp in fps if fp], loader)
+    return read_decisions(tmp) or []
+
+
+def recommend_midnights(decisions: list[dict]) -> dict[str, Any]:
+    """`midnight_is_unknown_time` for the data, from the `auto` decisions of the columns and type concepts that
+    have midnights: `true` when all of them fill unknown times with midnight, `false` when none does, and
+    `auto` when they differ.
+
+    Examples:
+        >>> d = {"table": "x", "column": "x_datetime", "type_concept_id": None, "rows": 10}
+        >>> filled = d | {"midnight_share": 1.0, "midnight_vs_other_hours": 9.0, "unknown": True}
+        >>> timed = d | {"midnight_share": 0.04, "midnight_vs_other_hours": 1.0, "unknown": False}
+        >>> no_midnights = d | {"midnight_share": 0.0, "midnight_vs_other_hours": 0.0, "unknown": False}
+        >>> [recommend_midnights(ds)["value"] for ds in ([filled, no_midnights], [timed], [filled, timed])]
+        ['true', 'false', 'auto']
+    """
+    judged = [d for d in decisions if d["midnight_share"] > 0]
+    unknown = [describe(d) for d in judged if d["unknown"]]
+    kept = [describe(d) for d in judged if not d["unknown"]]
+    value = "auto" if unknown and kept else "true" if unknown else "false"
+    reason = {
+        "true": "every column and type concept with midnights fills unknown times with them",
+        "false": "no column or type concept has more midnights than real times would give",
+        "auto": "some columns or type concepts fill unknown times with midnight, others do not",
+    }[value]
+    return {"value": value, "reason": reason, "unknown": unknown, "kept": kept}
+
+
+def machine(output_dir: Path | None) -> dict[str, Any]:
+    """CPUs and RAM (the SLURM allocation when inside a job), and free disk at `output_dir`."""
+    env = os.environ
+    if env.get("SLURM_CPUS_PER_TASK", "").isdigit():
+        cpus, cpu_source = int(env["SLURM_CPUS_PER_TASK"]), "SLURM_CPUS_PER_TASK"
+    elif hasattr(os, "sched_getaffinity"):
+        cpus, cpu_source = len(os.sched_getaffinity(0)), "CPU affinity"
+    else:
+        cpus, cpu_source = os.cpu_count() or 1, "os.cpu_count"
+    # SLURM gives memory in megabytes.
+    if env.get("SLURM_MEM_PER_NODE", "").isdigit():
+        ram, ram_source = int(env["SLURM_MEM_PER_NODE"]) * 2**20, "SLURM_MEM_PER_NODE"
+    elif env.get("SLURM_MEM_PER_CPU", "").isdigit():
+        ram = int(env["SLURM_MEM_PER_CPU"]) * 2**20 * cpus
+        ram_source = "SLURM_MEM_PER_CPU"
+    else:
+        ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        ram_source = "physical memory"
+    info = {
+        "cpus": cpus,
+        "cpu_source": cpu_source,
+        "ram_bytes": ram,
+        "ram_source": ram_source,
+    }
+    if output_dir is not None:
+        existing = next(p for p in (output_dir, *output_dir.parents) if p.exists())
+        info["output_free_bytes"] = shutil.disk_usage(existing).free
+    return info
+
+
+def recommend(report: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """The `meds-extract-run` overrides and environment to use, and warnings."""
+    hw = report["machine"]
+    overrides = [
+        f"++stage_cfg.omop_version={report['omop_version']['chosen']}",
+        f"++stage_cfg.midnight_is_unknown_time={report['midnights']['value']}",
+    ]
+    warnings = list(report["warnings"])
+    # Performance only. Threads: as many as the CPUs and the RAM per thread of the one known-good run allow.
+    threads = max(1, min(hw["cpus"], hw["ram_bytes"] // RAM_PER_THREAD))
+    if hw["ram_bytes"] < KNOWN_GOOD_RAM:
+        # Less RAM than the known-good run: batch the large tables in proportionally smaller batches.
+        rows = PRE_MEDS_DEFAULTS["pre_meds_batch_input_rows"]
+        scaled = max(10**6, rows * hw["ram_bytes"] // KNOWN_GOOD_RAM // 10**6 * 10**6)
+        overrides += [
+            f"++stage_cfg.pre_meds_batching_row_threshold={scaled}",
+            f"++stage_cfg.pre_meds_batch_input_rows={scaled}",
+        ]
+    needed = report.get("intermediate_bytes_estimate")
+    free = hw.get("output_free_bytes")
+    if needed and free is not None and free < needed:
+        warnings.append(
+            f"Only {free / 2**30:.1f} GiB free at the output dir; the conversion may need "
+            f"about {needed / 2**30:.1f} GiB of intermediates."
+        )
+    return {"env": {"POLARS_MAX_THREADS": threads}, "overrides": overrides}, warnings
+
+
+def precheck(
+    input_dir: Path, output_dir: Path | None = None, omop_version: str | None = None
+) -> dict[str, Any]:
+    """The pre-check report of the OMOP tables in `input_dir` (see the module docstring)."""
+    found = find_omop_root(input_dir)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = unprefixed_view(found, Path(tmp) / "view")
+        tables = inventory(root)
+        warnings = []
+        fits = {
+            t: fs
+            for t, info in tables.items()
+            if (fs := fitting_versions(t, {c.lower() for c in info["columns"]}))
+            is not None
+        }
+        unrecognised = sorted(tables.keys() - fits.keys())
+        if unrecognised:
+            warnings.append(f"Files that are no OMOP CDM table: {unrecognised}")
+        source = _first_row(
+            get_table_path(root, "cdm_source"), get_schema_loader("5.4"), "cdm_source"
+        )
+        try:
+            hint = normalize_omop_version(source.get("cdm_version", "").lstrip("vV"))
+        except ValueError:
+            hint = None
+        chosen = normalize_omop_version(omop_version or choose_version(fits, hint))
+        misfits = sorted(t for t, vs in fits.items() if chosen not in vs)
+        if misfits:
+            warnings.append(
+                f"Tables whose columns do not fit OMOP {chosen}: "
+                + ", ".join(f"{t} (fits {fits[t] or 'none'})" for t in misfits)
+            )
+        schema = get_schema_loader(chosen)
+        for t, info in tables.items():
+            cdm = (
+                set(schema.get_polars_schema(t))
+                if t in schema.get_table_names()
+                else None
+            )
+            info["upper_case_headers"] = any(c != c.lower() for c in info["columns"])
+            if cdm is not None:
+                info["non_cdm_columns"] = [
+                    c for c in info["columns"] if c.lower() not in cdm
+                ]
+            del info["columns"]
+        pre_meds = load_pre_meds_tables(chosen)
+        converted = sorted(tables.keys() & {*pre_meds, "death"})
+        for t in sorted({*converted, *POPULATED_TABLES} & tables.keys()):
+            ref = list(pre_meds[t].reference_cols) if t in pre_meds else []
+            pair = (
+                ref if len(ref) == 2 and ref[1].endswith("_source_concept_id") else []
+            )
+            try:
+                tables[t] |= table_checks(get_table_path(root, t), schema, pair)
+            except (pl.exceptions.PolarsError, OSError, ValueError) as e:
+                # The type only: a message may quote a value.
+                warnings.append(
+                    f"{t} could not be read ({type(e).__name__}); a run would fail on it too."
+                )
+        decisions = midnight_decisions(root, schema, converted, Path(tmp))
+        missing_vocab = [t for t in VOCABULARY_TABLES if t not in tables]
+        if missing_vocab:
+            warnings.append(
+                f"Missing vocabulary tables {missing_vocab}: see the README."
+            )
+        rows = [tables[t]["rows"] for t in converted]
+        report = {
+            "omop_version": {
+                "chosen": chosen,
+                "given": omop_version,
+                "cdm_source": source.get("cdm_version"),
+                "fitting_versions": {t: fits[t] for t in sorted(fits)},
+            },
+            "prefixed_file_names": root != found,
+            "tables": tables,
+            "converted_tables": converted,
+            "populated": {
+                t: bool(tables.get(t, {}).get("rows")) for t in POPULATED_TABLES
+            },
+            "midnight_decisions": decisions,
+            "midnights": recommend_midnights(decisions),
+            "intermediate_bytes_estimate": (
+                int(sum(rows) * BYTES_PER_ROW) if None not in rows else None
+            ),
+            "machine": machine(output_dir),
+            "warnings": warnings,
+        }
+    report["recommended"], report["warnings"] = recommend(report)
+    return report
+
+
+def format_report(
+    report: dict[str, Any], input_dir: Path, output_dir: Path | None
+) -> str:
+    """The report as YAML (the midnight decisions as sentences), and the recommended settings as a command."""
+    shown = {
+        k: v for k, v in report.items() if k not in ("midnight_decisions", "warnings")
+    }
+    rec = report["recommended"]
+    env = " ".join(f"{k}={v}" for k, v in rec["env"].items())
+    overrides = ",".join(f"'{o}'" for o in rec["overrides"])
+    return "\n".join(
+        [
+            OmegaConf.to_yaml(shown).rstrip(),
+            *(f"WARNING: {w}" for w in report["warnings"]),
+            f"{env} meds-extract-run spec=OMOP output_dir={output_dir or '$MEDS_DIR'} "
+            f'do_download=false input_dir={input_dir} "overrides=[{overrides}]"',
+        ]
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        prog="omop-meds-precheck",
+        description="Profile an OMOP input and this machine, and recommend OMOP_MEDS settings. "
+        "Read-only; prints aggregates only.",
+    )
+    parser.add_argument("--input-dir", type=Path, required=True, help="the OMOP tables")
+    parser.add_argument(
+        "--output-dir", type=Path, help="planned output, for the disk check"
+    )
+    parser.add_argument(
+        "--omop-version", help="the CDM version, if known (else guessed)"
+    )
+    parser.add_argument("--json", type=Path, help="also write the report as JSON here")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
+    report = precheck(args.input_dir, args.output_dir, args.omop_version)
+    if args.json:
+        args.json.write_text(json.dumps(report, indent=2))
+    print(format_report(report, args.input_dir, args.output_dir))
+
+
+if __name__ == "__main__":
+    main()
