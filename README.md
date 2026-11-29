@@ -446,8 +446,8 @@ be functional. We also include a small sample of synthetic (LLM-generated) data 
 
 ## Code metadata (`codes.parquet`)
 
-`metadata/codes.parquet` lists every code in the data, once per OMOP table it comes from (`table_name`,
-`occurrence_count`), and links it to the OMOP concept it was built from (`concept_id`). Codes from tables
+`metadata/codes.parquet` lists every code in the data once, with its `occurrence_count` and the OMOP tables it
+comes from (`tables`), and links it to the OMOP concept it was built from (`concept_id`). Codes from tables
 with a concept column end in the concept's `concept_code`, e.g. `LOINC//718-7` (notes are coded by their note
 class, falling back to the note type); only `RACE//` and `ETHNICITY//` end in a `concept_id`. A concept missing
 from the `concept` table gives a code starting with `OMOP_<table>//`, which names its column and `concept_id`, and
