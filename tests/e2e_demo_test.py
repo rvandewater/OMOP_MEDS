@@ -43,9 +43,13 @@ def _stage_local_demo_omop(raw_input_dir: Path) -> Path:
 # Expected output over tests/demo_resources, identical under MEDS-Extract 0.6.2 and 0.8.0.
 DEMO_N_EVENTS = 33_160
 DEMO_N_SUBJECTS = 100
-# Observations without a mapped concept name. MEDS-Extract >= 0.7 drops rows whose code has a null component
-# unless the event config coalesces it, which these events need to survive.
-DEMO_N_UNK_OBSERVATIONS = 1_282
+# Observations whose concepts are missing from the demo's concept table keep their ids in a fallback code
+# (`OMOP_observation//observation_concept_id:<id>,<id>`); most have source concept 0, and were coded
+# `OMOP_observation//UNK` before #69. No demo observation lacks a concept, so none is `UNK`.
+DEMO_N_UNK_OBSERVATIONS = 0
+DEMO_N_FALLBACK_OBSERVATIONS = 2_164
+DEMO_N_FALLBACK_OBSERVATIONS_SOURCE_0 = 1_282
+FALLBACK_OBSERVATION = "OMOP_observation//observation_concept_id:"
 # The demo's standard gender_concept_id: 57 x 8507 (MALE) and 43 x 8532 (FEMALE); its gender_source_concept_id is
 # 0 for every person and must not become the code (GENDER//0).
 DEMO_GENDER_COUNTS = {"GENDER//Male": 57, "GENDER//Female": 43}
@@ -171,6 +175,12 @@ def test_local_e2e_demo_events(local_demo_events: pl.DataFrame):
         events.filter(pl.col("code") == "OMOP_observation//UNK").height
         == DEMO_N_UNK_OBSERVATIONS
     )
+    fallback = events.filter(pl.col("code").str.starts_with(FALLBACK_OBSERVATION))
+    source_0 = fallback.filter(pl.col("code").str.ends_with(",0")).height
+    assert (fallback.height, source_0) == (
+        DEMO_N_FALLBACK_OBSERVATIONS,
+        DEMO_N_FALLBACK_OBSERVATIONS_SOURCE_0,
+    )
     gender_events = events.filter(pl.col("code").str.starts_with("GENDER//"))
     assert dict(gender_events["code"].value_counts().iter_rows()) == DEMO_GENDER_COUNTS
     assert gender_events["subject_id"].n_unique() == DEMO_N_SUBJECTS
@@ -183,6 +193,12 @@ def test_local_e2e_demo_codes_metadata_covers_every_code(
 
     assert set(codes["code"]) == set(local_demo_events["code"])
     assert codes.height == codes["code"].n_unique()
+    # A fallback code still links to the concept it names (#69).
+    fallback = codes.filter(pl.col("code").str.starts_with(FALLBACK_OBSERVATION))
+    assert fallback.height > 0
+    assert fallback["concept_id"].null_count() == 0
+    named = fallback["code"].str.extract(r":(\d+),").cast(pl.Int64)
+    assert (named == fallback["concept_id"]).all()
 
 
 def test_local_e2e_demo_codes_metadata_is_valid_and_described(local_demo_cohort: Path):

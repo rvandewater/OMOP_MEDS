@@ -32,15 +32,23 @@ an inpatient admission `Visit//IP//start`. See [Visits](../convert/visits.md#vis
 
 ## Fallbacks: `OMOP_<table>//` and `UNK`
 
-| Situation                                                              | Code                                       | Example                                                                |
-| ---------------------------------------------------------------------- | ------------------------------------------ | ---------------------------------------------------------------------- |
-| no concept at all: every concept column 0 or null                      | `OMOP_<table>//UNK`                        | `OMOP_observation//UNK`, `VISIT_DETAIL//OMOP_visit_detail//UNK//start` |
-| concepts not in the `concept` table, every concept column filled       | `OMOP_<table>//<first column>:<id>[,<id>]` | `OMOP_measurement//measurement_concept_id:60,61`                       |
-| concept not in the `concept` table, the other concept column 0 or null | `OMOP_<table>//UNK`                        |                                                                        |
+| Situation                                            | Code                                       | Example                                                                                                   |
+| ---------------------------------------------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| no concept at all: every concept column 0 or null    | `OMOP_<table>//UNK`                        | `OMOP_observation//UNK`, `VISIT_DETAIL//OMOP_visit_detail//UNK//start`                                    |
+| some concept IDs filled, none in the `concept` table | `OMOP_<table>//<first column>:<id>[,<id>]` | `OMOP_measurement//measurement_concept_id:60,61`, `OMOP_measurement//measurement_concept_id:2000000001,0` |
 
 The fallback code names the table, so codes of different tables never collide, and its column and concept IDs, so
-you can look the concept up later (e.g. in [Athena](https://athena.ohdsi.org)). In `codes.parquet` it keeps its
-`concept_id`, and the [Athena fallback](../convert/code-metadata.md#athena-fallback) can describe it.
+you can look the concept up later (e.g. in [Athena](https://athena.ohdsi.org)). It lists the IDs of all concept
+columns in order, mapped before source, and writes an empty (null) column as `0`. The code is the same with
+[`prefer_source`](../convert/concepts.md). In `codes.parquet` it keeps its `concept_id`, the first one that is not
+0, and the [Athena fallback](../convert/code-metadata.md#athena-fallback) can describe it.
+
+!!! note "Before 0.7.0 a missing concept could become `UNK`"
+
+    A concept missing from the `concept` table was coded `OMOP_<table>//UNK` when the other concept column was 0 or
+    null, so its ID was lost and all such rows shared one code. With `prefer_source=true` the fallback code listed
+    only the first column. Both now give `OMOP_<table>//<first column>:<id>,<id>`
+    ([#69](https://github.com/rvandewater/OMOP_MEDS/issues/69)).
 
 Every part of a code is coalesced with `?? 'UNK'` in the [event config](event-config.md): MEDS-Extract ≥ 0.7 drops
 an event whose code has a null part, so without the fallback such events would disappear.

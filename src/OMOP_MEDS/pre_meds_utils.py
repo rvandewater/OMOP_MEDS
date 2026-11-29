@@ -816,9 +816,11 @@ def determine_concept_id(
     Returns:
         pl.LazyFrame: A new DataFrame with the determined concept ID and vocabulary ID
         added as `preferred_concept_name` and `preferred_vocabulary_name` columns, and the OMOP
-        `concept_id` that `preferred_concept_name` stands for as `preferred_concept_id` (the first
-        original column when neither concept is in the concept table), so the code metadata can be
-        joined on the concept rather than on the code string.
+        `concept_id` that `preferred_concept_name` stands for as `preferred_concept_id`, so the code
+        metadata can be joined on the concept rather than on the code string. When neither concept is in
+        the concept table, `preferred_concept_name` is `<first column>:<id>[,<id>]`, with 0 for an empty
+        column, and `preferred_concept_id` the first original id that is not empty; only a row without
+        any concept gets none.
 
     Example:
         >>> df = pl.LazyFrame({"mapped_concept_col": [1, None], "source_concept_col": [None, 2]})
@@ -831,7 +833,26 @@ def determine_concept_id(
         ...     source_vocab_col="source_vocab_col",
         ...     prefer_source=True
         ... )
+
+        Concepts missing from the concept table keep their ids, also when the other one is 0 (null here):
+
+        >>> df = pl.LazyFrame(
+        ...     {"m_id": [2000000001, None, None], "s_id": [None, 98, None], "code": [None] * 3,
+        ...      "vocab": [None] * 3, "s_code": [None] * 3, "s_vocab": [None] * 3},
+        ...     schema_overrides={"m_id": pl.Int64, "s_id": pl.Int64, "code": pl.String, "s_code": pl.String},
+        ... )
+        >>> determine_concept_id(df, ["m_id", "s_id"], "code", "vocab", "s_code", "s_vocab").select(
+        ...     "preferred_concept_name", "preferred_concept_id").collect().rows()
+        [('m_id:2000000001,0', 2000000001), ('m_id:0,98', 98), (None, None)]
     """
+    # Neither concept is in the concept table: name the columns' ids, so the concept can be looked up later.
+    # `join_concept` turned concept 0 into null; render it as 0 again, as `concat_str` would drop the whole
+    # code for one null id and the row would become `UNK` (#69). Only a row without any concept is `UNK`.
+    original_ids = pl.col(original_concept_id_cols)
+    fallback_code = pl.when(pl.any_horizontal(original_ids.is_not_null())).then(
+        pl.lit(f"{original_concept_id_cols[0]}:")
+        + pl.concat_str(original_ids.cast(pl.String).fill_null("0"), separator=",")
+    )
     if prefer_source:
         vocab_id = (
             pl.when(
@@ -851,24 +872,8 @@ def determine_concept_id(
             )
         )
 
-        concept_id = (
-            pl.when(pl.col(source_concept_col).is_not_null())
-            .then(pl.col(source_concept_col))
-            .otherwise(
-                pl.when(pl.col(mapped_concept_col).is_not_null())
-                .then(pl.col(mapped_concept_col))
-                .otherwise(
-                    pl.when(pl.col(original_concept_id_cols[0]).is_not_null())
-                    .then(
-                        original_concept_id_cols[0]
-                        + ":"
-                        + pl.concat_str(original_concept_id_cols[0], separator=",")
-                    )
-                    .otherwise(
-                        pl.lit(None)
-                    )  # Default to None if no valid concept_id is found
-                )
-            )
+        concept_id = pl.coalesce(
+            pl.col(source_concept_col), pl.col(mapped_concept_col), fallback_code
         )
     else:
         vocab_id = (
@@ -889,40 +894,11 @@ def determine_concept_id(
             )
         )
 
-        concept_id = (
-            pl.when(pl.col(mapped_concept_col).is_not_null())
-            .then(pl.col(mapped_concept_col))
-            .otherwise(
-                pl.when(pl.col(source_concept_col).is_not_null())
-                .then(pl.col(source_concept_col))
-                .otherwise(
-                    pl.when(pl.col(original_concept_id_cols[0]).is_not_null())
-                    .then(
-                        pl.concat_str(
-                            [
-                                original_concept_id_cols[0]
-                                + ":"
-                                + pl.concat_str(original_concept_id_cols, separator=",")
-                            ]
-                        )
-                    )
-                    # .then("".join([f"{col} = {pl.col(col)}" for col in original_concept_id_cols]))
-                    # .then(pl.when(len(list(original_concept_id_cols))> 1 &
-                    # pl.col(original_concept_id_cols[1])
-                    # .is_not_null())
-                    #     .then(original_concept_id_cols[0] +":" +
-                    #           pl.concat_str(original_concept_id_cols, separator=f",
-                    #           {original_concept_id_cols[1]}"))
-                    #     .otherwise(original_concept_id_cols[0] + pl.concat_str(original_concept_id_cols,
-                    #     separator=",")))
-                    .otherwise(
-                        pl.lit(None)
-                    )  # Default to None if no valid concept_id is found
-                )
-            )
+        concept_id = pl.coalesce(
+            pl.col(mapped_concept_col), pl.col(source_concept_col), fallback_code
         )
     # Mirrors the branch order above. The reference columns are joined mapped first and source last
-    # (see `join_concept`); the fallback code names the first one, so it links to that concept.
+    # (see `join_concept`); the fallback code names their ids, and links to the first one that is not empty.
     mapped = (mapped_concept_col, original_concept_id_cols[0])
     source = (source_concept_col, original_concept_id_cols[-1])
     (first_code, first_id), (second_code, second_id) = (
@@ -933,7 +909,7 @@ def determine_concept_id(
         .then(pl.col(first_id))
         .when(pl.col(second_code).is_not_null())
         .then(pl.col(second_id))
-        .otherwise(pl.col(original_concept_id_cols[0]))
+        .otherwise(pl.coalesce(original_concept_id_cols))
         .cast(pl.Int64)
     )
     df = df.with_columns(
