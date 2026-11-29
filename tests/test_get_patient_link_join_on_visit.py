@@ -1,4 +1,5 @@
 import polars as pl
+import pytest
 from omop_schema.utils import get_schema_loader
 
 from OMOP_MEDS.pre_meds_utils import get_patient_link
@@ -84,3 +85,36 @@ def test_get_patient_link_filters_patients_without_visits_when_join_on_visit_tru
     }
     assert death_by_person[1] is not None
     assert death_by_person[2] is None
+
+
+def test_get_patient_link_without_visit_table():
+    """Without a visit_occurrence table (`visit_df=None`) every person is kept, unless join_on_visit needs visits."""
+    schema_loader = get_schema_loader(5.3)
+    person_df = pl.DataFrame(
+        {
+            "person_id": [1, 2],
+            "year_of_birth": [1980, 1990],
+            "month_of_birth": [1, 2],
+            "day_of_birth": [1, 2],
+            "birth_datetime": [None, None],
+        }
+    ).lazy()
+
+    out = get_patient_link(
+        person_df=person_df,
+        death_df=None,
+        visit_df=None,
+        schema_loader=schema_loader,
+        join_on_visit=False,
+    ).collect()
+    assert out["person_id"].sort().to_list() == [1, 2]
+    assert out["date_of_death"].is_null().all()
+
+    with pytest.raises(ValueError, match="join_on_visit"):
+        get_patient_link(
+            person_df=person_df,
+            death_df=None,
+            visit_df=None,
+            schema_loader=schema_loader,
+            join_on_visit=True,
+        )

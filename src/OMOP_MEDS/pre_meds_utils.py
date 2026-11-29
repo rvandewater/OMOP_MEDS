@@ -255,7 +255,7 @@ def gender_code(
 def get_patient_link(
     person_df: pl.LazyFrame,
     death_df: pl.LazyFrame,
-    visit_df: pl.LazyFrame,
+    visit_df: pl.LazyFrame | None,
     schema_loader: OMOPSchemaBase,
     limit: int = 0,
     join_on_visit: bool = True,
@@ -270,7 +270,8 @@ def get_patient_link(
         Args:
         person_df: A Polars LazyFrame containing person data.
         death_df: A Polars LazyFrame containing death data.
-        visit_df: A Polars LazyFrame containing visit data.
+        visit_df: A Polars LazyFrame containing visit data, or None when the input has no visit_occurrence table
+            (only with `join_on_visit=False`).
         schema_loader: An instance of OMOPSchemaBase to load the schema.
         limit: An optional limit on the number of rows to process.
         join_on_visit: Whether to join the visit table with the person table or not.
@@ -306,7 +307,12 @@ def get_patient_link(
     """
     person_schema = person_df.collect_schema()
 
-    if join_on_visit:
+    if visit_df is None:
+        if join_on_visit:
+            raise ValueError(
+                "join_on_visit=True needs a visit_occurrence table (visit_df)."
+            )
+    elif join_on_visit:
         # Keep only the persons that are in the visit table
         person_df = person_df.join(
             visit_df.select(SUBJECT_ID), on=SUBJECT_ID, how="semi"
@@ -1021,7 +1027,18 @@ def set_up_metadata(
             death_df = None
 
         visit_in_fp = get_table_path(OMOP_input_dir, "visit_occurrence")
-        visit_df = load_raw_file(visit_in_fp, schema_loader, selector)
+        if visit_in_fp:
+            visit_df = load_raw_file(visit_in_fp, schema_loader, selector)
+        elif join_on_visit:
+            raise FileNotFoundError(
+                f"No visit_occurrence table found in {OMOP_input_dir}, but join_on_visit=true keeps only "
+                "persons with a visit. Add the table, or set join_on_visit=false to convert without visits."
+            )
+        else:
+            logger.warning(
+                "No visit_occurrence table found in the input directory: converting without visits."
+            )
+            visit_df = None
 
         patient_df = get_patient_link(
             person_df=person_df,
