@@ -108,7 +108,7 @@ def test_patient_link_uses_gender_concept_and_birth_parts_and_death_date():
 
     out = _link(_persons(), death)
 
-    assert out["gender"].to_list() == [8507, 8532, 0]
+    assert out["gender"].to_list() == ["Male", "Female", "0"]
     assert out["date_of_birth"].to_list() == [
         dt.datetime(1980, 1, 1),
         dt.datetime(1990, 2, 2),
@@ -120,6 +120,80 @@ def test_patient_link_uses_gender_concept_and_birth_parts_and_death_date():
         None,
     ]
     assert out["table_name"].unique().to_list() == ["person"]
+
+
+# Per person: standard filled and source 0; standard 0 and source filled; both filled and different; both 0;
+# both null; standard null and source filled.
+GENDER_STANDARD = [8507, 0, 8507, 0, None, None]
+GENDER_SOURCE = [0, 8532, 8532, 0, None, 8507]
+
+
+@pytest.mark.parametrize(
+    ("prefer_source", "expected"),
+    [
+        (False, ["Male", "Female", "Male", "0", None, "Male"]),
+        (True, ["Male", "Female", "Female", "0", None, "Male"]),
+    ],
+)
+def test_patient_link_gender_prefers_one_concept_and_falls_back_to_the_other(
+    prefer_source: bool, expected: list
+):
+    persons = pl.LazyFrame(
+        {
+            SUBJECT_ID: [1, 2, 3, 4, 5, 6],
+            "year_of_birth": [1980] * 6,
+            "month_of_birth": [1] * 6,
+            "day_of_birth": [1] * 6,
+            "gender_concept_id": GENDER_STANDARD,
+            "gender_source_concept_id": GENDER_SOURCE,
+        },
+        schema_overrides={
+            "gender_concept_id": pl.Int64,
+            "gender_source_concept_id": pl.Int64,
+        },
+    )
+    visits = pl.LazyFrame({SUBJECT_ID: [1, 2, 3, 4, 5, 6]})
+
+    out = (
+        get_patient_link(
+            persons, None, visits, SCHEMA_LOADER, prefer_source=prefer_source
+        )
+        .collect()
+        .sort(SUBJECT_ID)
+    )
+
+    assert out.schema["gender"] == pl.String
+    assert out["gender"].to_list() == expected
+
+
+@pytest.mark.parametrize("prefer_source", [False, True])
+@pytest.mark.parametrize(
+    ("column", "values", "expected"),
+    [
+        ("gender_concept_id", [8507, 8532, 0], ["Male", "Female", "0"]),
+        (
+            "gender_source_concept_id",
+            [8532, 4214687, None],
+            ["Female", "4214687", None],
+        ),
+    ],
+)
+def test_patient_link_gender_uses_the_only_gender_column(
+    column: str, values: list, expected: list, prefer_source: bool
+):
+    persons = _persons(with_gender=False).with_columns(
+        pl.Series(column, values, dtype=pl.Int64)
+    )
+
+    out = _link(persons, None, prefer_source=prefer_source)
+
+    assert out["gender"].to_list() == expected
+
+
+def test_patient_link_without_gender_columns_has_null_gender():
+    out = _link(_persons(with_gender=False), None)
+
+    assert out["gender"].null_count() == 3
 
 
 def test_patient_link_without_death_table_has_typed_null_deaths():
@@ -292,7 +366,13 @@ def _stage_omop(raw: Path, tables=("concept", "person", "death", "visit_occurren
     return raw
 
 
-def _set_up(raw: Path, out: Path, do_overwrite: bool, join_on_visit: bool = True):
+def _set_up(
+    raw: Path,
+    out: Path,
+    do_overwrite: bool,
+    join_on_visit: bool = True,
+    prefer_source: bool = False,
+):
     out.mkdir(parents=True, exist_ok=True)
     return set_up_metadata(
         MEDS_input_dir=out,
@@ -302,6 +382,7 @@ def _set_up(raw: Path, out: Path, do_overwrite: bool, join_on_visit: bool = True
         limit=0,
         schema_loader=SCHEMA_LOADER,
         selector=cs.all(),
+        prefer_source=prefer_source,
     )
 
 
@@ -393,6 +474,29 @@ def test_set_up_metadata_without_death_table_has_no_deaths(tmp_path: Path):
     assert patients.height == _persons_with_visits()
     assert patients["date_of_death"].null_count() == patients.height
     assert patients["table_name"].unique().to_list() == ["person_death"]
+
+
+@pytest.mark.parametrize("prefer_source", [False, True])
+def test_set_up_metadata_gender_follows_prefer_source(
+    tmp_path: Path, prefer_source: bool
+):
+    # The demo fills gender_concept_id and leaves gender_source_concept_id 0. With a source concept of 8532
+    # (FEMALE) for every person, prefer_source decides which column the gender comes from.
+    raw = _stage_omop(tmp_path / "raw")
+    persons = pl.read_csv(raw / "person.csv", infer_schema=False)
+    persons.with_columns(gender_source_concept_id=pl.lit("8532")).write_csv(
+        raw / "person.csv"
+    )
+
+    _, patient_df = _set_up(
+        raw, tmp_path / "pre_MEDS", do_overwrite=False, prefer_source=prefer_source
+    )
+    genders = patient_df.collect()["gender"]
+
+    if prefer_source:
+        assert genders.to_list() == ["Female"] * genders.len()
+    else:
+        assert set(genders) == {"Male", "Female"}
 
 
 @pytest.mark.parametrize(

@@ -205,6 +205,53 @@ def build_preferred_event_datetime(
     )
 
 
+#: The OMOP standard gender concepts written as words in the `GENDER//` code; any other concept stays its id.
+GENDER_CONCEPT_NAMES = {8507: "Male", 8532: "Female"}
+
+
+def gender_code(
+    person_schema: pl.Schema, prefer_source: bool = False
+) -> pl.Expr | None:
+    """The `gender` value of each person, from which `event_configs.yaml` builds the `GENDER//<gender>` code.
+
+    OMOP requires the standard `gender_concept_id`; `gender_source_concept_id` is optional and 0 when the source
+    has no concept for it (the MIMIC-IV OMOP demo leaves it 0 for every person). As for the event tables, the
+    standard concept is used unless `prefer_source` is set, and per person the other column is used when the
+    preferred one is null or 0. When both are null or 0, the preferred column's value is kept (0 stays `"0"`).
+    8507 becomes `Male`, 8532 `Female` and any other concept its id as text. Returns None when the person table
+    has neither column, which leaves the gender null.
+
+    Examples:
+    >>> persons = pl.DataFrame({
+    ...     "gender_concept_id": [8507, 0, 8507, 0, None],
+    ...     "gender_source_concept_id": [0, 8532, 8532, 0, None],
+    ... })
+    >>> persons.select(gender_code(persons.schema))["gender_concept_id"].to_list()
+    ['Male', 'Female', 'Male', '0', None]
+    >>> persons.select(gender_code(persons.schema, prefer_source=True))["gender_source_concept_id"].to_list()
+    ['Male', 'Female', 'Female', '0', None]
+    >>> only_source = pl.DataFrame({"gender_source_concept_id": [8532, 4214687]})
+    >>> only_source.select(gender_code(only_source.schema)).to_series().to_list()
+    ['Female', '4214687']
+    >>> gender_code(pl.Schema({"person_id": pl.Int64})) is None
+    True
+    """
+    order = ("gender_concept_id", "gender_source_concept_id")
+    columns = [
+        c for c in (order[::-1] if prefer_source else order) if c in person_schema
+    ]
+    if not columns:
+        return None
+    concept_ids = [pl.col(c).cast(pl.Int64, strict=False) for c in columns]
+    # The first concept that is neither null nor 0, else the preferred column as it is.
+    concept_id = pl.coalesce(*[c.replace(0, None) for c in concept_ids], *concept_ids)
+    return concept_id.replace_strict(
+        GENDER_CONCEPT_NAMES,
+        default=concept_id.cast(pl.String),
+        return_dtype=pl.String,
+    )
+
+
 def get_patient_link(
     person_df: pl.LazyFrame,
     death_df: pl.LazyFrame,
@@ -212,6 +259,7 @@ def get_patient_link(
     schema_loader: OMOPSchemaBase,
     limit: int = 0,
     join_on_visit: bool = True,
+    prefer_source: bool = False,
 ) -> pl.LazyFrame:
     """
     Process the persons table and death table to get an accurate birth and death datetime.
@@ -226,9 +274,11 @@ def get_patient_link(
         schema_loader: An instance of OMOPSchemaBase to load the schema.
         limit: An optional limit on the number of rows to process.
         join_on_visit: Whether to join the visit table with the person table or not.
+        prefer_source: Build the gender from `gender_source_concept_id` first instead of the standard
+            `gender_concept_id` (see `gender_code`).
 
     Returns:
-        A Polars LazyFrame with the processed patient data, including date of birth and date of death.
+        A Polars LazyFrame with the processed patient data, including date of birth, date of death and gender.
 
     Examples:
     >>> import polars as pl
@@ -269,15 +319,7 @@ def get_patient_link(
             f"We will not require a visit per patient."
             f"Found {person_df_ids.count().collect()[0, 0]} persons without visits."
         )
-    if "gender_source_concept_id" in person_schema:
-        gender = pl.col("gender_source_concept_id").map_elements(
-            lambda x: "Male" if x == 8507 else "Female" if x == 8532 else str(x),
-            return_dtype=pl.String,
-        )
-    elif "gender_concept_id" in person_schema:
-        gender = pl.col("gender_concept_id")
-    else:
-        gender = None
+    gender = gender_code(person_schema, prefer_source=prefer_source)
     if limit > 0:
         # Limit the number of persons
         logger.info(f"Limiting the number of persons to {limit}")
@@ -857,6 +899,7 @@ def set_up_metadata(
     schema_loader: OMOPSchemaBase,
     selector: SelectorType,
     null_midnights: Callable[[pl.LazyFrame], pl.LazyFrame] | None = None,
+    prefer_source: bool = False,
 ) -> tuple[pl.LazyFrame, pl.LazyFrame]:
     person_out_fp = MEDS_input_dir / "person_birth_death.parquet"
     concept_out_fp = MEDS_input_dir / "concept.parquet"
@@ -921,6 +964,7 @@ def set_up_metadata(
             schema_loader=schema_loader,
             limit=limit,
             join_on_visit=join_on_visit,
+            prefer_source=prefer_source,
         )
         patient_df = patient_df.with_columns(table_name=pl.lit("person_death"))
         patient_df.sink_parquet(person_out_fp)
