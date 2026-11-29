@@ -181,6 +181,16 @@ def test_a_standard_code_is_not_its_own_parent(tmp_path):
         (10, 2000000001, True, ("LOCAL", "L1", 2000000001)),
         (99, 2000000001, False, ("LOCAL", "L1", 2000000001)),
         (99, 98, False, (None, "measurement_concept_id:99,98", 99)),
+        (99, 98, True, (None, "measurement_concept_id:99,98", 99)),
+        # A concept missing from `concept` keeps its id when the other concept is 0 or null (#69).
+        (99, 0, False, (None, "measurement_concept_id:99,0", 99)),
+        (99, None, False, (None, "measurement_concept_id:99,0", 99)),
+        (99, 0, True, (None, "measurement_concept_id:99,0", 99)),
+        (0, 98, False, (None, "measurement_concept_id:0,98", 98)),
+        (None, 98, True, (None, "measurement_concept_id:0,98", 98)),
+        # Only a row with no concept at all is unknown.
+        (0, None, False, ("OMOP_measurement", None, None)),
+        (0, 0, True, ("OMOP_measurement", None, None)),
     ],
 )
 def test_join_concept_records_the_concept_behind_the_code(
@@ -197,7 +207,11 @@ def test_join_concept_records_the_concept_behind_the_code(
             "person_id": [1],
             "measurement_concept_id": [mapped_id],
             "measurement_source_concept_id": [source_id],
-        }
+        },
+        schema_overrides={
+            "measurement_concept_id": pl.Int64,
+            "measurement_source_concept_id": pl.Int64,
+        },
     )
 
     out = func(df, CONCEPT.lazy(), pl.LazyFrame({"person_id": [1]})).collect()
