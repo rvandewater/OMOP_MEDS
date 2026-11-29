@@ -150,7 +150,7 @@ def code_concept_links(pre_MEDS_dir: Path, event_cfg) -> pl.DataFrame:
             if not hasattr(event, "get") or event.get("code") is None:
                 continue
             code = Parser()(str(event["code"]))
-            concept_col = _concept_column(code.referenced_columns)
+            concept_col = _concept_column(code.referenced_columns, columns)
             if concept_col is None:
                 continue
             needed = (code.referenced_columns | {concept_col}) - columns
@@ -186,10 +186,17 @@ def code_concept_links(pre_MEDS_dir: Path, event_cfg) -> pl.DataFrame:
     return links.select(list(schema))
 
 
-def _concept_column(code_columns: set[str]) -> str | None:
-    """The column holding the concept_id behind a code built from `code_columns`, if any."""
+def _concept_column(
+    code_columns: set[str], columns: set[str] = frozenset()
+) -> str | None:
+    """The column holding the concept_id behind a code built from `code_columns`, if any: `preferred_concept_id`,
+    the one `*_concept_id` the code uses, or the `<column>_concept_id` the table keeps next to its one code column
+    (e.g. `visit_specialty_concept_id`)."""
     if "preferred_concept_name" in code_columns:
         return "preferred_concept_id"
+    paired = [f"{c}_concept_id" for c in code_columns if f"{c}_concept_id" in columns]
+    if len(code_columns) == 1 and paired:
+        return paired[0]
     concept_ids = [c for c in code_columns if c.endswith("_concept_id")]
     return concept_ids[0] if len(concept_ids) == 1 else None
 

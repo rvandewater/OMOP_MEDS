@@ -57,6 +57,8 @@ DEMO_EVENT_COLUMNS = {
     "link_id",
     "table_name",
     "source_block",
+    # The visit's provider specialty, on visit start events (null in the demo, which has no providers).
+    "visit_specialty",
 }
 
 

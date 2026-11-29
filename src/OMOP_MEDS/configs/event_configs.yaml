@@ -102,12 +102,20 @@ measurement:
     visit_occurrence_id: $visit_occurrence_id
     table_name: $table_name
 
+# The visit's provider specialty (`visit_specialty`, see the README) is an extension column of the start event
+# and a VISIT_SPECIALTY event at the same time; a visit without one has neither.
 visit_occurrence:
   visit:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
     time: $visit_start_datetime ?? $visit_start_date
     visit_occurrence_id: $visit_occurrence_id
     text_value: $care_site_name
+    visit_specialty: $visit_specialty
+    table_name: $table_name
+  visit_specialty:
+    code: f"VISIT_SPECIALTY//{$visit_specialty}"
+    time: $visit_start_datetime ?? $visit_start_date
+    visit_occurrence_id: $visit_occurrence_id
     table_name: $table_name
   visit_end:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
@@ -236,6 +244,12 @@ visit_detail:
     time: $visit_detail_start_datetime ?? $visit_detail_start_date
     visit_occurrence_id: $visit_occurrence_id
     text_value: $care_site_name
+    visit_specialty: $visit_specialty
+    table_name: $table_name
+  visit_detail_specialty:
+    code: f"VISIT_DETAIL_SPECIALTY//{$visit_specialty}"
+    time: $visit_detail_start_datetime ?? $visit_detail_start_date
+    visit_occurrence_id: $visit_occurrence_id
     table_name: $table_name
   visit_detail_end:
     code: f"VISIT_DETAIL//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"

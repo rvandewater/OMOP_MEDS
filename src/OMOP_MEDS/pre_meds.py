@@ -37,6 +37,8 @@ from .pre_meds_utils import (
     extract_nlp_features,
     build_preferred_event_datetime,
     null_unknown_midnight,
+    provider_specialty_lookup,
+    SPECIALTY_COLUMNS,
 )
 from .unknown_times import (
     DECISIONS_FILE,
@@ -488,7 +490,7 @@ def main(cfg: DictConfig) -> None:
     # Cache care_site lookup once per run; False means unavailable and skip subsequent attempts.
     care_site_lookup: pl.LazyFrame | bool | None = None
 
-    # Tables whose events carry the care site's name as `text_value`.
+    # Tables whose events carry the care site's name as `text_value`, and the provider's specialty.
     care_site_tables = ("visit_occurrence", "visit_detail")
 
     def maybe_join_care_site(table_df: pl.LazyFrame) -> pl.LazyFrame:
@@ -520,6 +522,37 @@ def main(cfg: DictConfig) -> None:
             care_site_lookup = loaded.select(["care_site_id", "care_site_name"])
 
         return table_df.join(care_site_lookup, on="care_site_id", how="left")
+
+    # The provider specialty lookup, built once; False when it is off or the provider table is unavailable.
+    specialty_lookup: pl.LazyFrame | bool | None = (
+        None if cfg.get("visit_specialty", True) else False
+    )
+
+    def maybe_join_specialty(table_df: pl.LazyFrame) -> pl.LazyFrame:
+        """Adds the visit's provider specialty (`provider_specialty_lookup`); the columns are null when
+        `visit_specialty` is off, or without a provider table or `provider_id`."""
+        nonlocal specialty_lookup
+        if specialty_lookup is None:
+            provider_fp = get_table_path(OMOP_input_dir, "provider")
+            provider_df = data_loader.load_table(provider_fp) if provider_fp else None
+            if provider_df is None:
+                logger.warning(
+                    "No provider table found in the input directory: visits get no specialty."
+                )
+                specialty_lookup = False
+            else:
+                specialty_lookup = provider_specialty_lookup(provider_df, concept_df)
+        if specialty_lookup is False or "provider_id" not in table_df.collect_schema():
+            return table_df.with_columns(
+                pl.lit(None, dtype).alias(c) for c, dtype in SPECIALTY_COLUMNS.items()
+            )
+        return table_df.with_columns(pl.col("provider_id").cast(pl.Int64)).join(
+            specialty_lookup, on="provider_id", how="left"
+        )
+
+    def join_visit_context(table_df: pl.LazyFrame) -> pl.LazyFrame:
+        """The care site's name and the provider's specialty of a visit or visit_detail table."""
+        return maybe_join_specialty(maybe_join_care_site(table_df))
 
     # Main loop that processes all tables with defined preprocessors, skipping those without and logging appropriately.
     # Uses batched loading and processing for large tables to avoid memory issues.
@@ -595,7 +628,7 @@ def main(cfg: DictConfig) -> None:
             ):
                 processed_df = fn(df, concept_df, patient_df)
                 if tbl_prefix in care_site_tables:
-                    processed_df = maybe_join_care_site(processed_df)
+                    processed_df = join_visit_context(processed_df)
 
                 processed_df = processed_df.with_columns(table_name=pl.lit(tbl_prefix))
                 part_fp = temp_out_dir / f"part_{batch_idx:05d}.parquet"
@@ -641,7 +674,7 @@ def main(cfg: DictConfig) -> None:
                 )
                 continue
             if tbl_prefix in care_site_tables:
-                processed_df = maybe_join_care_site(processed_df)
+                processed_df = join_visit_context(processed_df)
 
             processed_df = processed_df.with_columns(table_name=pl.lit(tbl_prefix))
             if processed_df.limit(1).collect().is_empty():
@@ -674,7 +707,7 @@ def main(cfg: DictConfig) -> None:
         )
         processed_df = functions[table](empty, concept_df, patient_df)
         if table in care_site_tables:
-            processed_df = maybe_join_care_site(processed_df)
+            processed_df = join_visit_context(processed_df)
         processed_df.with_columns(table_name=pl.lit(table)).sink_parquet(
             MEDS_input_dir / f"{table}.parquet"
         )

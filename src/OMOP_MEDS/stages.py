@@ -61,6 +61,10 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     # concepts whose midnights are far more common than other whole hours, and records each decision in
     # metadata/dataset.json (see `OMOP_MEDS.unknown_times`). `omop-meds-precheck` recommends a value.
     "midnight_is_unknown_time": False,
+    # Give visits and visit details their provider's specialty (from the provider table): a
+    # `VISIT_SPECIALTY//...` / `VISIT_DETAIL_SPECIALTY//...` event at their start and a `visit_specialty` column on
+    # their start event.
+    "visit_specialty": True,
     # Keep only persons with at least one visit.
     "join_on_visit": False,
     # Convert only the first N persons (0: all), for debugging.
