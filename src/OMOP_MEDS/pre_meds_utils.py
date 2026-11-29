@@ -57,6 +57,51 @@ def cast_to_datetime(schema: Any, column: str, move_to_end_of_day: bool = False)
         # raise RuntimeError("Unknown how to handle date type? " + schema[column] + " " + column)
 
 
+def null_unknown_midnight(
+    df: pl.LazyFrame, rules: dict[str, dict] | None = None
+) -> pl.LazyFrame:
+    """Null every `*_datetime` at exactly 00:00:00, so that the event's date fallback times it instead.
+
+    The OMOP CDM's general conventions fill an unknown time of day with midnight. Left as is, such an event would sort before
+    everything else on its date and leak into predictions made earlier that day. Text columns (CSV extension
+    columns outside the CDM schema) are parsed first; a date-only text value is a midnight, so it is nulled too.
+    With `rules` (`midnight_is_unknown_time: auto`, see `OMOP_MEDS.unknown_times`), only the midnights of the
+    columns and type concepts the rules judged unknown are nulled; columns without a rule are kept.
+
+    Examples:
+        >>> from datetime import datetime
+        >>> df = pl.LazyFrame({
+        ...     "x_datetime": [datetime(2020, 1, 1), datetime(2020, 1, 1, 0, 0, 1), None],
+        ...     "x_ext_datetime": ["2020-01-01 00:00:00", "2020-01-01 13:00:00", "2020-01-01"],
+        ...     "x_date": [datetime(2020, 1, 1).date()] * 3,
+        ... })
+        >>> null_unknown_midnight(df).collect().to_dict(as_series=False)  # doctest: +NORMALIZE_WHITESPACE
+        {'x_datetime': [None, datetime.datetime(2020, 1, 1, 0, 0, 1), None],
+         'x_ext_datetime': [None, datetime.datetime(2020, 1, 1, 13, 0), None],
+         'x_date': [datetime.date(2020, 1, 1), datetime.date(2020, 1, 1), datetime.date(2020, 1, 1)]}
+        >>> df = pl.LazyFrame({
+        ...     "x_datetime": [datetime(2020, 1, 1)] * 2, "x_type_concept_id": [1, 2],
+        ... })
+        >>> rules = {"x_datetime": {"default": False, "types": {1: True}}}
+        >>> null_unknown_midnight(df, rules).collect()["x_datetime"].to_list()
+        [None, datetime.datetime(2020, 1, 1, 0, 0)]
+    """
+    from .unknown_times import datetime_columns, type_column, unknown_midnight
+
+    schema = df.collect_schema()
+    type_col = type_column(schema)
+    nulled = []
+    for c in datetime_columns(schema):
+        if rules is not None and c not in rules:
+            continue
+        time = cast_to_datetime(schema, c)
+        rule = None if rules is None else rules[c]
+        nulled.append(
+            pl.when(~unknown_midnight(time, rule, type_col)).then(time).alias(c)
+        )
+    return df.with_columns(nulled)
+
+
 def build_preferred_event_datetime(
     schema: Any,
     primary_datetime_col: Optional[str] = None,
@@ -811,6 +856,7 @@ def set_up_metadata(
     limit,
     schema_loader: OMOPSchemaBase,
     selector: SelectorType,
+    null_midnights: Callable[[pl.LazyFrame], pl.LazyFrame] | None = None,
 ) -> tuple[pl.LazyFrame, pl.LazyFrame]:
     person_out_fp = MEDS_input_dir / "person_birth_death.parquet"
     concept_out_fp = MEDS_input_dir / "concept.parquet"
@@ -859,6 +905,9 @@ def set_up_metadata(
         death_in_fp = get_table_path(OMOP_input_dir, "death")
         if death_in_fp:
             death_df = load_raw_file(death_in_fp, schema_loader, selector)
+            # The death table's unknown-midnight handling (`midnight_is_unknown_time`); by default every
+            # midnight is an unknown time.
+            death_df = (null_midnights or null_unknown_midnight)(death_df)
         else:
             death_df = None
 

@@ -32,6 +32,15 @@ from .pre_meds_utils import (
     set_up_metadata,
     extract_nlp_features,
     build_preferred_event_datetime,
+    null_unknown_midnight,
+)
+from .unknown_times import (
+    DECISIONS_FILE,
+    decide,
+    describe,
+    midnight_mode,
+    profile_midnights,
+    write_decisions,
 )
 from .pre_meds_data_loader import ShardedTableDataLoader
 from tqdm import tqdm
@@ -181,6 +190,54 @@ def migrate_legacy_batched_outputs(pre_MEDS_dir: Path) -> list[str]:
     return renamed
 
 
+def decide_unknown_midnights(
+    OMOP_input_dir: Path,
+    pre_MEDS_dir: Path,
+    table_fps: list[Path],
+    data_loader: ShardedTableDataLoader,
+) -> dict[str, dict]:
+    """`midnight_is_unknown_time: auto`: profile each table's midnights and decide which are unknown times.
+
+    One streaming pass over each table's `*_datetime` and `*_type_concept_id` columns (batch by batch for
+    batched tables). Every decision is logged and written to `unknown_times.DECISIONS_FILE`, from which it is
+    recorded in `metadata/dataset.json`. Returns the rules per table.
+    """
+    profiles = {}
+    for fp in table_fps:
+        table = get_shard_prefix(OMOP_input_dir, fp)
+        batches = [
+            profile_midnights(df) for df in data_loader.iter_table_batches(table, fp)
+        ]
+        if batches:
+            profiles[table] = (
+                pl.concat(batches)
+                .group_by("column", "type_concept_id")
+                .agg(pl.exclude("column", "type_concept_id").sum())
+            )
+    type_ids = {t for p in profiles.values() for t in p["type_concept_id"].drop_nulls()}
+    type_names = {}
+    if type_ids and (concept_fp := get_table_path(OMOP_input_dir, "concept")):
+        concept = data_loader.load_table(concept_fp)
+        if concept is not None:
+            type_names = dict(
+                concept.filter(
+                    pl.col("concept_id").cast(pl.Int64).is_in(list(type_ids))
+                )
+                .select(pl.col("concept_id").cast(pl.Int64), "concept_name")
+                .collect()
+                .iter_rows()
+            )
+    rules, decisions = {}, []
+    for table, profile in profiles.items():
+        rules[table], table_decisions = decide(table, profile, type_names)
+        decisions += table_decisions
+    logger.info("midnight_is_unknown_time=auto decided:")
+    for decision in decisions:
+        logger.info(f"  {describe(decision)}")
+    write_decisions(pre_MEDS_dir, decisions)
+    return rules
+
+
 def main(cfg: DictConfig) -> None:
     """Converts the raw OMOP tables in `cfg.raw_input_dir` into pre-MEDS tables in `cfg.pre_MEDS_dir`.
 
@@ -208,6 +265,18 @@ def main(cfg: DictConfig) -> None:
             "Preferring source values over mapped values when available (e.g., Epic over LOINC)."
             " This has major implications for downstream analysis."
         )
+    # The CDM's general conventions fill an unknown time of day with 00:00:00; such times can be nulled so that each
+    # event falls back to its date at the end (or, for visit starts, the start) of the day. Off by default; `auto`
+    # decides per column and type concept from the data (see `unknown_times`), True nulls every midnight.
+    midnight_is_unknown_time = midnight_mode(cfg.get("midnight_is_unknown_time", False))
+    if midnight_is_unknown_time is False:
+        logger.info(
+            "midnight_is_unknown_time=false (default): times of exactly 00:00:00 are kept. If the source fills unknown "
+            "times with midnight, as the OMOP CDM's general conventions do, those events leak into the rest of their "
+            "day; omop-meds-precheck shows whether it does and recommends a setting."
+        )
+    # Per table, the rules of `auto` mode; None nulls every midnight (True), and False keeps them all.
+    midnight_rules: dict[str, dict] | None = None
     MEDS_input_dir = Path(cfg.pre_MEDS_dir)
     MEDS_input_dir.mkdir(parents=True, exist_ok=True)
     migrate_legacy_batched_outputs(MEDS_input_dir)
@@ -258,10 +327,31 @@ def main(cfg: DictConfig) -> None:
             **preprocessor_cfg,
             prefer_source=cfg.prefer_source,
         )
+        if midnight_is_unknown_time is not False:
+            # Before the datetime resolver, so that a note at midnight falls back to the end of its date, and its
+            # last edit overrides that only when later.
+            functions[table_name] = wrap_with_null_unknown_midnight(
+                functions[table_name], table_name
+            )
         if datetime_resolver_cfg is not None:
             functions[table_name] = wrap_with_datetime_resolver(
                 functions[table_name], datetime_resolver_cfg
             )
+
+    def null_midnights(df: pl.LazyFrame, table_name: str) -> pl.LazyFrame:
+        if midnight_is_unknown_time is False:
+            return df
+        # Read when the table is processed, after the `auto` profile below has filled `midnight_rules`.
+        rules = None if midnight_rules is None else midnight_rules.get(table_name, {})
+        return null_unknown_midnight(df, rules)
+
+    def wrap_with_null_unknown_midnight(base_fn, table_name: str):
+        def fn(
+            df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
+        ) -> pl.LazyFrame:
+            return base_fn(null_midnights(df, table_name), concept_df, person_df)
+
+        return fn
 
     def wrap_with_datetime_resolver(
         base_fn,
@@ -366,6 +456,20 @@ def main(cfg: DictConfig) -> None:
 
     unused_tables = {}
 
+    # Decisions of an earlier `auto` run describe that run's tables only.
+    (MEDS_input_dir / DECISIONS_FILE).unlink(missing_ok=True)
+    if midnight_is_unknown_time == "auto":
+        midnight_rules = decide_unknown_midnights(
+            OMOP_input_dir,
+            MEDS_input_dir,
+            [
+                fp
+                for fp in all_fps
+                if get_shard_prefix(OMOP_input_dir, fp) in {*functions, "death"}
+            ],
+            data_loader,
+        )
+
     concept_df, patient_df = set_up_metadata(
         MEDS_input_dir=MEDS_input_dir,
         do_overwrite=cfg.do_overwrite,
@@ -374,6 +478,7 @@ def main(cfg: DictConfig) -> None:
         schema_loader=schema_loader,
         selector=selector,
         join_on_visit=cfg.join_on_visit,
+        null_midnights=lambda df: null_midnights(df, "death"),
     )
 
     # Cache care_site lookup once per run; False means unavailable and skip subsequent attempts.
