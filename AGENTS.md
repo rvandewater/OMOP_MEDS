@@ -21,6 +21,7 @@ Pi reads this file as project context. Keep it in the repository root and run `/
 ## Repository map
 
 - `pyproject.toml` - package metadata, Python requirement, dependencies, optional extras, console scripts.
+- `docs/`, `mkdocs.yml` - the documentation site; `docs/gen_ref_pages.py` generates the API reference.
 - `src/OMOP_MEDS/configs/event_configs.yaml` - the MESSY spec registered as `OMOP` (`meds-extract-run spec=OMOP`): MEDS events from the pre-MEDS tables, plus the `etl:` block (extension stages, shard size, dataset metadata) and the demo's `sources:`.
 - `src/OMOP_MEDS/stages.py` - the MEDS-Extract extension stages `omop_pre_meds` (pre-stage) and `omop_codes_metadata` (post-stage), and their options.
 - `src/OMOP_MEDS/__main__.py` - the deprecated `OMOP_MEDS` / `MEDS_extract-OMOP` commands, which translate the old runner's arguments into `meds-extract-run spec=OMOP`.
@@ -152,7 +153,7 @@ This package is intended to handle large clinical tables. Avoid patterns that wo
 
 - Keep user-facing defaults in YAML whenever possible; keep Python code responsible for orchestration and validation.
 - Use Hydra/OmegaConf interpolation patterns already present in the repo for environment-variable overrides.
-- When adding a new runtime option, add it to the stage's defaults in `stages.py` (MEDS-Extract rejects spec options a stage does not declare), document it in `README.md` if user-facing, and add or adjust tests.
+- When adding a new runtime option, add it to the stage's defaults in `stages.py` (MEDS-Extract rejects spec options a stage does not declare), document it on the docs site (`docs/reference/options.md`, which `mkdocs build --strict` checks against the stage defaults, plus the page of its topic) if user-facing, and add or adjust tests.
 - When adding or changing a pre-MEDS table:
     1. Update `configs/pre_MEDS/omop_<version>.yaml` for every OMOP version whose CDM has the table.
     2. Ensure the `omop_schema` schema of each OMOP version has the table (`get_table_names()`).
@@ -196,7 +197,13 @@ When adding tests:
 
 ## Documentation rules
 
-Update `README.md` when changing user-facing behavior, install extras, CLI flags, defaults, supported OMOP versions, or recommended workflows.
+The documentation site (MkDocs + Material, `docs/`, published at https://rvandewater.github.io/OMOP_MEDS/ by `.github/workflows/docs.yaml`) is where documentation goes. Write new or changed user-facing documentation there: behavior, install extras, CLI flags, options and defaults, supported OMOP versions, codes, time handling, recommended workflows.
+
+- Put it on the page of its topic (`docs/getting-started/`, `docs/convert/` by the user's situation, `docs/tutorials/`, `docs/reference/`); add a page to `nav` in `mkdocs.yml` only for a new topic.
+- Keep `README.md` short: what the package is, install, a quickstart and the "where to go next" table linking the site. Add to it only a new row in that table, never a long section.
+- Document functions in their docstrings: the API reference is generated from them (`docs/gen_ref_pages.py`).
+- Link OMOP behaviour to the official CDM pages (e.g. `https://ohdsi.github.io/CommonDataModel/cdm54.html#<table>`) and conventions.
+- Run `DISABLE_MKDOCS_2_WARNING=true mkdocs build --strict` (with the `docs` extra installed) before pushing: broken links, anchors and undocumented stage options fail it, as in CI.
 
 For docs/examples:
 
