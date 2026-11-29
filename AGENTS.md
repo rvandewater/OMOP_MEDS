@@ -227,7 +227,7 @@ For docs/examples:
 - Keep Python 3.11 compatibility unless the project intentionally raises the minimum.
 - Do not change package name, console script names, or public config paths without a migration note.
 - If changing build or release config, run `python -m build` and inspect generated metadata locally.
-- Publishing to PyPI and creating GitHub releases is release work; do not attempt it unless explicitly requested.
+- Publishing to PyPI and creating GitHub releases is release work; do not attempt it unless explicitly requested. The release procedure (tag-driven, trusted publishing) is in `CONTRIBUTING.md`, section Releases.
 
 ## Pull request / final response checklist
 
