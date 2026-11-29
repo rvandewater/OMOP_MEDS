@@ -25,8 +25,9 @@ for:
     `tables_to_ignore` default and are not converted, without a warning. A table of the CDM that is present but
     neither converted nor ignored is logged as `No function needed for <table>`, and listed in `dataset.json` as
     `tables_present_not_converted`.
-- **Tables outside the CDM** (site-specific tables) are not read; see the tutorial's
-    [current limitations](../tutorials/custom-config.md#current-limitations).
+- **Tables outside the CDM** (site-specific tables) are read only when a custom spec reads them, for example in a
+    [spec join](../tutorials/custom-config.md#extension-columns-from-other-tables-spec-joins): `omop_pre_meds` then
+    writes them as read, and `dataset.json` lists them as `tables_passed_through`.
 
 ## Vocabulary tables
 

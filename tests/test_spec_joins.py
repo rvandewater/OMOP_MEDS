@@ -1,5 +1,10 @@
 """A site spec joins columns of tables pre-MEDS does not convert (provider, care_site) onto its events."""
 
+import json
+import shutil
+from datetime import date
+from pathlib import Path
+
 import polars as pl
 import pytest
 from omegaconf import OmegaConf
@@ -67,11 +72,11 @@ def runs(tmp_path_factory):
         for run in ("default", "site")
     }
     logs = "".join(fp.read_text() for fp in (tmp / "site").rglob("*.log"))
-    return events, logs
+    return events, logs, tmp
 
 
 def test_visit_starts_carry_the_joined_extension_columns(runs):
-    events, _ = runs
+    events, *_ = runs
     site = events["site"]
     is_start = (pl.col("table_name") == "visit_occurrence") & pl.col(
         "code"
@@ -95,7 +100,7 @@ def test_visit_starts_carry_the_joined_extension_columns(runs):
 
 
 def test_the_joins_change_no_events_and_warn_of_the_repeated_care_site(runs):
-    events, logs = runs
+    events, logs, _ = runs
     default, site = events["default"], events["site"]
     assert site.height == default.height
     same = site.select(default.columns)
@@ -107,3 +112,57 @@ def test_the_joins_change_no_events_and_warn_of_the_repeated_care_site(runs):
         in logs
     )
     assert "of provider is not unique" not in logs
+
+
+def _tables(run: Path) -> dict[str, list[str]]:
+    settings = json.loads((run / "metadata" / "dataset.json").read_text())["omop_meds"]
+    return {k: v for k, v in settings.items() if k.startswith("tables_")}
+
+
+def test_dataset_json_lists_the_tables_the_spec_reads(runs, tmp_path):
+    """A spec without notes converts no `note`; a CSV site table it joins is passed through, as text to cast."""
+    *_, tmp = runs
+    raw = shutil.copytree(tmp / "raw", tmp_path / "raw")
+    visits = pl.read_csv(raw / "visit_occurrence.csv", infer_schema=False)
+    site_visit = {"admit_date": pl.lit("2150-01-02"), "n_beds": pl.lit("12")}
+    visits.select("visit_occurrence_id", **site_visit).head(1).write_csv(
+        raw / "site_visit.csv"
+    )
+    spec = OmegaConf.load(str(EVENT_CFG))
+    del spec.note
+    spec.etl.dataset_name = "SITE"
+    spec.etl.raw_source_id_columns = ["visit_occurrence_id"]
+    spec.visit_occurrence._table = {
+        "joins": {
+            "site_visit": {"key": "visit_occurrence_id", "cols": list(site_visit)}
+        }
+    }
+    spec.visit_occurrence.visit.admit_date = '$admit_date::"%Y-%m-%d"'
+    spec.visit_occurrence.visit.n_beds = "$n_beds::int"
+    OmegaConf.save(spec, tmp_path / "no_notes.yaml")
+    out = tmp_path / "out"
+    run_omop(
+        out, raw, "skip_stages=[sumeds_enrich]", spec=str(tmp_path / "no_notes.yaml")
+    )
+
+    converted = ["death", "note", "observation", "person", "specimen", "visit_detail"]
+    default = {
+        "tables_converted": [*converted, "visit_occurrence"],
+        "tables_present_not_converted": ["care_site", "provider"],
+    }
+    assert _tables(tmp / "default") == default
+    assert _tables(tmp / "site") == {
+        "tables_converted": default["tables_converted"],
+        "tables_passed_through": ["care_site", "provider"],
+    }
+    assert _tables(out) == {
+        "tables_converted": [t for t in default["tables_converted"] if t != "note"],
+        "tables_present_not_converted": ["care_site", "note", "provider"],
+        "tables_passed_through": ["site_visit"],
+    }
+    events = pl.concat(
+        pl.read_parquet(fp) for fp in sorted((out / "data").rglob("*.parquet"))
+    )
+    joined = events.drop_nulls("n_beds").select("admit_date", "n_beds")
+    assert joined.schema == {"admit_date": pl.Date, "n_beds": pl.Int32}
+    assert joined.rows() == [(date(2150, 1, 2), 12)]

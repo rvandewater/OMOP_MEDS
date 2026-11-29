@@ -175,6 +175,21 @@ rows, so its joined columns are empty. `dataset.json` lists these tables in `tab
     events are extracted once), but rows with different values give one event per value.
 - The new columns are extension columns of the MEDS data, on the events that name them.
 
+A CSV table outside the CDM, and a CSV table's extension columns, arrive as text: cast them in the spec, with
+`::"<format>"` for dates and `::int` or `::float` (`::int64`, `::float64` for 64 bits) for numbers. Parquet columns
+keep their types. For a site table `site_visit.csv`:
+
+```yaml
+visit_occurrence:
+  _table:
+    joins:
+      site_visit: {key: visit_occurrence_id, cols: [admit_date, n_beds]}
+  visit:
+    # code, time, ... as shipped
+    admit_date: $admit_date::"%Y-%m-%d"
+    n_beds: $n_beds::int
+```
+
 ### Splits, shards and cleanup
 
 ```yaml
@@ -373,5 +388,3 @@ repository if the spec names site tables or columns; it holds no data.
         `The MESSY spec reads the table <table>, which pre-MEDS does not produce and the input ... lacks.`
     - **`tables_to_ignore` does not drop tables**, and setting it replaces the default list (see
         [above](#ignore-tables-your-site-does-not-convert)).
-    - **`tables_converted` in `dataset.json` follows the pre-MEDS configs**, not your spec: a table whose block you
-        deleted is still listed.

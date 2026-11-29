@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Iterable
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -204,17 +205,16 @@ def _write_settings(
     )
     ignored = set(options["tables_to_ignore"])
     default = set(PRE_MEDS_DEFAULTS["tables_to_ignore"])
+    read = spec.needed_source_columns().keys()
     settings = {
         "omop_meds_version": __version__,
         **options,
         "omop_version": omop_version,
         "tables_to_ignore_added": sorted(ignored - default),
         "tables_to_ignore_removed": sorted(default - ignored),
-        **_input_provenance(Path(cfg.input_dir), out_dir, omop_version),
+        **_input_provenance(Path(cfg.input_dir), out_dir, omop_version, read),
         "tables_passed_through": sorted(
-            spec.needed_source_columns().keys()
-            - load_pre_meds_tables(omop_version).keys()
-            - set(METADATA_TABLES)
+            read - load_pre_meds_tables(omop_version).keys() - set(METADATA_TABLES)
         ),
         **_registered_spec(spec.spec_ref),
         **_custom_config(
@@ -263,10 +263,13 @@ def _registered_spec(spec_ref: str) -> dict[str, str]:
     return {}
 
 
-def _input_provenance(input_dir: Path, out_dir: Path, omop_version: str) -> dict:
+def _input_provenance(
+    input_dir: Path, out_dir: Path, omop_version: str, read: Iterable[str]
+) -> dict:
     """The input's OMOP tables, by name, and its `CDM_SOURCE_FIELDS` (the vocabulary version falls back to the
     `vocabulary` table's own row, the Athena release). Of a `cdm_source` with several rows, the first is
-    recorded, with a warning."""
+    recorded, with a warning. The tables converted are the input tables with a pre-MEDS config that the spec
+    reads (`read`); the spec's other tables are passed through, so neither is listed as not converted."""
     from .omop_versions import get_schema_loader, load_pre_meds_tables
     from .pre_meds import find_omop_root, unprefixed_view
     from .pre_meds_utils import get_table_path
@@ -280,12 +283,15 @@ def _input_provenance(input_dir: Path, out_dir: Path, omop_version: str) -> dict
     present = {
         t: fp for t in schema.get_table_names() if (fp := get_table_path(root, t))
     }
-    # `death` is converted into `person_birth_death`.
-    converted = present.keys() & {*load_pre_meds_tables(omop_version), "death"}
+    read = set(read)
+    # `person` and `death` are converted into `person_birth_death`.
+    if "person_birth_death" in read:
+        read |= {"person", "death"}
+    converted = present.keys() & read & {*load_pre_meds_tables(omop_version), "death"}
     info = {
         "tables_converted": sorted(converted),
         "tables_present_not_converted": sorted(
-            present.keys() - converted - set(VOCABULARY_TABLES)
+            present.keys() - read - set(VOCABULARY_TABLES)
         ),
         "missing_vocabulary_tables": [t for t in VOCABULARY_TABLES if t not in present],
     }
