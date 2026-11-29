@@ -52,8 +52,10 @@ markers = [
   "synthea: end-to-end run over OHDSI's Synthea27Nj OMOP 5.4 sample; its own CI job",
 ]
 
-# Deprecated: both run `meds-extract-run spec=OMOP` with the old runner's arguments, until 0.7.0.
 [project.scripts]
+# Profiles an OMOP input and the machine, and recommends settings (read-only).
+omop-meds-precheck = "OMOP_MEDS.precheck:main"
+# Deprecated: both run `meds-extract-run spec=OMOP` with the old runner's arguments, until 0.7.0.
 MEDS_extract-OMOP = "OMOP_MEDS.__main__:main"
 OMOP_MEDS = "OMOP_MEDS.__main__:main"
 
