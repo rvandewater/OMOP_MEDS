@@ -15,6 +15,7 @@ from omop_schema.utils import get_schema_loader
 from omop_run import run_omop
 
 from OMOP_MEDS import premeds_cfg
+from OMOP_MEDS.omop_versions import load_pre_meds_tables
 from OMOP_MEDS.pre_meds import main as pre_meds_main
 from OMOP_MEDS.pre_meds_data_loader import load_raw_file
 from OMOP_MEDS.stages import PRE_MEDS_STAGE, pre_meds_config
@@ -375,6 +376,54 @@ def test_table_directory_without_data_files_is_skipped(
 
     assert "Skipping procedure_occurrence because no readable files" in caplog.text
     assert not (tmp_path / "pre_MEDS" / "procedure_occurrence.parquet").exists()
+
+
+def _site_config(tmp_path: Path, table: str, edit) -> Path:
+    """A site pre-MEDS config that replaces the OMOP 5.3 block of `table` by its copy changed by `edit`."""
+    block = load_pre_meds_tables("5.3")[table]
+    edit(block)
+    fp = tmp_path / "site_pre_meds.yaml"
+    OmegaConf.save({table: block}, fp)
+    return fp
+
+
+@pytest.mark.parametrize("sharded", [False, True], ids=["csv", "parquet_shards"])
+def test_configured_columns_the_input_lacks_are_named(
+    raw: Path, tmp_path: Path, caplog, sharded: bool
+):
+    # A misspelled configured column, and a CDM column the export lacks, used to be left out without a word.
+    # Parquet shards are read with every CDM column, so the input's own columns must be checked.
+    site = _site_config(
+        tmp_path, "observation", lambda b: b.output_data_cols.append("value_as_numbr")
+    )
+    obs = pl.read_csv(raw / "observation.csv", infer_schema=False)
+    obs.drop("unit_source_value").write_csv(raw / "observation.csv")
+    if sharded:
+        _shard_as_parquet(raw, "observation", 2)
+
+    with caplog.at_level(logging.WARNING, logger="OMOP_MEDS.pre_meds"):
+        pre_meds_main(_cfg(raw, tmp_path, pre_meds_config=str(site)))
+
+    (warning,) = [m for m in caplog.messages if "configures" in m]
+    assert warning.startswith("The input observation table lacks")
+    assert "site_pre_meds.yaml configures for OMOP 5.3" in warning
+    assert "CDM 5.3 column(s) ['unit_source_value']: the export may be" in warning
+    assert "['value_as_numbr'] are not CDM 5.3 fields of observation" in warning
+    assert "misspelled" in warning
+
+
+def test_a_table_whose_time_no_input_column_gives_fails_before_writing(
+    raw: Path, tmp_path: Path
+):
+    # Every note would get a null time.
+    resolver = {"primary_datetime_col": "note_datetme", "primary_date_col": "note_dat"}
+    site = _site_config(
+        tmp_path, "note", lambda b: setattr(b, "datetime_resolver", resolver)
+    )
+
+    with pytest.raises(ValueError, match=r"no note event would get its time"):
+        pre_meds_main(_cfg(raw, tmp_path, pre_meds_config=str(site)))
+    assert not list((tmp_path / "pre_MEDS").glob("*.parquet"))
 
 
 def test_table_without_known_subjects_is_skipped(raw: Path, tmp_path: Path, caplog):

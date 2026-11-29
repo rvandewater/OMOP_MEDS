@@ -108,9 +108,16 @@ etl:
   raw_source_id_columns: [visit_occurrence_id] # was [visit_occurrence_id, link_id]
 ```
 
-`link_id` only exists in the data through the note events. Without this change the run fails at its
-`finalize_MEDS_metadata` stage, after the whole extraction, with
-`raw_source_id_columns lists column(s) ['link_id'] that are not extension columns of the extracted data`.
+`link_id` only exists in the data through the note events. Without this change the run fails at once, in
+`omop_pre_meds`, before any work:
+
+```text
+`link_id` is listed in etl.raw_source_id_columns but no event block emits it (the note table does in the packaged
+spec: was it removed?): remove it from etl.raw_source_id_columns.
+```
+
+The same check covers every column of `etl.raw_source_id_columns`, `site_id_columns`, `code_modifier_columns` and
+`additional_value_modality_columns`.
 
 ### Drop the events of a table
 
@@ -379,9 +386,11 @@ repository if the spec names site tables or columns; it holds no data.
         has no released hashes to compare with, so `dataset.json` records `install: editable` (or `source`)
         instead; `config_sha256` still identifies the configs used. Record your fork's commit with the dataset
         yourself.
-    - **A misspelled column in a pre-MEDS config silently drops data.** A listed column missing from the input is
-        skipped without a warning. `tests/test_omop_versions.py` catches names that are not CDM fields, not columns
-        your export lacks. (A misspelled column in the *spec* fails the run, see [above](#change-an-event).)
+    - **A misspelled column in a pre-MEDS config drops its data.** A listed column missing from the input is left
+        out, with a [warning](../reference/options.md#pre-meds-table-configs) that names it; the run goes on.
+        `tests/test_omop_versions.py` catches names that are not CDM fields. (A misspelled column in the *spec*
+        fails the run, see [above](#change-an-event), and so does an `etl.raw_source_id_columns` column no event
+        emits, see [above](#drop-the-note-events).)
     - **Tables without a pre-MEDS config are read as they are.** A table your spec reads that has none, a
         [join target](#extension-columns-from-other-tables-spec-joins) or a site table, gets no concept joins or time
         handling. A site table that is not in the input fails the run with

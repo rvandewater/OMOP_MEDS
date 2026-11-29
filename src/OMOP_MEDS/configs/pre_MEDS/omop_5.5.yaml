@@ -6,8 +6,8 @@
 # Each block names an OMOP table and how its rows are prepared for event conversion (event_configs.yaml):
 #   reference_cols: concept ID columns joined to the concept table to build the event code. List the mapped
 #     `*_concept_id` before its `*_source_concept_id`: the first is preferred, unless prefer_source=True.
-#   output_data_cols: columns kept in the pre-MEDS output. A listed column missing from the input is skipped
-#     without a warning, so use the CDM 5.5 field names; tests/test_omop_versions.py checks them.
+#   output_data_cols: columns kept in the pre-MEDS output. A listed column missing from the input is left out,
+#     with a warning; use the CDM 5.5 field names, which tests/test_omop_versions.py checks.
 #   concept_cols: columns kept from the concept join.
 #   concept_lookup_cols: `<x>_concept_id: concept_code | concept_name`; adds that field of the concept as
 #     `<x>_concept_code` or `<x>_concept_name` (null for concept 0 or a concept missing from the vocabulary).
@@ -406,7 +406,6 @@ note:
       "language_source_value",
       "note_event_id",
       "note_event_field_concept_id",
-      "preferred_time",
     ]
   concept_cols:
     [

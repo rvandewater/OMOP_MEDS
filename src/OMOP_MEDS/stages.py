@@ -166,6 +166,7 @@ def _pre_meds(cfg: DictConfig) -> None:
     for key in ("tables_to_ignore", "pre_meds_chunked_tables"):
         options[key] = list(options[key])
     spec = MessyConfig.load(cfg.MESSY_config_fp)
+    _check_extension_columns(spec, _stage_options(cfg, "finalize_MEDS_metadata") or {})
     # The spec's join targets (`_table: joins:`) without a preprocessor, such as provider, are written as read.
     join_keys: dict[str, list[list[str]]] = {}
     for table in spec.event_tables:
@@ -182,6 +183,49 @@ def _pre_meds(cfg: DictConfig) -> None:
         )
     )
     _write_settings(cfg, out_dir, options, spec)
+
+
+def _check_extension_columns(spec: Any, finalize_options: dict) -> None:
+    """Fail before any work if an extension column category of the run's `finalize_MEDS_metadata` stage (as
+    `etl.raw_source_id_columns`) names a column no event block of `spec` emits: MEDS-Extract would reject it
+    only in that stage, after the whole extraction."""
+    from MEDS_extract.config import MessyConfig
+    from MEDS_extract.finalize_MEDS_metadata.finalize_MEDS_metadata import (
+        EXTENSION_COLUMN_FIELDS,
+    )
+
+    def emitters(messy: Any) -> dict[str, str]:
+        return {
+            c: t.input_prefix
+            for t in messy.event_tables
+            for e in t.events
+            for c in e.columns
+        }
+
+    emitted = emitters(spec)
+    for field in EXTENSION_COLUMN_FIELDS:
+        for col in finalize_options.get(field) or []:
+            if col not in emitted:
+                packaged = emitters(MessyConfig.load("OMOP")).get(col)
+                hint = (
+                    f" (the {packaged} table does in the packaged spec: was it removed?)"
+                    if packaged
+                    else ""
+                )
+                raise ValueError(
+                    f"`{col}` is listed in etl.{field} but no event block emits it{hint}: remove it from "
+                    f"etl.{field}."
+                )
+
+
+def _stage_options(cfg: DictConfig, name: str) -> dict | None:
+    """The options the pipeline gives its stage `name`, or None if it does not run it."""
+    for entry in cfg.get("stages") or []:
+        if entry == name:
+            return {}
+        if not isinstance(entry, str) and name in entry:
+            return dict(entry[name] or {})
+    return None
 
 
 def _write_settings(
@@ -395,15 +439,12 @@ def _split_settings(cfg: DictConfig) -> dict:
     package's."""
     from MEDS_transforms.stages.discovery import get_all_registered_stages
 
-    stages = {
-        s if isinstance(s, str) else next(iter(s)): s for s in cfg.get("stages") or []
-    }
-    if SPLIT_STAGE not in stages:
+    options = _stage_options(cfg, SPLIT_STAGE)
+    if options is None:
         return {}
-    entry = stages[SPLIT_STAGE]
     split_cfg = {
         **get_all_registered_stages()[SPLIT_STAGE].load().default_config,
-        **(({} if isinstance(entry, str) else entry[SPLIT_STAGE]) or {}),
+        **options,
     }
     return {
         "split_fracs": split_cfg["split_fracs"],

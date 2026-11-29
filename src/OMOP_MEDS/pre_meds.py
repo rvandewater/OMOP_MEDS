@@ -2,7 +2,7 @@
 
 import os
 import shutil
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import datetime
 from pathlib import Path
 
@@ -22,9 +22,12 @@ import polars.selectors as cs
 import pyarrow.parquet as pq
 import logging
 from omegaconf import OmegaConf, DictConfig
+from omop_schema.scan import scan_table
 
 from . import dataset_info, premeds_cfg
 from .omop_versions import (
+    EXTENSION_COLUMNS,
+    configured_columns,
     get_schema_loader,
     load_pre_meds_config,
     normalize_omop_version,
@@ -197,6 +200,55 @@ def migrate_legacy_batched_outputs(pre_MEDS_dir: Path) -> list[str]:
             logger.info(f"Renamed legacy batched output {legacy_dir} to {target}")
             renamed.append(target.name)
     return renamed
+
+
+def check_configured_columns(
+    table: str,
+    block: Mapping,
+    input_columns: Collection[str],
+    omop_version: str,
+    config_name: str,
+) -> None:
+    """Warn of the columns the table block `block` of the pre-MEDS config `config_name` reads that the input
+    `table` lacks: they are left out of its pre-MEDS table. A CDM column may be missing from an export of
+    another CDM version, or an incomplete one; any other column may be misspelled. Extension columns some exports
+    add (`EXTENSION_COLUMNS`) may be missing.
+
+    Raises:
+        ValueError: If the input has none of the `reference_cols` or none of the `datetime_resolver` columns:
+            no event of the table would get its concept, or its time.
+
+    Examples:
+        >>> block = {"reference_cols": ["note_type_concept_id"], "output_data_cols": ["note_date", "note_titel"]}
+        >>> check_configured_columns("note", block, ["note_type_concept_id"], "5.3", "omop_5.3.yaml")
+        >>> check_configured_columns("note", block, ["note_date"], "5.3", "omop_5.3.yaml")
+        Traceback (most recent call last):
+            ...
+        ValueError: The input note table has none of the reference_cols ['note_type_concept_id'] that omop_5.3.yaml configures for OMOP 5.3, so no note event would get its concept. ...
+    """
+    groups = configured_columns(block)
+    missing = [c for cols in groups.values() for c in cols if c not in input_columns]
+    for key, what in (("reference_cols", "concept"), ("datetime_resolver", "time")):
+        if groups[key] and set(groups[key]) <= set(missing):
+            raise ValueError(
+                f"The input {table} table has none of the {key} {groups[key]} that {config_name} configures "
+                f"for OMOP {omop_version}, so no {table} event would get its {what}. Check the column names, "
+                "and that omop_version (OMOP_VERSION) is the export's CDM version."
+            )
+    cdm = get_schema_loader(omop_version).get_polars_schema(table)
+    in_cdm = sorted({c for c in missing if c in cdm})
+    unknown = sorted(set(missing) - set(cdm) - EXTENSION_COLUMNS.get(table, set()))
+    if not (in_cdm or unknown):
+        return
+    message = (
+        f"The input {table} table lacks columns that {config_name} configures for OMOP {omop_version}; "
+        "they are left out of its pre-MEDS table."
+    )
+    if in_cdm:
+        message += f" CDM {omop_version} column(s) {in_cdm}: the export may be of another CDM version, or incomplete."
+    if unknown:
+        message += f" {unknown} are not CDM {omop_version} fields of {table}: they may be misspelled."
+    logger.warning(message)
 
 
 def decide_unknown_midnights(
@@ -391,7 +443,22 @@ def main(cfg: DictConfig) -> None:
         return fn
 
     pl.Config.set_streaming_chunk_size(50_000)  # default is ~200k–1M; tune downward
+    site_tables = (
+        set(OmegaConf.load(Path(site_config).expanduser())) if site_config else set()
+    )
     for table_name, preprocessor_cfg in preprocessors.items():
+        # Checked against the columns as read: parquet shards are read with every CDM column.
+        in_fp = get_table_path(OMOP_input_dir, table_name)
+        if in_fp and (as_read := scan_table(in_fp, None)) is not None:
+            check_configured_columns(
+                table_name,
+                preprocessor_cfg,
+                set(as_read.collect_schema().names()),
+                omop_version,
+                Path(site_config).name
+                if table_name in site_tables
+                else pre_meds_config_path(omop_version).name,
+            )
         # Always register the preprocessor function so it's available later
         add_preprocessor(table_name, preprocessor_cfg)
 

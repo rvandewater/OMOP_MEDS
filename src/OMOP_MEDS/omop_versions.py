@@ -18,6 +18,8 @@ __all__ = [
     "SITE_COMMON_KEYS",
     "SUPPORTED_OMOP_VERSIONS",
     "TABLE_BLOCK_KEYS",
+    "EXTENSION_COLUMNS",
+    "configured_columns",
     "get_schema_loader",
     "load_pre_meds_config",
     "load_pre_meds_tables",
@@ -40,6 +42,44 @@ TABLE_BLOCK_KEYS = frozenset(
 SITE_COMMON_KEYS = frozenset(
     {"metadata_cols_to_drop", "output_data_cols", "nlp_features"}
 )
+#: The `datetime_resolver` options that name input columns.
+RESOLVER_COLUMN_KEYS = (
+    "primary_datetime_col",
+    "primary_date_col",
+    "override_datetime_col",
+    "override_date_col",
+)
+#: Configured columns that are in no CDM version: extensions that some exports add, so an input may lack them.
+EXTENSION_COLUMNS = {
+    "note": {
+        # Last-edit times that keep notes from leaking into earlier predictions.
+        "xtn_note_last_edit_datetime",
+        "xtn_note_last_edit_date",
+        "source_concept_id",
+        "source_concept_name",
+        "encoding_source_value",
+        "language_source_value",
+    },
+    "condition_era": {"condition_occurrence_duration", "condition_occurrence_length"},
+}
+
+
+def configured_columns(block) -> dict[str, list[str]]:
+    """The input columns a pre-MEDS table block reads, by key.
+
+    Examples:
+        >>> configured_columns(load_pre_meds_tables("5.3").note)["datetime_resolver"]
+        ['note_datetime', 'note_date', 'xtn_note_last_edit_datetime', 'xtn_note_last_edit_date']
+    """
+    resolver = block.get("datetime_resolver") or {}
+    return {
+        "reference_cols": list(block.get("reference_cols") or []),
+        "output_data_cols": list(block.get("output_data_cols") or []),
+        "concept_lookup_cols": list(block.get("concept_lookup_cols") or {}),
+        "datetime_resolver": [
+            resolver[k] for k in RESOLVER_COLUMN_KEYS if resolver.get(k)
+        ],
+    }
 
 
 def normalize_omop_version(version: str | float) -> str:
