@@ -22,7 +22,7 @@ from e2e_demo_test import _stage_local_demo_omop
 from meds import DatasetMetadataSchema
 from MEDS_extract.config import MessyConfig
 from omegaconf import OmegaConf
-from omop_run import SCRIPTS_DIR, run_omop
+from omop_run import SCRIPTS_DIR, _pipeline_log, run_omop
 
 import OMOP_MEDS.pre_meds
 from OMOP_MEDS import EVENT_CFG, PRE_MEDS_COMMON_CFG, __version__
@@ -582,3 +582,28 @@ def test_without_a_dataset_version_the_cdm_release_names_the_build(
         record_provenance(tmp_path, tmp_path / PRE_MEDS_STAGE)
 
     assert json.loads(fp.read_text())["dataset_version"] == expected
+
+
+def test_a_spec_without_notes_that_keeps_link_id_fails_before_extracting(
+    raw: Path, tmp_path: Path
+):
+    # MEDS-Extract used to reject it only in finalize_MEDS_metadata, after the whole extraction.
+    spec = OmegaConf.load(str(EVENT_CFG))
+    spec.etl.dataset_name = "SITE"
+    del spec.note
+    OmegaConf.save(spec, tmp_path / "site.yaml")
+    out = tmp_path / "out"
+
+    result = run_omop(out, raw, spec=str(tmp_path / "site.yaml"), check=False)
+
+    assert result.returncode != 0
+    assert (
+        "`link_id` is listed in etl.raw_source_id_columns but no event block emits it "
+        "(the note table does in the packaged spec: was it removed?): remove it from "
+        "etl.raw_source_id_columns."
+        in result.stdout
+        + result.stderr
+        + _pipeline_log(out)
+    )
+    assert not (out / "data").exists()
+    assert not list(out.rglob("*.parquet"))

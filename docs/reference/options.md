@@ -89,10 +89,24 @@ See the [MEDS-Extract documentation](https://meds-extract.readthedocs.io/en/late
 | Key                   | Meaning                                                                                                                                                                                   |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `reference_cols`      | concept ID columns joined to the `concept` table to build the event code. List the mapped `*_concept_id` before its `*_source_concept_id`: the first is preferred, unless `prefer_source` |
-| `output_data_cols`    | columns kept in the pre-MEDS output. A listed column missing from the input is skipped without a warning, so use the CDM field names                                                      |
+| `output_data_cols`    | columns kept in the pre-MEDS output. A listed column missing from the input is left out, with a warning (below), so use the CDM field names                                               |
 | `concept_cols`        | columns kept from the concept join                                                                                                                                                        |
 | `concept_lookup_cols` | `<x>_concept_id: concept_code \| concept_name`; adds that field of the concept as `<x>_concept_code` or `<x>_concept_name` (null for concept 0 or a concept missing from the vocabulary)  |
 | `datetime_resolver`   | builds `preferred_time` from a primary and an optional later (last-edit) timestamp; see [Notes](../convert/notes.md#leakage-safe-note-times)                                              |
+
+Before it converts any table, `omop_pre_meds` checks each block against the columns of the input table as read. A
+configured column the input lacks is left out of the pre-MEDS table, with one warning per table that names the table,
+the columns, the OMOP version and the config file:
+
+```text
+The input observation table lacks columns that omop_5.3.yaml configures for OMOP 5.3; they are left out of its
+pre-MEDS table. CDM 5.3 column(s) ['unit_source_value']: the export may be of another CDM version, or incomplete.
+['value_as_numbr'] are not CDM 5.3 fields of observation: they may be misspelled.
+```
+
+The extension columns that only some exports have (`OMOP_MEDS.omop_versions.EXTENSION_COLUMNS`, such as the notes'
+last-edit times) are left out without a warning. An input table with none of a block's `reference_cols`, or none of its
+`datetime_resolver` columns, fails the run instead, as no event of the table would get its concept or its time.
 
 `configs/pre_MEDS/common.yaml` holds the settings shared by every version: `subject_id` (`person_id`),
 `admission_id` (`visit_occurrence_id`), `raw_data_extensions`, `metadata_cols_to_drop`, and the optional

@@ -2,7 +2,7 @@
 
 The configs are checked against the CDM tables and fields of `omop_schema`'s schemas, which its own tests hold
 to the official CDM specification, not only against each other: a configured column missing from the input is
-skipped without a warning, so a wrong field name silently drops data.
+left out, so a wrong field name drops data (with a warning).
 """
 
 import shutil
@@ -14,7 +14,9 @@ from omegaconf import OmegaConf
 from omop_run import run_omop
 
 from OMOP_MEDS.omop_versions import (
+    EXTENSION_COLUMNS,
     SUPPORTED_OMOP_VERSIONS,
+    configured_columns,
     get_schema_loader,
     load_pre_meds_config,
     load_pre_meds_tables,
@@ -40,37 +42,7 @@ CONFIGS = {
     for version in SUPPORTED_OMOP_VERSIONS
 }
 
-# Configured columns that are no CDM field, per table. They reach the pre-MEDS output when present.
-NON_CDM_COLUMNS = {
-    # Joined from care_site by the pre-MEDS step.
-    "visit_occurrence": {"care_site_name"},
-    "note": {
-        # Built by the datetime_resolver.
-        "preferred_time",
-        # Last-edit extension columns that keep notes from leaking into earlier predictions.
-        "xtn_note_last_edit_datetime",
-        "xtn_note_last_edit_date",
-        # In no CDM version; kept for exports that add them.
-        "source_concept_id",
-        "source_concept_name",
-        "encoding_source_value",
-        "language_source_value",
-    },
-    # In no CDM version; kept for exports that add them.
-    "condition_era": {"condition_occurrence_duration", "condition_occurrence_length"},
-}
-
 CONSECUTIVE_VERSIONS = list(zip(SUPPORTED_OMOP_VERSIONS, SUPPORTED_OMOP_VERSIONS[1:]))
-
-
-def _configured_columns(block: dict) -> set[str]:
-    resolver = block.get("datetime_resolver") or {}
-    return {
-        *(block.get("reference_cols") or []),
-        *(block.get("output_data_cols") or []),
-        *(block.get("concept_lookup_cols") or {}),
-        *resolver.values(),
-    }
 
 
 # --- versions ----------------------------------------------------------------------------------------------
@@ -106,9 +78,9 @@ def test_every_supported_version_has_a_config_and_a_schema(version):
 def test_configured_tables_and_columns_are_cdm_fields(version):
     unknown = {
         table: sorted(
-            _configured_columns(block)
+            set().union(*configured_columns(block).values())
             - set(CDM[version].get(table, {}))
-            - NON_CDM_COLUMNS.get(table, set())
+            - EXTENSION_COLUMNS.get(table, set())
         )
         for table, block in CONFIGS[version].items()
     }

@@ -244,7 +244,7 @@ Before reporting completion, verify and summarize:
 
 ### Add support for a new OMOP source column
 
-1. Confirm the column exists in OMOP 5.3, 5.4 or 5.5 (the `omop_schema` schemas follow the CDM specification), or list it as a known extension in `NON_CDM_COLUMNS` in `tests/test_omop_versions.py`.
+1. Confirm the column exists in OMOP 5.3, 5.4 or 5.5 (the `omop_schema` schemas follow the CDM specification), or list it as a known extension in `EXTENSION_COLUMNS` in `src/OMOP_MEDS/omop_versions.py`.
 2. Add the column to the relevant `output_data_cols` only when it is needed downstream.
 3. Ensure the column survives metadata-column dropping if required.
 4. Add event config usage only if it should become a MEDS event field.

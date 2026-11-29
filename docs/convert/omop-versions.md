@@ -55,8 +55,9 @@ shared by all versions, so no MEDS event field reads them yet. The new `pack_con
 
 ## How the configs stay correct
 
-A configured column missing from the input is skipped without a warning, so a misspelled column silently drops
-data. `tests/test_omop_versions.py` therefore checks every configured column against the `omop_schema` schemas,
+A configured column missing from the input is left out of the pre-MEDS table, with a
+[warning](../reference/options.md#pre-meds-table-configs), so a misspelled column drops data.
+`tests/test_omop_versions.py` therefore checks every configured column against the `omop_schema` schemas,
 which that package tests against the official CDM field lists. It also requires tables the CDM left unchanged
 between versions to be configured identically, so a fix made in one version's file is made in the others.
 
