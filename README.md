@@ -366,8 +366,8 @@ meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMO
 
 - `midnight_is_unknown_time` (`false`, `true` or `auto`; default `false`): whether a `*_datetime` of exactly 00:00:00
     is an unknown time, as the CDM's general conventions fill it, and is timed like an empty one (see
-    [Differences with the original meds_etl_omop](#differences-with-the-original-meds_etl_omop)). The pre-check
-    ([#63](https://github.com/rvandewater/OMOP_MEDS/issues/63)) profiles the source and recommends a value.
+    [Differences with the original meds_etl_omop](#differences-with-the-original-meds_etl_omop)). The
+    [pre-check](#pre-check-omop-meds-precheck) profiles the source and recommends a value.
 
     - `false` (default) keeps every midnight. If the source fills unknown times with midnight, those events sort
         before the rest of their day and can leak into predictions made that day.
