@@ -383,8 +383,13 @@ def join_concept(
                     right_on="concept_id",
                     how="left",
                 )
+                # Concept codes (e.g. "8462-4") are portable across OMOP databases; raw
+                # concept IDs are OMOP-internal. Fall back to the concept ID only when the
+                # concept is missing from the vocabulary table. See #48.
                 df = df.with_columns(
-                    pl.col(reference_cols).alias("preferred_concept_name"),
+                    pl.col("concept_code")
+                    .fill_null(pl.col(reference_cols[0]).cast(pl.Utf8))
+                    .alias("preferred_concept_name"),
                     pl.col("vocabulary_id").alias("preferred_vocabulary_name"),
                     pl.col(reference_cols[0]).alias("preferred_concept_id"),
                 )

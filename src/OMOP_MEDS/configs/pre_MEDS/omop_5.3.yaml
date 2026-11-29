@@ -294,7 +294,7 @@ drug_era:
       "drug_exposure_count",
       "gap_days",
     ]
-  concept_cols: ["vocabulary_id"]
+  concept_cols: ["vocabulary_id", "concept_code"]
 # TODO: join with visit
 visit_detail:
   reference_cols: ["visit_detail_concept_id", "visit_detail_source_concept_id"]

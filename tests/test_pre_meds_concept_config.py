@@ -112,3 +112,14 @@ def test_observation_prefers_mapped_concept_unless_prefer_source(
     }
 
     assert _resolve("observation", version, rows, prefer_source) == [expected]
+@pytest.mark.parametrize("version", OMOP_VERSIONS)
+@pytest.mark.parametrize(
+    ("table", "id_col"),
+    [("drug_era", "drug_concept_id"), ("condition_era", "condition_concept_id")],
+)
+def test_single_reference_col_resolves_concept_code(table, version, id_col):
+    # Single-reference tables must resolve to the vocabulary concept_code (here "8462-4"),
+    # not the OMOP-internal concept_id 3012888. Regression test for #48.
+    rows = {id_col: [3012888]}
+
+    assert _resolve(table, version, rows) == [("LOINC", "8462-4")]
