@@ -69,12 +69,18 @@ def runs(tmp_path_factory):
         "skip_stages=[sumeds_enrich]",
         "overrides=['++stage_cfg.visit_specialty=false']",
     )
+    run_omop(
+        tmp / "all",
+        tmp / "raw",
+        "skip_stages=[sumeds_enrich]",
+        "overrides=['++stage_cfg.visit_specialty_on_all_events=true']",
+    )
     events = {
         run: pl.concat(
             pl.read_parquet(fp)
             for fp in sorted((tmp / run / "data").rglob("*.parquet"))
         )
-        for run in ("on", "off")
+        for run in ("on", "off", "all")
     }
     return visits, events, pl.read_parquet(tmp / "on/metadata/codes.parquet")
 
@@ -134,3 +140,34 @@ def test_specialty_codes_are_described(runs):
         described[f"VISIT_DETAIL_SPECIALTY//{INTERNAL_MEDICINE}"] == "Internal Medicine"
     )
     assert described["VISIT_SPECIALTY//specialty_source_value//Cardiology"] is None
+
+
+def test_on_all_events_every_event_of_a_visit_gets_its_specialty(runs):
+    visits, events, _ = runs
+    on, every = events["on"], events["all"]
+    specialty_of = {"1": INTERNAL_MEDICINE, "2": "specialty_source_value//Cardiology"}
+    expected = visits.select(
+        pl.col("visit_occurrence_id").cast(pl.Int64),
+        pl.col("provider_id")
+        .replace_strict(specialty_of, default=None, return_dtype=pl.String)
+        .alias("expected"),
+    )
+    linked = every.join(expected, on="visit_occurrence_id")
+    assert (
+        linked.filter(pl.col("expected").is_not_null()).height
+        > on["visit_specialty"].is_not_null().sum()
+    )
+    assert linked["visit_specialty"].eq_missing(linked["expected"]).all(), (
+        "every event of a visit has the visit's specialty, and none where the visit has none"
+    )
+    assert (
+        every.filter(pl.col("visit_occurrence_id").is_null())["visit_specialty"]
+        .is_null()
+        .all()
+    )
+    # Nothing else changes.
+    assert (
+        every.drop("visit_specialty")
+        .sort(pl.all())
+        .equals(on.drop("visit_specialty").sort(pl.all()))
+    )

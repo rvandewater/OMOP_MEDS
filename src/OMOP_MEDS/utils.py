@@ -90,6 +90,65 @@ def finish_codes_metadata(
     return codes_dest
 
 
+def fill_visit_specialty(cohort_dir: Path) -> int:
+    """Give every event of a visit the visit's provider specialty in `visit_specialty`; returns how many events
+    got one.
+
+    The specialty is taken from the visit's start event, the one `visit_occurrence` event that carries it. A visit
+    belongs to one subject, so each data shard holds all of its visits' events and is filled on its own, in place
+    (written to a temporary file, then swapped in), keeping its row order. Events that already have a specialty
+    (visit_detail start events, with their segment's) and events without a `visit_occurrence_id` are unchanged.
+
+    Examples:
+        >>> import tempfile
+        >>> from datetime import datetime
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     fp = Path(d, "data", "train", "0.parquet")
+        ...     fp.parent.mkdir(parents=True)
+        ...     pl.DataFrame({
+        ...         "subject_id": [1, 1, 1, 1, 1],
+        ...         "time": [datetime(2020, 1, 1, h) for h in range(5)],
+        ...         "code": ["Visit//IP//start", "LOINC//1", "VISIT_DETAIL//Visit//IP//start", "LOINC//2", "X"],
+        ...         "visit_occurrence_id": [7, 7, 7, 8, None],
+        ...         "visit_specialty": ["Medicare Specialty//11", None, "NUCC//X", None, None],
+        ...         "table_name": ["visit_occurrence", "measurement", "visit_detail", "measurement", "person"],
+        ...     }).write_parquet(fp)
+        ...     n = fill_visit_specialty(Path(d))
+        ...     out = pl.read_parquet(fp)
+        >>> n, out["visit_specialty"].to_list()
+        (1, ['Medicare Specialty//11', 'Medicare Specialty//11', 'NUCC//X', None, None])
+    """
+    filled = 0
+    for fp in sorted((cohort_dir / "data").rglob("*.parquet")):
+        df = pl.scan_parquet(fp)
+        if not {"visit_specialty", "visit_occurrence_id", "table_name"} <= set(
+            df.collect_schema().names()
+        ):
+            continue
+        visits = (
+            df.filter(
+                (pl.col("table_name") == "visit_occurrence")
+                & pl.col("visit_specialty").is_not_null()
+            )
+            .group_by("visit_occurrence_id")
+            .agg(pl.col("visit_specialty").min().alias("_visit_specialty"))
+        )
+        out = df.join(
+            visits, on="visit_occurrence_id", how="left", maintain_order="left"
+        ).with_columns(
+            pl.coalesce("visit_specialty", "_visit_specialty").alias("visit_specialty"),
+            (
+                pl.col("visit_specialty").is_null()
+                & pl.col("_visit_specialty").is_not_null()
+            ).alias("_filled"),
+        )
+        filled += out.select(pl.col("_filled").sum()).collect().item()
+        tmp_fp = fp.with_name(f".{fp.name}.tmp")
+        out.drop("_visit_specialty", "_filled").sink_parquet(tmp_fp)
+        os.replace(tmp_fp, fp)
+    return filled
+
+
 def code_concept_links(pre_MEDS_dir: Path, event_cfg) -> pl.DataFrame:
     """Returns the OMOP concept each event code stands for, as `code`, `concept_id`: one row per code.
 
