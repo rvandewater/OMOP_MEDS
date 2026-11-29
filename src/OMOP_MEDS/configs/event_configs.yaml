@@ -168,15 +168,19 @@ device_exposure:
     visit_occurrence_id: $visit_occurrence_id
     table_name: $table_name
 
+# Eras (dose_era, drug_era, condition_era) are spans the CDM derives by collapsing the drug exposures or condition
+# occurrences of one concept, not new clinical facts. They use the same concepts as those rows, so without the
+# DOSE_ERA, DRUG_ERA and CONDITION_ERA prefixes an era start or end would have the code of a drug exposure or a
+# diagnosis (e.g. SNOMED//44054006//start) and count as one.
 dose_era:
   dose_era:
-    code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
+    code: f"DOSE_ERA//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
     time: ($dose_era_start_date @ 11:59:59 p.m.)
     numeric_value: $dose_value
     unit: $unit_concept_code
     table_name: $table_name
   dose_era_end:
-    code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
+    code: f"DOSE_ERA//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
     time: ($dose_era_end_date @ 11:59:59 p.m.)
     numeric_value: $dose_value
     unit: $unit_concept_code
@@ -194,14 +198,15 @@ condition_occurrence:
     visit_occurrence_id: $visit_occurrence_id
     table_name: $table_name
 
+# DRUG_ERA prefix: see dose_era.
 drug_era:
   drug_era:
-    code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
+    code: f"DRUG_ERA//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
     time: ($drug_era_start_date @ 11:59:59 p.m.)
     numeric_value: $drug_exposure_count
     table_name: $table_name
   drug_era_end:
-    code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
+    code: f"DRUG_ERA//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
     time: ($drug_era_end_date @ 11:59:59 p.m.)
     numeric_value: $drug_exposure_count
     table_name: $table_name
@@ -214,14 +219,15 @@ procedure_occurrence:
     visit_occurrence_id: $visit_occurrence_id
     table_name: $table_name
 
+# CONDITION_ERA prefix: see dose_era.
 condition_era:
   condition_era:
-    code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
+    code: f"CONDITION_ERA//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
     time: ($condition_era_start_date @ 11:59:59 p.m.)
     numeric_value: $condition_occurrence_count
     table_name: $table_name
   condition_era_end:
-    code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
+    code: f"CONDITION_ERA//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
     time: ($condition_era_end_date @ 11:59:59 p.m.)
     numeric_value: $condition_occurrence_count
     table_name: $table_name

@@ -30,6 +30,30 @@ An event's code is `<vocabulary_id>//<concept_code>` of its concept, from the
 `visit_occurrence`, so its codes carry a prefix: a transfer to an inpatient unit is `VISIT_DETAIL//Visit//IP//start`,
 an inpatient admission `Visit//IP//start`. See [Visits](../convert/visits.md#visit_detail-icu-stays-and-transfers).
 
+## Era prefixes: `CONDITION_ERA//`, `DRUG_ERA//`, `DOSE_ERA//`
+
+The [eras](https://ohdsi.github.io/CommonDataModel/cdm54.html#condition_era) are spans the CDM derives by collapsing
+the condition occurrences or drug exposures of one concept with a persistence window, not new clinical facts. They
+use the same concepts as those rows, so their codes carry the era's table as a prefix:
+
+| Table                  | Concept         | MEDS codes                                                       |
+| ---------------------- | --------------- | ---------------------------------------------------------------- |
+| `condition_occurrence` | SNOMED 44054006 | `SNOMED//44054006//start`, `SNOMED//44054006//end`               |
+| `condition_era`        | SNOMED 44054006 | `CONDITION_ERA//SNOMED//44054006//start`, `...//end`             |
+| `drug_exposure`        | RxNorm 6809     | `RxNorm//6809//start`, `RxNorm//6809//end`                       |
+| `drug_era`, `dose_era` | RxNorm 6809     | `DRUG_ERA//RxNorm//6809//start`, `DOSE_ERA//RxNorm//6809//start` |
+
+A predicate for a diagnosis or a drug exposure, such as `SNOMED//44054006//start`, therefore matches only the
+recorded occurrences, not the start or end of an era. To also match eras, name their codes, e.g. with the regular
+expression `^(CONDITION_ERA//)?SNOMED//44054006//start$`. A fallback code keeps the prefix too
+(`CONDITION_ERA//OMOP_condition_era//UNK//start`).
+
+!!! note "Before 0.7.0 eras had the codes of the rows they are derived from"
+
+    Up to 0.6, a condition era started with the code of a diagnosis and a drug or dose era with that of a drug
+    exposure, so predicates for diagnoses and drug exposures also counted era starts and ends
+    ([#88](https://github.com/rvandewater/OMOP_MEDS/issues/88)). The events are the same; only their codes changed.
+
 ## Fallbacks: `OMOP_<table>//` and `UNK`
 
 | Situation                                            | Code                                       | Example                                                                                                   |
@@ -86,8 +110,8 @@ vocabulary tables, each code gets:
 - `description`: the `concept_name` in the `concept` table;
 - `parent_codes`: the `vocabulary_id//concept_code` of every concept it "Maps to" in
     [`concept_relationship`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept_relationship). A standard
-    concept maps to itself, so a code ending in its `concept_id` gets its own vocabulary code (e.g. `LOINC//718-7`),
-    while a code that already is that vocabulary code does not list itself;
+    concept maps to itself, so a prefixed code (e.g. `CONDITION_ERA//SNOMED//44054006//start`) lists the vocabulary
+    code of its concept (`SNOMED//44054006`), while a code that already is that vocabulary code does not list itself;
 - `vocabulary_id` and `concept_code` of the concept.
 
 The file validates against [`meds.CodeMetadataSchema`](https://github.com/Medical-Event-Data-Standard/meds#the-codemetadataschema-schema).

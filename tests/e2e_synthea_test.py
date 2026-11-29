@@ -50,6 +50,7 @@ EXPECTED_CODE_PREFIXES = {
     "RxNorm",
     "Visit",
     "OMOP_observation_period",
+    "CONDITION_ERA",
     "MEDS_BIRTH",
     "MEDS_DEATH",
     *STATIC_CODE_PREFIXES,
@@ -184,11 +185,20 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
             pl.col("table_name").is_in(["drug_exposure", "drug_era", "condition_era"])
         )["code"]
         .str.replace(r"//(start|end)$", "")
+        .str.replace(r"^(CONDITION|DRUG)_ERA//", "")
         .to_list()
     )
     assert concept_codes and concept_codes <= vocabulary_codes, sorted(
         concept_codes - vocabulary_codes
     )[:10]
+    # Condition era codes carry the CONDITION_ERA prefix, so none equals a diagnosis code (#88). (Synthea27Nj's
+    # drug_era and dose_era tables are empty.)
+    codes_by_table = dict(
+        events.group_by("table_name").agg(pl.col("code").unique()).iter_rows()
+    )
+    era_codes = set(codes_by_table["condition_era"])
+    assert era_codes and all(c.startswith("CONDITION_ERA//") for c in era_codes)
+    assert not era_codes & set(codes_by_table["condition_occurrence"])
     # Synthea writes one visit_detail segment per visit, coded like it but kept apart by the prefix.
     detail_codes = dict(
         events.filter(pl.col("code").str.starts_with("VISIT_DETAIL//"))

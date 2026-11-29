@@ -15,8 +15,8 @@ from OMOP_MEDS.pre_meds_utils import extract_codes_metadata, join_concept
 from OMOP_MEDS.utils import enrich_codes_metadata_with_athena, finish_codes_metadata
 
 # Concept 10's concept_code is "20", and concept 20 exists in the same vocabulary: a code keyed by
-# concept_code ("VOC//20" from measurement) and one keyed by concept_id ("VOC//20//start" from drug_era)
-# share their concept component but stand for different concepts.
+# concept_code ("VOC//20" from measurement) and one keyed by concept_id ("DRUG_ERA//VOC//20//start" from
+# drug_era) share their concept component but stand for different concepts.
 CONCEPT = pl.DataFrame(
     {
         "concept_id": [10, 20, 30, 40, 2000000001],
@@ -31,12 +31,12 @@ CONCEPT = pl.DataFrame(
         "concept_code": ["20", "D20", "S30", "D40", "L1"],
     }
 )
-# Targets 31 and 50 are not in the source concept table.
+# Targets 31 and 50 are not in the source concept table; standard concepts 30 and 40 map to themselves.
 CONCEPT_RELATIONSHIP = pl.DataFrame(
     {
-        "concept_id_1": [10, 10, 30, 2000000001],
-        "concept_id_2": [30, 31, 30, 50],
-        "relationship_id": ["Maps to"] * 4,
+        "concept_id_1": [10, 10, 30, 40, 2000000001],
+        "concept_id_2": [30, 31, 30, 40, 50],
+        "relationship_id": ["Maps to"] * 5,
     }
 )
 
@@ -59,6 +59,14 @@ def _write_dataset(root: Path) -> tuple[Path, Path]:
             "table_name": ["measurement"] * 3,
         }
     ).write_parquet(pre_MEDS_dir / "measurement.parquet")
+    pl.DataFrame(
+        {
+            "preferred_vocabulary_name": ["VOC"],
+            "preferred_concept_name": ["20"],
+            "preferred_concept_id": [10],
+            "table_name": ["observation"],
+        }
+    ).write_parquet(pre_MEDS_dir / "observation.parquet")
     pl.DataFrame(
         {
             "preferred_vocabulary_name": ["VOC", "VOC"],
@@ -85,12 +93,12 @@ def _write_dataset(root: Path) -> tuple[Path, Path]:
                 "VOC//20",
                 "LOCAL//L1",
                 "OMOP_measurement//measurement_concept_id:60,61",
-                "VOC//20//start",
-                "VOC//20//end",
+                "DRUG_ERA//VOC//20//start",
+                "DRUG_ERA//VOC//20//end",
                 "VOC//D40//start",
                 "VOC//20",
                 "MEDS_BIRTH",
-                "VOC//D40//start",
+                "DRUG_ERA//VOC//D40//start",
                 "MEDS_DEATH",
             ],
             "table_name": [
@@ -100,7 +108,7 @@ def _write_dataset(root: Path) -> tuple[Path, Path]:
                 "drug_era",
                 "drug_era",
                 "drug_exposure",
-                "measurement",
+                "observation",
                 "person_death",
                 "drug_era",
                 None,
@@ -122,24 +130,39 @@ def test_codes_are_described_by_the_concept_they_were_built_from(tmp_path):
     table = pq.read_table(codes_fp)
     CodeMetadataSchema.validate(table)
     codes = pl.from_arrow(table)
-    assert codes.height == codes["code"].n_unique() == 8
+    assert codes.height == codes["code"].n_unique() == 9
     rows = _rows(codes)
 
     # concept_code-keyed code: concept 10, not concept 20 whose concept_id equals the code component.
     lab = rows["VOC//20"]
     assert (lab["concept_id"], lab["description"]) == (10, "Lab ten")
-    assert (lab["tables"], lab["occurrence_count"]) == (["measurement"], 2)
+    # A code two tables emit is one row, counted over both tables.
+    assert (lab["tables"], lab["occurrence_count"]) == (
+        ["measurement", "observation"],
+        2,
+    )
     # Every "Maps to" target in the concept table, in one list; the missing target 31 is skipped.
     assert lab["parent_codes"] == ["STD//S30"]
     # A concept_id-keyed code (as drug_era had up to 0.6) is linked to concept 20.
     for suffix in ("//start", "//end"):
-        drug = rows[f"VOC//20{suffix}"]
+        drug = rows[f"DRUG_ERA//VOC//20{suffix}"]
         assert (drug["concept_id"], drug["description"]) == (20, "Drug twenty")
-    # A code two tables emit is one row, counted over both tables.
-    shared = rows["VOC//D40//start"]
-    assert shared["description"] == "Drug forty"
-    assert shared["tables"] == ["drug_era", "drug_exposure"]
-    assert shared["occurrence_count"] == 2
+    # A drug era and a drug exposure of one concept are two codes (#88) with the same concept metadata. The
+    # prefixed era code lists the vocabulary code of its concept as parent; the exposure code is that code.
+    exposure, era = rows["VOC//D40//start"], rows["DRUG_ERA//VOC//D40//start"]
+    assert (exposure["tables"], era["tables"]) == (["drug_exposure"], ["drug_era"])
+    for row in (exposure, era):
+        assert (row["concept_id"], row["description"], row["occurrence_count"]) == (
+            40,
+            "Drug forty",
+            1,
+        )
+        assert (row["vocabulary_id"], row["concept_code"]) == ("VOC", "D40")
+    assert (exposure["base_code"], era["base_code"]) == (
+        "VOC//D40",
+        "DRUG_ERA//VOC//D40",
+    )
+    assert (exposure["parent_codes"], era["parent_codes"]) == (None, ["VOC//D40"])
     # A custom concept whose only "Maps to" target is missing from the source concept table.
     local = rows["LOCAL//L1"]
     assert (local["description"], local["parent_codes"]) == ("Local lab", None)
@@ -279,9 +302,9 @@ def test_athena_fallback_only_fills_gaps(tmp_path):
                 assert after[key][column] == row[column], (key, column)
     # The source "Maps to" target missing from the source concept table is resolved through Athena.
     assert after["LOCAL//L1"]["parent_codes"] == ["STD//S50"]
-    # "VOC//20//start" stands for concept 20, which Athena lacks. Matched as a VOCABULARY//CODE string it
-    # would hit concept 10 (concept_code "20") and get its Athena "Maps to" parent.
-    assert after["VOC//20//start"]["parent_codes"] is None
+    # "DRUG_ERA//VOC//20//start" stands for concept 20, which Athena lacks. Matched by its VOCABULARY//CODE
+    # part it would hit concept 10 (concept_code "20") and get its Athena "Maps to" parent.
+    assert after["DRUG_ERA//VOC//20//start"]["parent_codes"] is None
     # A concept missing from the source tables is described and mapped through Athena.
     fallback = after["OMOP_measurement//measurement_concept_id:60,61"]
     assert fallback["description"] == "Athena lab sixty"

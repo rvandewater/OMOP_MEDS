@@ -1,7 +1,8 @@
 """Codes built from an OMOP concept end in its `concept_code`, never in its `concept_id`.
 
 A `concept_id` can equal the `concept_code` of another concept in the same vocabulary, so a code ending in one
-collides with a real code (#48). All vocabularies, codes and names below are synthetic.
+collides with a real code (#48). Era codes carry a prefix, so they never equal the code of the drug exposure or
+condition occurrence they are derived from (#88). All vocabularies, codes and names below are synthetic.
 """
 
 import polars as pl
@@ -26,10 +27,17 @@ CONCEPT = pl.LazyFrame(
 CONCEPT_IDS = [10, 20, 999, 0]
 TABLES = ["drug_exposure", "drug_era", "condition_era", "specimen", "device_exposure"]
 BOUNDARY = r"//(start|end)$"
+# Each era table and the table whose rows the CDM collapses into its eras.
+ERA_SOURCES = {
+    "condition_era": "condition_occurrence",
+    "drug_era": "drug_exposure",
+    "dose_era": "drug_exposure",
+}
 
 
 def _codes(table: str, version: str) -> pl.DataFrame:
-    """(event, code without //start or //end, concept_id) for each concept in `CONCEPT_IDS`."""
+    """(event, full_code, code, concept_id) for each concept in `CONCEPT_IDS`; `code` is `full_code` without
+    //start or //end and, for an era, without its `<TABLE>//` prefix."""
     block = OmegaConf.to_container(load_pre_meds_tables(version)[table])
     block.pop("datetime_resolver", None)
     rows = {SUBJECT_ID: [1] * len(CONCEPT_IDS)}
@@ -40,12 +48,19 @@ def _codes(table: str, version: str) -> pl.DataFrame:
         pl.LazyFrame({SUBJECT_ID: [1]}),
     )
     events = OmegaConf.load(EVENT_CFG)[table]
+    era_prefix = f"^{table.upper()}//" if table in ERA_SOURCES else "^$"
     return pl.concat(
         pre_meds.select(
             event=pl.lit(name),
-            code=Parser()(str(event["code"])).polars_expr.str.replace(BOUNDARY, ""),
+            full_code=Parser()(str(event["code"])).polars_expr,
             concept_id=pl.col("preferred_concept_id").fill_null(0),
-        ).collect()
+        )
+        .with_columns(
+            code=pl.col("full_code")
+            .str.replace(BOUNDARY, "")
+            .str.replace(era_prefix, "")
+        )
+        .collect()
         for name, event in events.items()
     )
 
@@ -76,9 +91,28 @@ def test_codes_end_in_the_concept_code(table, version):
 def test_device_start_and_end_codes_match(version):
     codes = _codes("device_exposure", version)
     start, end = (
-        codes.filter(pl.col("event") == event).drop("event").sort("concept_id").rows()
+        codes.filter(pl.col("event") == event)
+        .drop("event", "full_code")
+        .sort("concept_id")
+        .rows()
         for event in ("device_exposure", "device_exposure_end")
     )
 
     assert len(start) == len(CONCEPT_IDS)
     assert start == end
+
+
+@pytest.mark.parametrize("version", SUPPORTED_OMOP_VERSIONS)
+@pytest.mark.parametrize("era, source", ERA_SOURCES.items())
+def test_era_codes_do_not_collide_with_their_source_events(era, source, version):
+    era_codes, source_codes = _codes(era, version), _codes(source, version)
+
+    # Every era code, fallbacks included, carries the era's prefix, so a predicate for a diagnosis or a drug
+    # exposure (e.g. `VOC//20//start`) never matches an era start or end.
+    assert era_codes["full_code"].str.starts_with(f"{era.upper()}//").all()
+    assert not set(era_codes["full_code"]) & set(source_codes["full_code"])
+    # Behind the prefix, an era of a known concept has the code of the rows it was derived from.
+    known = pl.col("concept_id").is_in([10, 20])
+    assert set(era_codes.filter(known)["code"]) == set(
+        source_codes.filter(known)["code"]
+    )
