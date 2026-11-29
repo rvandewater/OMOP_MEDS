@@ -124,12 +124,18 @@ def pre_meds_config(
             ...
         ValueError: Unknown pre-MEDS option(s) ['typo']; known: ...
     """
-    known = {*PRE_MEDS_DEFAULTS, "do_overwrite", "required_tables"}
+    known = {*PRE_MEDS_DEFAULTS, "do_overwrite", "required_tables", "join_keys"}
     if unknown := sorted(set(options) - known):
         raise ValueError(
             f"Unknown pre-MEDS option(s) {unknown}; known: {sorted(known)}"
         )
-    cfg = {"do_overwrite": False, "required_tables": [], **PRE_MEDS_DEFAULTS, **options}
+    cfg = {
+        "do_overwrite": False,
+        "required_tables": [],
+        "join_keys": {},
+        **PRE_MEDS_DEFAULTS,
+        **options,
+    }
     cfg["raw_input_dir"] = str(raw_input_dir)
     cfg["pre_MEDS_dir"] = str(pre_MEDS_dir)
     return OmegaConf.create(cfg)
@@ -156,31 +162,38 @@ def _pre_meds(cfg: DictConfig) -> None:
     for key in ("tables_to_ignore", "pre_meds_chunked_tables"):
         options[key] = list(options[key])
     spec = MessyConfig.load(cfg.MESSY_config_fp)
-    required_tables = sorted(spec.needed_source_columns())
+    # The spec's join targets (`_table: joins:`) without a preprocessor, such as provider, are written as read.
+    join_keys: dict[str, list[list[str]]] = {}
+    for table in spec.event_tables:
+        for join in table.joins:
+            join_keys.setdefault(join.input_prefix, []).append(list(join.right_on))
     pre_meds_main(
         pre_meds_config(
             cfg.input_dir,
             out_dir,
             do_overwrite=bool(cfg.get("do_overwrite", False)),
-            required_tables=required_tables,
+            required_tables=spec.needed_source_columns(),
+            join_keys=join_keys,
             **options,
         )
     )
-    _write_settings(cfg, out_dir, options, Path(spec.source_fp))
+    _write_settings(cfg, out_dir, options, spec)
 
 
 def _write_settings(
-    cfg: DictConfig, out_dir: Path, options: dict[str, Any], spec_fp: Path
+    cfg: DictConfig, out_dir: Path, options: dict[str, Any], spec: Any
 ) -> None:
     """Write `SETTINGS_FILE`: what of this run is not implied by the OMOP_MEDS version.
 
     That is the options but batching (`pre_meds_*`, which does not change the output), with the resolved OMOP
     version and `tables_to_ignore` as its difference from the default; the input's tables and source and
-    vocabulary versions (`_input_provenance`); the split settings; and, only for a config that is not the
-    packaged one, a hash of it. Empty values are left out, and no paths are recorded.
+    vocabulary versions (`_input_provenance`); the tables of the spec written as read; the registered spec
+    (`_registered_spec`); the split settings; and, only for a config that is not the packaged one, a hash of it.
+    Empty values are left out, and no paths are recorded.
     """
     from . import __version__, dataset_info
-    from .omop_versions import normalize_omop_version
+    from .omop_versions import load_pre_meds_tables, normalize_omop_version
+    from .pre_meds import METADATA_TABLES
     from .unknown_times import read_decisions
 
     omop_version = normalize_omop_version(
@@ -195,7 +208,13 @@ def _write_settings(
         "tables_to_ignore_added": sorted(ignored - default),
         "tables_to_ignore_removed": sorted(default - ignored),
         **_input_provenance(Path(cfg.input_dir), out_dir, omop_version),
-        **_custom_config(spec_fp, omop_version),
+        "tables_passed_through": sorted(
+            spec.needed_source_columns().keys()
+            - load_pre_meds_tables(omop_version).keys()
+            - set(METADATA_TABLES)
+        ),
+        **_registered_spec(spec.spec_ref),
+        **_custom_config(Path(spec.source_fp), omop_version),
         "splits": _split_settings(cfg),
         "midnight_decisions": read_decisions(out_dir) or [],
     }
@@ -210,6 +229,33 @@ def _write_settings(
     (out_dir / SETTINGS_FILE).write_text(
         json.dumps(settings, default=lambda v: OmegaConf.to_container(v, resolve=True))
     )
+
+
+def _registered_spec(spec_ref: str) -> dict[str, str]:
+    """The `MEDS_extract.pipelines` entry point that registers the spec `spec_ref` (the `pkg://` reference a
+    stage gets), and the name and version of the distribution that provides it; {} for a spec given by path.
+
+    Examples:
+        >>> from OMOP_MEDS import __version__
+        >>> spec = _registered_spec("pkg://OMOP_MEDS.configs.event_configs.yaml")
+        >>> spec["spec_name"], spec["spec_distribution"], spec["spec_distribution_version"] == __version__
+        ('OMOP', 'OMOP-MEDS', True)
+        >>> _registered_spec("/specs/site.yaml")
+        {}
+    """
+    from importlib.metadata import entry_points
+
+    from MEDS_extract.config import MessyConfig
+
+    for ep in entry_points(group=MessyConfig.PIPELINES_ENTRY_POINT_GROUP):
+        module, _, filename = ep.value.partition(":")
+        if ep.dist and spec_ref == f"pkg://{module}.{filename.replace('/', '.')}":
+            return {
+                "spec_name": ep.name,
+                "spec_distribution": ep.dist.name,
+                "spec_distribution_version": ep.dist.version,
+            }
+    return {}
 
 
 def _input_provenance(input_dir: Path, out_dir: Path, omop_version: str) -> dict:

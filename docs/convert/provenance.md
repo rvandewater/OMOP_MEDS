@@ -37,6 +37,10 @@ beyond what the OMOP_MEDS version implies:
     concept (see [Date-only and midnight times](times.md#midnight-times-midnight_is_unknown_time));
 - `splits`: the split fractions, `seed`, `n_subjects_per_shard` and `external_splits` (whether external splits were
     given);
+- `tables_passed_through`: the tables the spec reads that have no pre-MEDS config, written as read (such as
+    [join targets](../tutorials/custom-config.md#extension-columns-from-other-tables-spec-joins));
+- `spec_name`, `spec_distribution` and `spec_distribution_version`: the registered spec that built the dataset (its
+    `MEDS_extract.pipelines` entry point, and the package providing it), unless the spec was given by path;
 - `custom_config: true` and `config_sha256`, only when the spec or a pre-MEDS config is not the packaged one;
 - `omop_meds_version`, `meds_extract_version`, `meds_transforms_version` and `athena_fallback` (whether
     `athena_csv_dir` was set).
@@ -80,6 +84,9 @@ Empty values, paths and row counts are not recorded. suMEDS adds a `sumeds_enric
         "missing_vocabulary_tables": [
           "concept_relationship"
         ],
+        "spec_name": "OMOP",
+        "spec_distribution": "OMOP-MEDS",
+        "spec_distribution_version": "0.6.1",
         "splits": {
           "split_fracs": {
             "train": 0.8,

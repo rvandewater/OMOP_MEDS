@@ -90,7 +90,9 @@ def test_pre_stage_passes_its_options_and_the_spec_tables_to_pre_meds(
     assert cfg.raw_input_dir == str(tmp_path / "raw")
     assert cfg.pre_MEDS_dir == str(tmp_path / "out" / PRE_MEDS_STAGE)
     assert (cfg.omop_version, cfg.prefer_source, cfg.limit_subjects) == ("5.5", True, 3)
-    assert list(cfg.required_tables) == SPEC_TABLES
+    assert sorted(cfg.required_tables) == SPEC_TABLES
+    assert "note_title" in cfg.required_tables.note
+    assert not cfg.join_keys
     assert {"person_birth_death", "note", "measurement"} <= set(SPEC_TABLES)
 
 
@@ -116,9 +118,16 @@ def test_tables_without_input_rows_are_written_empty_with_their_full_schema(
     )
 
     partial = tmp_path / "partial"
-    pre_meds_main(pre_meds_config(partial_raw, partial, required_tables=SPEC_TABLES))
-
     needed = MessyConfig.load("OMOP").needed_source_columns()
+    # A spec's join target without a preprocessor or input rows: written empty, with its CDM types.
+    joined = {**needed, "provider": ["provider_id", "specialty_source_value"]}
+    pre_meds_main(pre_meds_config(partial_raw, partial, required_tables=joined))
+
+    provider = pl.read_parquet(partial / "provider.parquet")
+    assert (provider.height, provider.schema) == (
+        0,
+        {"provider_id": pl.Int64, "specialty_source_value": pl.String},
+    )
     for table in ("note", "observation"):
         written = pl.read_parquet(partial / f"{table}.parquet")
         expected = pl.read_parquet(full / f"{table}.parquet")
@@ -135,6 +144,11 @@ def test_tables_without_input_rows_are_written_empty_with_their_full_schema(
     for table in SPEC_TABLES:
         assert (partial / f"{table}.parquet").exists() or (partial / table).is_dir(), (
             table
+        )
+    (partial / ".done").unlink()
+    with pytest.raises(ValueError, match="reads the table xtn_unit, which pre-MEDS"):
+        pre_meds_main(
+            pre_meds_config(partial_raw, partial, required_tables=["xtn_unit"])
         )
 
 
@@ -289,6 +303,9 @@ def test_pre_stage_records_the_run_not_the_package_defaults(
         "cdm_release_date": "2024-01-31",
         "cdm_version": "v5.4",
         "vocabulary_version": "v5.0 31-JAN-24",
+        "spec_name": "OMOP",
+        "spec_distribution": "OMOP-MEDS",
+        "spec_distribution_version": __version__,
         "splits": {
             "split_fracs": {"train": 0.8, "tuning": 0.1, "held_out": 0.1},
             "seed": 3,
@@ -348,6 +365,39 @@ def test_only_a_custom_spec_is_recorded_by_its_hash(tmp_path: Path, monkeypatch)
     assert "custom_config" not in copied and "config_sha256" not in copied
     assert custom["custom_config"] is True
     assert len(custom["config_sha256"]) == 64
+
+
+def test_a_spec_join_target_is_passed_with_its_columns_and_keys(
+    tmp_path: Path, monkeypatch
+):
+    spec = OmegaConf.load(str(EVENT_CFG))
+    spec.visit_occurrence._table = {
+        "joins": {
+            "provider": {"key": "provider_id", "cols": ["specialty_source_value"]}
+        }
+    }
+    OmegaConf.save(spec, tmp_path / "site.yaml")
+    seen = []
+    monkeypatch.setattr(OMOP_MEDS.pre_meds, "main", seen.append)
+    (tmp_path / "raw").mkdir()
+    (tmp_path / "raw" / "person.csv").write_text("person_id\n")
+    cfg = _stage_cfg(tmp_path)
+    cfg.MESSY_config_fp = str(tmp_path / "site.yaml")
+
+    _pre_meds(cfg)
+
+    (pre,) = seen
+    assert list(pre.required_tables.provider) == [
+        "provider_id",
+        "specialty_source_value",
+    ]
+    assert pre.join_keys == {"provider": [["provider_id"]]}
+    settings = json.loads(
+        (tmp_path / "out" / PRE_MEDS_STAGE / SETTINGS_FILE).read_text()
+    )
+    assert settings["tables_passed_through"] == ["provider"]
+    # A spec given by path has no registration, but a hash.
+    assert "spec_name" not in settings and settings["custom_config"] is True
 
 
 def test_an_installed_config_that_differs_from_its_wheel_record_is_custom(
