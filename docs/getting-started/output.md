@@ -16,18 +16,19 @@ events = pl.scan_parquet("demo_meds/data/**/*.parquet")
 events.group_by("table_name").len().collect()
 ```
 
-| Column                | Type     | Meaning                                                                                                                      |
-| --------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `subject_id`          | int64    | the OMOP `person_id`                                                                                                         |
-| `time`                | datetime | when the event happened; null for static facts (gender, race, ethnicity); see [time handling](../reference/time-handling.md) |
-| `code`                | string   | e.g. `LOINC//718-7`, `Visit//IP//start`; see [how codes are built](../reference/codes.md)                                    |
-| `numeric_value`       | float32  | `value_as_number`, a drug `quantity`, ...                                                                                    |
-| `text_value`          | string   | a text or concept-name value, a note title, a visit's care site                                                              |
-| `unit`                | string   | the unit's concept code, else its source value                                                                               |
-| `visit_occurrence_id` | int64    | the OMOP visit the event belongs to                                                                                          |
-| `link_id`             | int64    | the OMOP `note_id` of a note event, to join it back to its text                                                              |
-| `table_name`          | string   | the OMOP table the event comes from (`person_death` for birth, death and gender)                                             |
-| `source_block`        | string   | the event-config block that made the event, e.g. `observation/observation`                                                   |
+| Column                | Type     | Meaning                                                                                                                                                                                             |
+| --------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `subject_id`          | int64    | the OMOP `person_id`                                                                                                                                                                                |
+| `time`                | datetime | when the event happened; null for static facts (gender, race, ethnicity); see [time handling](../reference/time-handling.md)                                                                        |
+| `code`                | string   | e.g. `LOINC//718-7`, `Visit//IP//start`; see [how codes are built](../reference/codes.md)                                                                                                           |
+| `numeric_value`       | float32  | `value_as_number`, a drug `quantity`, ...                                                                                                                                                           |
+| `text_value`          | string   | a text or concept-name value, a note title, a visit's care site                                                                                                                                     |
+| `unit`                | string   | the unit's concept code, else its source value                                                                                                                                                      |
+| `visit_occurrence_id` | int64    | the OMOP visit the event belongs to                                                                                                                                                                 |
+| `link_id`             | int64    | the OMOP `note_id` of a note event, to join it back to its text                                                                                                                                     |
+| `visit_specialty`     | string   | the provider specialty of a visit or `visit_detail` start event (of every event of a visit with `visit_specialty_on_all_events`); see [provider specialty](../convert/visits.md#provider-specialty) |
+| `table_name`          | string   | the OMOP table the event comes from (`person_death` for birth, death and gender)                                                                                                                    |
+| `source_block`        | string   | the event-config block that made the event, e.g. `observation/observation`                                                                                                                          |
 
 `subject_id`, `time`, `code` and `numeric_value` are the MEDS core columns; the others are extension columns, which
 `dataset.json` lists by role.

@@ -44,6 +44,8 @@ you can look the concept up later (e.g. in [Athena](https://athena.ohdsi.org)). 
 
 Every part of a code is coalesced with `?? 'UNK'` in the [event config](event-config.md): MEDS-Extract ≥ 0.7 drops
 an event whose code has a null part, so without the fallback such events would disappear.
+The exception is the provider specialty (`VISIT_SPECIALTY//<specialty>`, `VISIT_DETAIL_SPECIALTY//<specialty>`): a
+visit without one gets no specialty event at all (see [Provider specialty](../convert/visits.md#provider-specialty)).
 
 ## Person codes
 

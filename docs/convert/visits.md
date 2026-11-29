@@ -37,6 +37,39 @@ inpatient admission `Visit//IP//start`. The start event has the care site's `car
 visits do, and both carry the `visit_occurrence_id` of the visit they belong to. A segment without a concept is
 `VISIT_DETAIL//OMOP_visit_detail//UNK//start`.
 
+## Provider specialty
+
+OMOP keeps specialty only on the provider
+([`provider.specialty_concept_id`](https://ohdsi.github.io/CommonDataModel/cdm54.html#provider), "the most common
+specialty" of the provider); a care site
+[cannot carry one](https://ohdsi.github.io/TheBookOfOhdsi/StandardizedVocabularies.html). With `visit_specialty`
+(on by default), a visit's or segment's `provider_id` gives it its provider's specialty as
+`<vocabulary_id>//<concept_code>`, e.g. `Medicare Specialty//11` (Internal Medicine), or, without a specialty
+concept, as `specialty_source_value//<free text>`. It becomes:
+
+- a `VISIT_SPECIALTY//<specialty>` (`VISIT_DETAIL_SPECIALTY//<specialty>`) event at the start of the visit (segment),
+    with its `visit_occurrence_id`, described in `codes.parquet` like other codes. Visit codes themselves, and so
+    task predicates on them, are unchanged;
+- a `visit_specialty` [extension column](../getting-started/output.md) on the visit's (segment's) start event.
+
+A visit without a provider, or whose provider has no specialty, has neither: there is no `UNK` specialty. A
+duplicated provider row cannot multiply visits (the lookup keeps one row per provider), and a missing `provider`
+table gives a warning and no specialty. Turn it off with `"overrides=['++stage_cfg.visit_specialty=false']"`.
+
+To give **every event of a visit** its specialty, not only the start event, add
+`"overrides=['++stage_cfg.visit_specialty_on_all_events=true']"` (off by default). After extraction, each data shard
+fills `visit_specialty` from its visits' start events (a segment's start event keeps its own); events without a
+`visit_occurrence_id` stay null. The setting is recorded in `metadata/dataset.json`
+(`omop_meds.visit_specialty_on_all_events`).
+
+!!! warning "Which provider a visit names"
+
+    The source decides: "the ETL document should clearly state how they were chosen (attending, admitting, etc.)"
+    ([`visit_occurrence.provider_id`](https://ohdsi.github.io/CommonDataModel/cdm54.html#visit_occurrence)). If it
+    is a provider known only later in the visit, such as the discharging attending, a specialty at the visit start
+    says more than was known then. On STARR (EHRSHOT), the visit's provider appears among the visit's own events on
+    its first day for 97.5% of visits (95.8% of inpatient stays of 2 days or more).
+
 ## Care sites
 
 [`care_site`](https://ohdsi.github.io/CommonDataModel/cdm54.html#care_site) is not converted into events of its own.
