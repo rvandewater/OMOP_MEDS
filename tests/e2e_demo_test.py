@@ -141,6 +141,9 @@ def test_local_e2e_demo_resources(local_demo_cohort: Path):
         "vocabulary_version",
     ):
         assert absent not in settings, absent
+    # The configs used are hashed on every run; an editable or source install is named, as it is unverifiable.
+    assert len(settings["config_sha256"]) == 64
+    assert settings.get("install") in (None, "editable", "source")
 
     codes_metadata = metadata_path / "codes.parquet"
     assert codes_metadata.exists(), (

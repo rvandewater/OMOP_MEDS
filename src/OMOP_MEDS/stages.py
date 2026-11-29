@@ -69,6 +69,9 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     "join_on_visit": False,
     # Convert only the first N persons (0: all), for debugging.
     "limit_subjects": 0,
+    # A site's pre-MEDS config (a YAML path), layered over the packaged one: each table block it has replaces
+    # the packaged block, as do the shared settings it has (see `OMOP_MEDS.omop_versions.load_pre_meds_config`).
+    "pre_meds_config": None,
     # Tables that are not converted, without a warning.
     "tables_to_ignore": [
         "note_nlp",
@@ -185,10 +188,10 @@ def _write_settings(
 ) -> None:
     """Write `SETTINGS_FILE`: what of this run is not implied by the OMOP_MEDS version.
 
-    That is the options but batching (`pre_meds_*`, which does not change the output), with the resolved OMOP
+    That is the options but batching and the site config path (`pre_meds_*`), with the resolved OMOP
     version and `tables_to_ignore` as its difference from the default; the input's tables and source and
     vocabulary versions (`_input_provenance`); the tables of the spec written as read; the registered spec
-    (`_registered_spec`); the split settings; and, only for a config that is not the packaged one, a hash of it.
+    (`_registered_spec`); the split settings; and a hash of the configs used (`_custom_config`).
     Empty values are left out, and no paths are recorded.
     """
     from . import __version__, dataset_info
@@ -214,7 +217,9 @@ def _write_settings(
             - set(METADATA_TABLES)
         ),
         **_registered_spec(spec.spec_ref),
-        **_custom_config(Path(spec.source_fp), omop_version),
+        **_custom_config(
+            Path(spec.source_fp), omop_version, options["pre_meds_config"]
+        ),
         "splits": _split_settings(cfg),
         "midnight_decisions": read_decisions(out_dir) or [],
     }
@@ -317,15 +322,18 @@ def _first_row(
     )
 
 
-def _custom_config(spec_fp: Path, omop_version: str) -> dict:
-    """`custom_config` and a sha256 of the spec and pre-MEDS configs, when they are not the packaged ones.
+def _custom_config(
+    spec_fp: Path, omop_version: str, site_config: str | None = None
+) -> dict:
+    """`config_sha256`, a hash of the spec and pre-MEDS configs used, and `custom_config` if they are not the
+    released ones.
 
-    A spec is custom when its contents differ from the packaged spec's. The pre-MEDS configs are always read
-    from the package: they count as custom when a package file differs from the hash its installed wheel
-    recorded (an editable install records none).
+    They are custom when a site pre-MEDS config is given, the spec differs from the packaged spec, or a packaged
+    config differs from the hash its installed wheel recorded. An editable or source install records no released
+    hashes, so its edits cannot be told apart: it is recorded as `install: editable` or `install: source` instead.
     """
     from . import EVENT_CFG, PRE_MEDS_COMMON_CFG, __package_name__
-    from .omop_versions import pre_meds_config_path
+    from .omop_versions import load_pre_meds_config, pre_meds_config_path
 
     def load(fp) -> Any:
         return OmegaConf.to_container(OmegaConf.load(str(fp)))
@@ -334,13 +342,32 @@ def _custom_config(spec_fp: Path, omop_version: str) -> dict:
         Path(str(fp)).resolve()
         for fp in (EVENT_CFG, pre_meds_config_path(omop_version), PRE_MEDS_COMMON_CFG)
     ]
-    used = [load(fp) for fp in (spec_fp, *packaged[1:])]
-    if used[0] == load(packaged[0]) and not _modified_package_files(
-        __package_name__, packaged
-    ):
-        return {}
+    used = [
+        load(spec_fp),
+        *map(OmegaConf.to_container, load_pre_meds_config(omop_version, site_config)),
+    ]
     digest = sha256(json.dumps(used, sort_keys=True).encode()).hexdigest()
-    return {"custom_config": True, "config_sha256": digest}
+    record: dict[str, Any] = {"config_sha256": digest}
+    if install := _install_kind(__package_name__):
+        record["install"] = install
+    if (
+        site_config
+        or used[0] != load(packaged[0])
+        or (not install and _modified_package_files(__package_name__, packaged))
+    ):
+        record["custom_config"] = True
+    return record
+
+
+def _install_kind(package: str) -> str | None:
+    """`editable` or `source` for an install of `package` from a local directory or VCS checkout, as its PEP 610
+    `direct_url.json` says; None for one from a wheel or sdist, whose RECORD has the released hashes."""
+    from importlib.metadata import distribution
+
+    direct_url = json.loads(distribution(package).read_text("direct_url.json") or "{}")
+    if direct_url.get("dir_info", {}).get("editable"):
+        return "editable"
+    return "source" if {"dir_info", "vcs_info"} & direct_url.keys() else None
 
 
 def _modified_package_files(package: str, paths: list[Path]) -> bool:

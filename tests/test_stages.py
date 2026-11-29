@@ -26,6 +26,7 @@ from omop_run import SCRIPTS_DIR, run_omop
 
 import OMOP_MEDS.pre_meds
 from OMOP_MEDS import EVENT_CFG, PRE_MEDS_COMMON_CFG, __version__
+from OMOP_MEDS.omop_versions import load_pre_meds_tables
 from OMOP_MEDS.pre_meds import main as pre_meds_main
 from OMOP_MEDS.stages import (
     CDM_SOURCE_FIELDS,
@@ -314,10 +315,11 @@ def test_pre_stage_records_the_run_not_the_package_defaults(
         },
     }
     assert {k: settings.get(k) for k in expected} == expected
-    # Nothing else but options at their values: no batching options, defaults, packaged config hash or paths.
+    # Nothing else but options at their values and the config hash: no batching options, defaults or paths.
     assert set(settings) - set(expected) <= set(PRE_MEDS_DEFAULTS) - {
         "tables_to_ignore"
-    }
+    } | {"config_sha256", "install"}
+    assert len(settings["config_sha256"]) == 64 and "custom_config" not in settings
     assert not any(k.startswith("pre_meds_") for k in settings)
     assert str(tmp_path) not in json.dumps(settings)
     assert "cdm_source table has more than one row" in caplog.text
@@ -349,7 +351,9 @@ def test_the_vocabulary_version_falls_back_to_the_vocabulary_table(
     assert {k: v for k, v in settings.items() if k in CDM_SOURCE_FIELDS} == expected
 
 
-def test_only_a_custom_spec_is_recorded_by_its_hash(tmp_path: Path, monkeypatch):
+def test_only_a_custom_spec_is_flagged_and_every_spec_hashed(
+    tmp_path: Path, monkeypatch
+):
     spec = OmegaConf.load(str(EVENT_CFG))
     OmegaConf.save(spec, tmp_path / "copy.yaml")
     spec.etl.n_subjects_per_shard = 7
@@ -362,9 +366,25 @@ def test_only_a_custom_spec_is_recorded_by_its_hash(tmp_path: Path, monkeypatch)
         tmp_path / "b", monkeypatch, {}, MESSY_config_fp=str(tmp_path / "custom.yaml")
     )
 
-    assert "custom_config" not in copied and "config_sha256" not in copied
-    assert custom["custom_config"] is True
+    assert "custom_config" not in copied and custom["custom_config"] is True
     assert len(custom["config_sha256"]) == 64
+    assert copied["config_sha256"] != custom["config_sha256"]
+
+
+def test_a_site_pre_meds_config_is_flagged_and_hashed_but_not_recorded_by_path(
+    tmp_path: Path, monkeypatch
+):
+    site = tmp_path / "site.yaml"
+    OmegaConf.save({"measurement": {"output_data_cols": ["xtn_lab_site"]}}, site)
+
+    default = _settings(tmp_path / "a", monkeypatch, {})
+    custom = _settings(
+        tmp_path / "b", monkeypatch, {}, stage_cfg={"pre_meds_config": str(site)}
+    )
+
+    assert "custom_config" not in default and custom["custom_config"] is True
+    assert custom["config_sha256"] != default["config_sha256"]
+    assert "pre_meds_config" not in custom and str(tmp_path) not in json.dumps(custom)
 
 
 def test_a_spec_join_target_is_passed_with_its_columns_and_keys(
@@ -400,24 +420,76 @@ def test_a_spec_join_target_is_passed_with_its_columns_and_keys(
     assert "spec_name" not in settings and settings["custom_config"] is True
 
 
-def test_an_installed_config_that_differs_from_its_wheel_record_is_custom(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize(
+    ("direct_url", "recorded", "expected"),
+    [
+        pytest.param(None, "installed", {}, id="released"),
+        pytest.param(None, "edited", {"custom_config": True}, id="edited_wheel"),
+        pytest.param(
+            '{"dir_info": {"editable": true}}',
+            "edited",
+            {"install": "editable"},
+            id="editable",
+        ),
+        pytest.param('{"dir_info": {}}', "edited", {"install": "source"}, id="source"),
+        pytest.param('{"vcs_info": {}}', "edited", {"install": "source"}, id="vcs"),
+    ],
+)
+def test_an_edited_install_is_custom_and_a_source_install_unverifiable(
+    tmp_path: Path, monkeypatch, direct_url, recorded, expected
 ):
     common = Path(str(PRE_MEDS_COMMON_CFG)).resolve()
     installed = urlsafe_b64encode(sha256(common.read_bytes()).digest()).rstrip(b"=")
-
-    def wheel_recording(value: str):
-        file = SimpleNamespace(
-            hash=SimpleNamespace(mode="sha256", value=value), locate=lambda: common
-        )
-        return lambda name: SimpleNamespace(files=[file])
-
-    monkeypatch.setattr(
-        importlib.metadata, "distribution", wheel_recording(installed.decode())
+    file = SimpleNamespace(
+        hash=SimpleNamespace(
+            mode="sha256",
+            value=installed.decode() if recorded == "installed" else recorded,
+        ),
+        locate=lambda: common,
     )
-    assert "custom_config" not in _settings(tmp_path / "a", monkeypatch, {})
-    monkeypatch.setattr(importlib.metadata, "distribution", wheel_recording("edited"))
-    assert _settings(tmp_path / "b", monkeypatch, {})["custom_config"] is True
+    dist = SimpleNamespace(files=[file], read_text=lambda name: direct_url)
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda name: dist)
+
+    settings = _settings(tmp_path, monkeypatch, {})
+
+    assert {
+        k: settings[k] for k in ("custom_config", "install") if k in settings
+    } == expected
+    assert len(settings["config_sha256"]) == 64
+
+
+def test_a_site_pre_meds_config_keeps_an_extension_column(
+    tmp_path: Path, raw: Path, plain_cohort: Path
+):
+    """The worked example of docs/tutorials/custom-config.md, on observation: the demo has no measurements."""
+    site_raw = shutil.copytree(raw, tmp_path / "raw")
+    observation = pl.read_csv(site_raw / "observation.csv", infer_schema=False)
+    wards = [f"W{i % 3}" for i in range(observation.height)]
+    observation.with_columns(XTN_WARD=pl.Series(wards)).write_csv(
+        site_raw / "observation.csv"
+    )
+    block = load_pre_meds_tables("5.3").observation
+    block.output_data_cols.append("xtn_ward")
+    OmegaConf.save({"observation": block}, tmp_path / "site.yaml")
+
+    cohort = tmp_path / "MEDS_cohort"
+    options = f"'++stage_cfg.pre_meds_config={tmp_path / 'site.yaml'}','++stage_cfg.omop_version=5.3'"
+    run_omop(
+        cohort,
+        site_raw,
+        "skip_stages=[sumeds_enrich]",
+        f"overrides=['cleanup_intermediates=false',{options}]",
+    )
+
+    pre_meds = pl.read_parquet(cohort / PRE_MEDS_STAGE / "observation.parquet")
+    assert set(pre_meds["xtn_ward"]) == {"W0", "W1", "W2"}
+    provenance = json.loads((cohort / "metadata" / "dataset.json").read_text())
+    plain = json.loads((plain_cohort / "metadata" / "dataset.json").read_text())
+    site, default = provenance["omop_meds"], plain["omop_meds"]
+    assert site["custom_config"] is True and "custom_config" not in default
+    assert len(site["config_sha256"]) == 64
+    assert site["config_sha256"] != default["config_sha256"]
+    assert str(tmp_path) not in json.dumps(provenance)
 
 
 def _dataset_json(cohort: Path, dataset_version: str = "1") -> Path:
