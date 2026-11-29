@@ -1,5 +1,22 @@
 # Upgrading
 
+## Codes changed in 0.7.0
+
+Some codes are different from 0.6, so task definitions and predicates written for a 0.6 build need updating:
+
+- Drug exposure and era codes end in the `concept_code`, not the `concept_id` (e.g. `RxNorm//6809//start`), like
+    every other code built from a concept; see [How codes are built](codes.md#vocabulary_idconcept_code).
+- Era codes carry a prefix: `CONDITION_ERA//<vocabulary_id>//<concept_code>//start`, `DRUG_ERA//...`,
+    `DOSE_ERA//...` ([#88](https://github.com/rvandewater/OMOP_MEDS/issues/88)). A predicate for a diagnosis or a
+    drug exposure (`SNOMED//44054006//start`) no longer also matches condition and drug era starts and ends, so it
+    can match fewer events; the event counts of the ETL are unchanged. See
+    [Era prefixes](codes.md#era-prefixes-condition_era-drug_era-dose_era).
+- A concept missing from the `concept` table keeps its id in a fallback code
+    (`OMOP_<table>//<column>:<id>,<id>`) instead of becoming `OMOP_<table>//UNK`; see
+    [Fallbacks](codes.md#fallbacks-omop_table-and-unk).
+- Gender comes from the standard concept first, so `GENDER//0` no longer appears for exports that leave the source
+    concept 0; see [Person codes](codes.md#person-codes).
+
 ## From the `OMOP_MEDS` runner
 
 The `OMOP_MEDS` and `MEDS_extract-OMOP` commands are deprecated and will be removed in 0.7.0. They now run

@@ -122,7 +122,9 @@ The same check covers every column of `etl.raw_source_id_columns`, `site_id_colu
 ### Drop the events of a table
 
 Delete the table's block, e.g. `drug_era:`, `dose_era:` and `condition_era:` if you want only the events your source
-recorded and not the eras the CDM derives from them. The `omop_pre_meds` stage still reads and writes the table (its
+recorded and not the eras the CDM derives from them (their codes are
+[prefixed](../reference/codes.md#era-prefixes-condition_era-drug_era-dose_era), so they do not mix with those events
+either way). The `omop_pre_meds` stage still reads and writes the table (its
 tables come from the pre-MEDS config), but no events are made from it.
 
 ### Change an event

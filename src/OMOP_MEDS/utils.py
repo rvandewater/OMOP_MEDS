@@ -157,8 +157,8 @@ def code_concept_links(pre_MEDS_dir: Path, event_cfg) -> pl.DataFrame:
     `preferred_concept_name` (the concept's `concept_code`, or `<column>:<ids>` in an
     `OMOP_<table>//...` code for a concept missing from the concept table), or a raw `*_concept_id`
     column. Matching the code string against `vocabulary_id//concept_code` instead would miss those
-    fallback codes and the raw `concept_id` ones. A code that several tables emit (e.g. `drug_era` and
-    `drug_exposure`) is linked once; one that stands for several concepts gets the lowest `concept_id`,
+    fallback codes, the raw `concept_id` ones and prefixed ones (e.g. `DRUG_ERA//...`). A code that several
+    tables emit (e.g. `measurement` and `observation`) is linked once; one that stands for several concepts gets the lowest `concept_id`,
     with a warning. Templates without a concept column (e.g. `GENDER//{$gender}`) and literal codes are
     not linked.
 
@@ -170,7 +170,7 @@ def code_concept_links(pre_MEDS_dir: Path, event_cfg) -> pl.DataFrame:
         ...     "measurement": {"measurement": {"code": code, "time": "$measurement_datetime"}},
         ...     "observation": {"observation": {"code": code, "time": "$observation_datetime"}},
         ...     "drug_era": {"drug_era": {
-        ...         "code": 'f"{$preferred_vocabulary_name}//{$preferred_concept_name}//start"',
+        ...         "code": 'f"DRUG_ERA//{$preferred_vocabulary_name}//{$preferred_concept_name}//start"',
         ...         "time": "$drug_era_start_date"}},
         ...     "person_birth_death": {"death": {"code": "MEDS_DEATH", "time": "$date_of_death"}},
         ... }
@@ -191,7 +191,7 @@ def code_concept_links(pre_MEDS_dir: Path, event_cfg) -> pl.DataFrame:
         ...         "preferred_concept_id": [1125315],
         ...     }).write_parquet(Path(d) / "drug_era.parquet")
         ...     code_concept_links(Path(d), event_cfg).sort("code").rows()
-        [('LOINC//718-7', 3000963), ('OMOP_measurement//measurement_concept_id:2000000001,0', 2000000001), ('RxNorm//161//start', 1125315)]
+        [('DRUG_ERA//RxNorm//161//start', 1125315), ('LOINC//718-7', 3000963), ('OMOP_measurement//measurement_concept_id:2000000001,0', 2000000001)]
     """
     links = []
     for table, events in event_cfg.items():
