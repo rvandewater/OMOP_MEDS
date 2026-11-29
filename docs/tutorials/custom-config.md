@@ -2,8 +2,10 @@
 
 Every OMOP export has its particularities: tables it does not fill, events you do not want, options that should
 always be on. This tutorial makes your own copy of the ETL's spec, versions it, and runs it
-([issue #4](https://github.com/rvandewater/OMOP_MEDS/issues/4)). Everything here works with the released package;
-what does not work yet is listed under [Current limitations](#current-limitations).
+([issue #4](https://github.com/rvandewater/OMOP_MEDS/issues/4)). Everything here works with the released package,
+but for [spec joins](#extension-columns-from-other-tables-spec-joins) and the recorded
+[site spec](#a-private-versioned-site-config), new in 0.7.0 (unreleased); what does not work yet is listed under
+[Current limitations](#current-limitations).
 
 **You will need** OMOP_MEDS [installed](../getting-started/install.md) and an OMOP export, or the
 [demo sample](../getting-started/demo.md#without-a-download) to follow along.
@@ -141,6 +143,37 @@ An event can only read the columns its pre-MEDS table keeps. A column it does no
     A null part of an f-string code drops the whole event (MEDS-Extract ≥ 0.7), and the dropped rows are counted
     only in the stage logs. Coalesce every part, as the shipped spec does.
 
+### Extension columns from other tables (spec joins)
+
+The pre-MEDS tables keep only the columns of their [pre-MEDS config](#change-the-pre-meds-table-configs), but a
+spec can join columns of another table onto an event table with MEDS-Extract's `_table: joins:`. For example, give
+each visit start its provider's specialty text and a site extension column of its care site:
+
+```yaml hl_lines="2-5 9 10"
+visit_occurrence:
+  _table:
+    joins:
+      provider: {key: provider_id, cols: [specialty_source_value]}
+      care_site: {key: care_site_id, cols: [xtn_dept_specialty]}
+  visit:
+    # code, time, visit_occurrence_id, table_name as shipped
+    text_value: $care_site_name
+    provider_specialty: $specialty_source_value
+    dept_specialty: $xtn_dept_specialty
+```
+
+A table the spec reads that has no pre-MEDS config, such as `provider` or `care_site` here, is written by
+`omop_pre_meds` as it is in the input: only the columns the spec needs from it, its join keys typed like the event
+tables' IDs, and extension columns (`xtn_...`, read lower-case) kept. A CDM table your export lacks is written without
+rows, so its joined columns are empty. `dataset.json` lists these tables in `tables_passed_through`.
+
+- A joined column must not already exist on the event table: `care_site_name` and `visit_specialty` do (see
+    [Visits](../convert/visits.md)), so join other columns.
+- A key that repeats in the joined table, such as a care site listed twice, logs
+    `The join key ['care_site_id'] of care_site is not unique (...)`. Rows that repeat exactly change nothing (identical
+    events are extracted once), but rows with different values give one event per value.
+- The new columns are extension columns of the MEDS data, on the events that name them.
+
 ### Splits, shards and cleanup
 
 ```yaml
@@ -212,6 +245,59 @@ left unchanged between versions are configured alike. Then use the new column in
 
 If your change is useful beyond your site, please open a pull request.
 
+## A private, versioned site config
+
+A spec in a folder works, but a private Python package of your own makes it a versioned, installable artifact: it
+pins the OMOP_MEDS version it was written for, runs by name, and puts its own version in `dataset.json`. Register the
+spec in MEDS-Extract's `MEDS_extract.pipelines` entry point:
+
+```text
+my-site-omop/
+├── pyproject.toml
+├── uv.lock               # the exact versions of OMOP_MEDS, MEDS-Extract and suMEDS
+├── CHANGELOG.md          # what each version changed in the spec
+└── src/my_site_omop/
+    ├── __init__.py
+    └── configs/
+        ├── __init__.py
+        └── my_site.yaml  # your spec
+```
+
+```toml title="pyproject.toml"
+[project]
+name = "my-site-omop"
+version = "1.2.0"
+dependencies = ["OMOP-MEDS==x.y.z"]
+
+[project.entry-points."MEDS_extract.pipelines"]
+MY_SITE = "my_site_omop.configs:my_site.yaml"
+
+[tool.setuptools.package-data]
+"my_site_omop.configs" = ["*.yaml"]
+```
+
+A registered spec may leave out `etl.dataset_name`: the dataset is then named after the entry point. Install the
+package (`uv sync`, or `pip install -e .`) and run it by its name:
+
+```bash
+meds-extract-run spec=MY_SITE output_dir=$MEDS_DIR do_download=false input_dir=$OMOP_DIR
+```
+
+`dataset.json` then records which spec built the dataset, in its `omop_meds` block:
+
+```json
+{
+  "spec_name": "MY_SITE",
+  "spec_distribution": "my-site-omop",
+  "spec_distribution_version": "1.2.0",
+  "custom_config": true,
+  "config_sha256": "..."
+}
+```
+
+Bump the package's version, and note why in `CHANGELOG.md`, whenever the spec changes. Keep the package in a private
+repository if the spec names site tables or columns; it holds no data.
+
 ## Current limitations
 
 !!! warning "Current limitations ([issue #4](https://github.com/rvandewater/OMOP_MEDS/issues/4))"
@@ -224,10 +310,10 @@ If your change is useful beyond your site, please open a pull request.
     - **A misspelled column in a pre-MEDS config silently drops data.** A listed column missing from the input is
         skipped without a warning. `tests/test_omop_versions.py` catches names that are not CDM fields, not columns
         your export lacks. (A misspelled column in the *spec* fails the run, see [above](#change-an-event).)
-    - **Site-specific, non-CDM tables are not supported.** The tables read are those of the CDM version's schema; a
-        spec block for another table fails with
-        `The MESSY spec reads the table <table>, which pre-MEDS does not produce.` Extra columns of CDM tables work
-        (see [Input files](../convert/input-formats.md#columns-and-types)).
+    - **Tables without a pre-MEDS config are read as they are.** A table your spec reads that has none, a
+        [join target](#extension-columns-from-other-tables-spec-joins) or a site table, gets no concept joins or time
+        handling. A site table that is not in the input fails the run with
+        `The MESSY spec reads the table <table>, which pre-MEDS does not produce and the input ... lacks.`
     - **`tables_to_ignore` does not drop tables**, and setting it replaces the default list (see
         [above](#ignore-tables-your-site-does-not-convert)).
     - **`tables_converted` in `dataset.json` follows the pre-MEDS configs**, not your spec: a table whose block you

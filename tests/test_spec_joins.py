@@ -1,0 +1,109 @@
+"""A site spec joins columns of tables pre-MEDS does not convert (provider, care_site) onto its events."""
+
+import polars as pl
+import pytest
+from omegaconf import OmegaConf
+from omop_run import run_omop
+from test_omop_versions import CDM
+from test_visit_detail import _stage, _write_export
+
+from OMOP_MEDS import EVENT_CFG
+
+XTN = "XTN_DEPT_SPECIALTY"
+#: care_site_id: (care_site_name, the site's extension column). Care site 1 is listed twice.
+CARE_SITES = [
+    ("1", "Ward A", "Cardiology"),
+    ("1", "Ward A", "Cardiology"),
+    ("2", "Ward B", None),
+]
+PROVIDERS = {"10": "Internal Medicine", "11": "Surgery"}
+#: The (care_site_id, provider_id) of the first visits; later visits have neither.
+VISITS = [("1", "10"), ("2", "11"), ("1", None)]
+
+
+@pytest.fixture(scope="module")
+def runs(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("spec_joins")
+    raw = tmp / "raw"
+    _stage("5.4", raw)
+    care_site = pl.DataFrame(
+        dict(zip(["care_site_id", "care_site_name", XTN], map(list, zip(*CARE_SITES))))
+    )
+    _write_export(care_site, [*CDM["5.4"]["care_site"], XTN], raw / "care_site.csv")
+    provider = {
+        "provider_id": list(PROVIDERS),
+        "specialty_source_value": list(PROVIDERS.values()),
+    }
+    _write_export(pl.DataFrame(provider), CDM["5.4"]["provider"], raw / "provider.csv")
+    visits = pl.read_csv(raw / "visit_occurrence.csv", infer_schema=False).sort(
+        pl.col("visit_occurrence_id").cast(pl.Int64)
+    )
+    padding = [None] * (visits.height - len(VISITS))
+    care_site_id, provider_id = (pl.Series(list(c) + padding) for c in zip(*VISITS))
+    visits.with_columns(care_site_id=care_site_id, provider_id=provider_id).write_csv(
+        raw / "visit_occurrence.csv"
+    )
+
+    spec = OmegaConf.load(str(EVENT_CFG))
+    spec.etl.dataset_name = "SITE"
+    spec.visit_occurrence._table = {
+        "joins": {
+            "provider": {"key": "provider_id", "cols": ["specialty_source_value"]},
+            "care_site": {"key": "care_site_id", "cols": [XTN.lower()]},
+        }
+    }
+    spec.visit_occurrence.visit.provider_specialty = "$specialty_source_value"
+    spec.visit_occurrence.visit.dept_specialty = f"${XTN.lower()}"
+    OmegaConf.save(spec, tmp / "site.yaml")
+
+    args = ("skip_stages=[sumeds_enrich]", "overrides=['cleanup_intermediates=false']")
+    run_omop(tmp / "default", raw, *args)
+    run_omop(tmp / "site", raw, *args, spec=str(tmp / "site.yaml"))
+    events = {
+        run: pl.concat(
+            pl.read_parquet(fp)
+            for fp in sorted((tmp / run / "data").rglob("*.parquet"))
+        )
+        for run in ("default", "site")
+    }
+    logs = "".join(fp.read_text() for fp in (tmp / "site").rglob("*.log"))
+    return events, logs
+
+
+def test_visit_starts_carry_the_joined_extension_columns(runs):
+    events, _ = runs
+    site = events["site"]
+    is_start = (pl.col("table_name") == "visit_occurrence") & pl.col(
+        "code"
+    ).str.ends_with("//start")
+    starts = site.filter(is_start).sort("visit_occurrence_id")
+    assert starts["provider_specialty"].head(3).to_list() == [
+        "Internal Medicine",
+        "Surgery",
+        None,
+    ]
+    assert starts["dept_specialty"].head(3).to_list() == [
+        "Cardiology",
+        None,
+        "Cardiology",
+    ]
+    assert starts["provider_specialty"].null_count() == starts.height - 2
+    assert starts["dept_specialty"].null_count() == starts.height - 2
+    others = site.filter(~is_start)
+    assert others["provider_specialty"].is_null().all()
+    assert others["dept_specialty"].is_null().all()
+
+
+def test_the_joins_change_no_events_and_warn_of_the_repeated_care_site(runs):
+    events, logs = runs
+    default, site = events["default"], events["site"]
+    assert site.height == default.height
+    same = site.select(default.columns)
+    assert same.sort(pl.all(), nulls_last=True).equals(
+        default.sort(pl.all(), nulls_last=True)
+    )
+    assert (
+        "The join key ['care_site_id'] of care_site is not unique (1 repeated rows)"
+        in logs
+    )
+    assert "of provider is not unique" not in logs

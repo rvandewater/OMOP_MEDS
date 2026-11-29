@@ -2,6 +2,7 @@
 
 import os
 import shutil
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 
@@ -60,6 +61,8 @@ logger = logging.getLogger(__name__)
 DATA_FILE_EXTENSIONS = premeds_cfg.raw_data_extensions
 # List of tables to be ignored during processing
 IGNORE_TABLES = []
+#: The tables pre-MEDS writes besides those of its table preprocessors (`set_up_metadata`).
+METADATA_TABLES = ("person_birth_death", "concept", "concept_relationship", "codes")
 
 
 def get_shard_prefix(root: Path, path: Path) -> str:
@@ -555,6 +558,39 @@ def main(cfg: DictConfig) -> None:
         """The care site's name and the provider's specialty of a visit or visit_detail table."""
         return maybe_join_specialty(maybe_join_care_site(table_df))
 
+    def write_through(table: str, columns: list[str], keys: list[list[str]]) -> None:
+        """Write a table the spec reads but no preprocessor produces, typically a join target (provider,
+        care_site), as read: projected to `columns` (all if empty). Without input rows, a CDM table is written
+        empty; `keys` (the spec's join keys on it) are checked for repeats."""
+        fp = get_table_path(OMOP_input_dir, table)
+        df = data_loader.load_table(fp) if fp else None
+        if df is None:
+            if table not in schema_loader.get_table_names():
+                raise ValueError(
+                    f"The MESSY spec reads the table {table}, which pre-MEDS does not produce and the input "
+                    f"in {OMOP_input_dir} lacks."
+                )
+            cdm = schema_loader.get_polars_schema(table)
+            df = pl.LazyFrame(schema={c: cdm.get(c, pl.String) for c in columns or cdm})
+            logger.warning(f"The input has no {table} table: writing it without rows.")
+        # Joined on the event tables' IDs, which are Int64.
+        ids = {c for k in keys for c in k if c.endswith("_id")}
+        df = df.select(columns or cs.all()).with_columns(
+            pl.col(c).cast(pl.Int64) for c in ids
+        )
+        out_fp = MEDS_input_dir / f"{table}.parquet"
+        df.sink_parquet(out_fp)
+        logger.info(f"Wrote {table} as read, for the spec: columns {columns or 'all'}.")
+        for key in keys:
+            repeats = pl.scan_parquet(out_fp).select(
+                pl.len() - pl.struct(key).n_unique()
+            )
+            if n := repeats.collect().item():
+                logger.warning(
+                    f"The join key {key} of {table} is not unique ({n:,} repeated rows): an event joined on a "
+                    f"repeated key is extracted once per distinct joined value."
+                )
+
     # Main loop that processes all tables with defined preprocessors, skipping those without and logging appropriately.
     # Uses batched loading and processing for large tables to avoid memory issues.
 
@@ -693,15 +729,17 @@ def main(cfg: DictConfig) -> None:
                 f"Processed and wrote to {str(out_fp.resolve())} in {datetime.now() - st}"
             )
 
-    for table in cfg.get("required_tables") or []:
+    required = cfg.get("required_tables") or []
+    for table in required:
         if (MEDS_input_dir / f"{table}.parquet").exists() or (
             MEDS_input_dir / table
         ).is_dir():
             continue
         if table not in functions:
-            raise ValueError(
-                f"The MESSY spec reads the table {table}, which pre-MEDS does not produce."
-            )
+            columns = list(required[table]) if isinstance(required, Mapping) else []
+            keys = (cfg.get("join_keys") or {}).get(table, [])
+            write_through(table, columns, [list(k) for k in keys])
+            continue
         # The same steps as for a table with rows, on no rows, give the table its full pre-MEDS schema.
         empty = pl.LazyFrame(schema=schema_loader.get_polars_schema(table)).select(
             selector
