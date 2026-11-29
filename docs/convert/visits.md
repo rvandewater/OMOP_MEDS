@@ -20,8 +20,9 @@ and the [THEMIS visit conventions](https://ohdsi.github.io/Themis/visit_occurren
 
 ### Persons without visits
 
-`visit_occurrence` is required (see [Missing tables](vocabulary.md#clinical-tables)). By default every person is
-converted, and the persons without a visit are counted in the log. To keep only persons with at least one visit:
+By default every person is converted, and the persons without a visit are counted in the log. An input without a
+`visit_occurrence` table converts without visits (see [Missing tables](vocabulary.md#clinical-tables)). To keep only
+persons with at least one visit, which needs the table:
 
 ```bash
 meds-extract-run spec=OMOP ... "overrides=['++stage_cfg.join_on_visit=true']"
