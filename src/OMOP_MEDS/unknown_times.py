@@ -7,6 +7,7 @@ no more likely to be 00:00:00 than another whole hour; a date-only source puts *
 its rows): its midnights are unknown times when 00:00:00 is at least `MIDNIGHT_EXCESS_RATIO` times as common as
 the mean of the other 23 whole hours. A type concept with fewer than `MIN_GROUP_ROWS` rows is judged with its whole
 column. Every decision is logged and recorded in `metadata/dataset.json` (`omop_meds.midnight_decisions`).
+The default is `false` (midnights kept); `omop-meds-precheck` runs the same profile and recommends a value.
 """
 
 from __future__ import annotations
@@ -32,14 +33,14 @@ def midnight_mode(value: Any) -> bool | str:
 
     Examples:
         >>> [midnight_mode(v) for v in (True, "false", "AUTO", None)]
-        [True, False, 'auto', 'auto']
+        [True, False, 'auto', False]
         >>> midnight_mode("sometimes")
         Traceback (most recent call last):
             ...
         ValueError: midnight_is_unknown_time must be true, false or auto, not 'sometimes'
     """
     if value is None or isinstance(value, bool):
-        return "auto" if value is None else value
+        return bool(value)
     text = str(value).strip().lower()
     if text in {"auto", "true", "false"}:
         return {"true": True, "false": False}.get(text, "auto")

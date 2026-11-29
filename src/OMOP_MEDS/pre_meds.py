@@ -265,16 +265,15 @@ def main(cfg: DictConfig) -> None:
             "Preferring source values over mapped values when available (e.g., Epic over LOINC)."
             " This has major implications for downstream analysis."
         )
-    # The CDM's general conventions fill an unknown time of day with 00:00:00; such times are nulled so that each event falls back to its
-    # date at the end (or, for visit starts, the start) of the day. `auto` decides per column and type concept
-    # from the data (see `unknown_times`); False is for sources whose midnights are all real.
-    midnight_is_unknown_time = midnight_mode(
-        cfg.get("midnight_is_unknown_time", "auto")
-    )
+    # The CDM's general conventions fill an unknown time of day with 00:00:00; such times can be nulled so that each
+    # event falls back to its date at the end (or, for visit starts, the start) of the day. Off by default; `auto`
+    # decides per column and type concept from the data (see `unknown_times`), True nulls every midnight.
+    midnight_is_unknown_time = midnight_mode(cfg.get("midnight_is_unknown_time", False))
     if midnight_is_unknown_time is False:
-        logger.warning(
-            "midnight_is_unknown_time=False: times of exactly 00:00:00 are kept. If the source fills unknown "
-            "times with midnight, as the OMOP CDM's general conventions do, those events leak into the rest of their day."
+        logger.info(
+            "midnight_is_unknown_time=false (default): times of exactly 00:00:00 are kept. If the source fills unknown "
+            "times with midnight, as the OMOP CDM's general conventions do, those events leak into the rest of their "
+            "day; omop-meds-precheck shows whether it does and recommends a setting."
         )
     # Per table, the rules of `auto` mode; None nulls every midnight (True), and False keeps them all.
     midnight_rules: dict[str, dict] | None = None

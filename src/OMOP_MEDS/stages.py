@@ -55,12 +55,12 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     "omop_version": None,
     # Use the source concept rather than the mapped (standard) concept of tables that have both.
     "prefer_source": False,
-    # Treat a `*_datetime` of exactly 00:00:00 as an unknown time, as the CDM's general conventions fill it: the event
-    # is timed at the end of its date (23:59:59), a visit start at its start (00:00). `auto` does so only for the
-    # columns and type concepts whose midnights are far more common than other whole hours, and records each
-    # decision in metadata/dataset.json (see `OMOP_MEDS.unknown_times`); true does so for every midnight, and
-    # false keeps them all.
-    "midnight_is_unknown_time": "auto",
+    # Whether a `*_datetime` of exactly 00:00:00 is an unknown time, as the CDM's general conventions fill it: the
+    # event is then timed at the end of its date (23:59:59), a visit start at its start (00:00). false (default)
+    # keeps every midnight; true treats every midnight as unknown; auto does so only for the columns and type
+    # concepts whose midnights are far more common than other whole hours, and records each decision in
+    # metadata/dataset.json (see `OMOP_MEDS.unknown_times`). `omop-meds-precheck` recommends a value.
+    "midnight_is_unknown_time": False,
     # Keep only persons with at least one visit.
     "join_on_visit": False,
     # Convert only the first N persons (0: all), for debugging.

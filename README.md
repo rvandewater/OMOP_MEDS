@@ -272,8 +272,8 @@ We make a few important choices that have impact on your downstream training and
     its [general conventions](https://ohdsi.github.io/CommonDataModel/dataModelConventions.html) choose 00:00:00,
     its [field-level conventions](https://ohdsi.github.io/CommonDataModel/cdm54.html) leave `*_datetime` NULL.
     OMOP_MEDS covers sources that follow either: an empty `*_datetime` is an unknown time, and so is one of exactly
-    00:00:00 where the data shows that midnight fills in unknown times (`midnight_is_unknown_time`, `auto` by default;
-    see [Pre-MEDS settings](#pre-meds-settings)). An event is timed by its `*_datetime` column, unless its time is
+    00:00:00 if you ask for it (`midnight_is_unknown_time`, off by default; see
+    [Pre-MEDS settings](#pre-meds-settings)). An event is timed by its `*_datetime` column, unless its time is
     unknown: the event is then timed
     at the end of its `*_date` (23:59:59), the latest time it can have happened, so it never leaks into a prediction
     made earlier that day. This holds for point events, every interval end, era starts and ends, deaths and notes.
@@ -283,9 +283,8 @@ We make a few important choices that have impact on your downstream training and
     more. An observation period from 00:00 on its first date to 23:59:59 on its last holds every event of those days,
     as the CDM requires ("no record can be outside a valid OBSERVATION_PERIOD"). `MEDS_BIRTH` is unchanged:
     [THEMIS](https://ohdsi.github.io/Themis/missing_birthdatetime.html) sets an unknown birth time to midnight.
-    `meds_etl_omop` keeps midnight times as they are. Turn the midnight handling off with `midnight_is_unknown_time`
-    (see [Pre-MEDS settings](#pre-meds-settings)). Events of the same code and value on the same date then become
-    identical rows, which MEDS keeps once.
+    `meds_etl_omop` keeps midnight times as they are, as OMOP_MEDS does by default. With the midnight handling on,
+    events of the same code and value on the same date become identical rows, which MEDS keeps once.
 
 ## Different package versions
 
@@ -332,9 +331,13 @@ meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMO
 
 - `join_on_visit`: Set to `true` to keep only persons with at least one visit.
 
-- `midnight_is_unknown_time` (`auto`, `true` or `false`; default `auto`): whether a `*_datetime` of exactly 00:00:00
+- `midnight_is_unknown_time` (`false`, `true` or `auto`; default `false`): whether a `*_datetime` of exactly 00:00:00
     is an unknown time, as the CDM's general conventions fill it, and is timed like an empty one (see
-    [Differences with the original meds_etl_omop](#differences-with-the-original-meds_etl_omop)).
+    [Differences with the original meds_etl_omop](#differences-with-the-original-meds_etl_omop)). The pre-check
+    ([#63](https://github.com/rvandewater/OMOP_MEDS/issues/63)) profiles the source and recommends a value.
+
+    - `false` (default) keeps every midnight. If the source fills unknown times with midnight, those events sort
+        before the rest of their day and can leak into predictions made that day.
 
     - `auto` decides from the data. A real time is no more likely to be 00:00:00 than another whole hour, but a
         date-only source (billing, problem lists, histories) puts every row there. So each `*_datetime` column is
@@ -346,9 +349,8 @@ meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMO
         `omop_meds.midnight_decisions`: the table, column and type concept (null: the whole column), its rows, the
         share at 00:00:00, the ratio to the other whole hours and the verdict. The thresholds are
         `MIDNIGHT_EXCESS_RATIO` and `MIN_GROUP_ROWS` in `OMOP_MEDS.unknown_times`.
+
     - `true` treats every midnight as unknown. A real event at midnight then moves to 23:59:59 the same day.
-    - `false` keeps every midnight. Midnight-filled events then sort before the rest of their day and can leak into
-        predictions made that day.
 
     On Stanford's STARR-OMOP (EHRSHOT, INSPECT), `auto` finds date-only sources (encounter and billing diagnoses,
     billing procedures, histories, medication orders) next to timed ones (lab results, medication administrations)

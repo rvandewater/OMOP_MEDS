@@ -130,7 +130,7 @@ def _events(cohort: Path) -> pl.DataFrame:
 
 @pytest.fixture(scope="module")
 def runs(tmp_path_factory) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
-    """The raw visits and the events with `midnight_is_unknown_time` true and false."""
+    """The raw visits and the events with `midnight_is_unknown_time` true and with the default (false)."""
     tmp = tmp_path_factory.mktemp("unknown_midnight")
     raw = _stage_with_midnights(tmp / "raw")
     run_omop(
@@ -139,12 +139,7 @@ def runs(tmp_path_factory) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
         "skip_stages=[sumeds_enrich]",
         "overrides=['++stage_cfg.midnight_is_unknown_time=true']",
     )
-    run_omop(
-        tmp / "off",
-        raw,
-        "skip_stages=[sumeds_enrich]",
-        "overrides=['++stage_cfg.midnight_is_unknown_time=false']",
-    )
+    run_omop(tmp / "off", raw, "skip_stages=[sumeds_enrich]")
     visits = pl.read_csv(raw / "visit_occurrence.csv", try_parse_dates=True)
     return visits, _events(tmp / "on"), _events(tmp / "off")
 
@@ -264,7 +259,7 @@ DATE_ONLY_TYPE = 32865
 
 
 def test_auto_treats_only_the_midnights_of_date_only_type_concepts_as_unknown(tmp_path):
-    """`auto` (the default) judges each type concept: a source that puts every row at midnight has unknown times,
+    """`auto` judges each type concept: a source that puts every row at midnight has unknown times,
     one whose midnights are as common as its other hours has real ones. Its decisions are in dataset.json."""
     raw = _stage_with_midnights(tmp_path / "raw")
     observations = pl.read_csv(raw / "observation.csv", infer_schema=False)
@@ -278,7 +273,12 @@ def test_auto_treats_only_the_midnights_of_date_only_type_concepts_as_unknown(tm
         .otherwise("observation_datetime"),
     )
     observations.write_csv(raw / "observation.csv")
-    run_omop(tmp_path / "auto", raw, "skip_stages=[sumeds_enrich]")
+    run_omop(
+        tmp_path / "auto",
+        raw,
+        "skip_stages=[sumeds_enrich]",
+        "overrides=['++stage_cfg.midnight_is_unknown_time=auto']",
+    )
 
     record = json.loads((tmp_path / "auto/metadata/dataset.json").read_text())[
         "omop_meds"
