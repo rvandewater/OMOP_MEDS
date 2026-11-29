@@ -32,6 +32,7 @@ stops the stage with `Unknown pre-MEDS option(s)`.
 | `visit_specialty`          | `true`    | give each visit and `visit_detail` segment its provider's specialty: a `VISIT_SPECIALTY//...` (`VISIT_DETAIL_SPECIALTY//...`) event and the `visit_specialty` column at its start. See [Provider specialty](../convert/visits.md#provider-specialty)                        |
 | `midnight_is_unknown_time` | `false`   | whether a `<x>_datetime` of exactly 00:00:00 is an unknown time: `false`, `true` or `auto` (decided per column and type concept, recorded in `dataset.json`). New in 0.7.0. See [Date-only and midnight times](../convert/times.md#midnight-times-midnight_is_unknown_time) |
 | `limit_subjects`           | `0`       | convert only the first N persons (0: all), for debugging                                                                                                                                                                                                                    |
+| `pre_meds_config`          | `null`    | a site pre-MEDS config (a YAML path) layered over the packaged one: each table block or shared setting it has replaces the packaged one. New in 0.7.0. See [Change the pre-MEDS table configs](../tutorials/custom-config.md#change-the-pre-meds-table-configs)             |
 | `tables_to_ignore`         | see below | CDM tables that are present but not converted, without a warning. Setting it replaces the list. It does not drop tables that are converted                                                                                                                                  |
 
 The default `tables_to_ignore`: `note_nlp`, `fact_relationship`, `location`, `care_site`, `provider`,
@@ -95,4 +96,6 @@ See the [MEDS-Extract documentation](https://meds-extract.readthedocs.io/en/late
 
 `configs/pre_MEDS/common.yaml` holds the settings shared by every version: `subject_id` (`person_id`),
 `admission_id` (`visit_occurrence_id`), `raw_data_extensions`, `metadata_cols_to_drop`, and the optional
-`nlp_features`.
+`output_data_cols` and `nlp_features`. A site file given as [`pre_meds_config`](#omop_pre_meds) may replace table
+blocks and the last three settings
+(`OMOP_MEDS.omop_versions.load_pre_meds_config`).

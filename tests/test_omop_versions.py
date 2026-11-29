@@ -16,10 +16,12 @@ from omop_run import run_omop
 from OMOP_MEDS.omop_versions import (
     SUPPORTED_OMOP_VERSIONS,
     get_schema_loader,
+    load_pre_meds_config,
     load_pre_meds_tables,
     normalize_omop_version,
     pre_meds_config_path,
 )
+from OMOP_MEDS import PRE_MEDS_COMMON_CFG
 from OMOP_MEDS.pre_meds import main as pre_meds_main
 from OMOP_MEDS.stages import pre_meds_config
 
@@ -174,6 +176,65 @@ def test_config_blocks_that_are_not_table_blocks_fail_loudly(
 
     with pytest.raises(ValueError, match=match):
         load_pre_meds_tables("5.4")
+
+
+SITE_MEASUREMENT = {"output_data_cols": ["measurement_date", "xtn_lab_site"]}
+
+
+def test_a_site_config_replaces_its_tables_and_settings_and_inherits_the_rest(
+    tmp_path: Path,
+):
+    site = tmp_path / "site.yaml"
+    OmegaConf.save(
+        {"measurement": SITE_MEASUREMENT, "metadata_cols_to_drop": None}, site
+    )
+
+    tables, common = load_pre_meds_config("5.4", site)
+
+    packaged_common = OmegaConf.to_container(OmegaConf.load(str(PRE_MEDS_COMMON_CFG)))
+    assert OmegaConf.to_container(tables) == {
+        **CONFIGS["5.4"],
+        "measurement": SITE_MEASUREMENT,
+    }
+    assert OmegaConf.to_container(common) == {
+        **packaged_common,
+        "metadata_cols_to_drop": None,
+    }
+    assert OmegaConf.to_container(load_pre_meds_config("5.4")[1]) == packaged_common
+
+
+@pytest.mark.parametrize(
+    ("site", "match"),
+    [
+        pytest.param(
+            {"measurements": SITE_MEASUREMENT},
+            r"site.yaml: `measurements` is neither a table of the OMOP 5.4 pre-MEDS config \[.*'measurement'",
+            id="unknown_table",
+        ),
+        pytest.param(
+            {"subject_id": "pid"},
+            r"site.yaml: `subject_id` is neither .* nor a shared setting \['metadata_cols_to_drop'",
+            id="setting_read_on_import",
+        ),
+        pytest.param(
+            {"measurement": {"output_data_col": ["xtn_lab_site"]}},
+            r"site.yaml: `measurement` must be a table block .* got unknown keys \['output_data_col'\]",
+            id="unknown_block_key",
+        ),
+        pytest.param(
+            {"measurement": ["xtn_lab_site"]},
+            r"site.yaml: `measurement` must be a table block .* got \[",
+            id="not_a_block",
+        ),
+    ],
+)
+def test_a_site_config_with_unknown_tables_or_keys_fails_naming_them(
+    tmp_path: Path, site: dict, match: str
+):
+    OmegaConf.save(site, tmp_path / "site.yaml")
+
+    with pytest.raises(ValueError, match=match):
+        load_pre_meds_config("5.4", tmp_path / "site.yaml")
 
 
 # --- pre-MEDS and MEDS output per version ------------------------------------------------------------------

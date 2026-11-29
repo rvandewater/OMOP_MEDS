@@ -2,19 +2,24 @@
 
 Every supported version has its own pre-MEDS table config, `configs/pre_MEDS/omop_<version>.yaml`, chosen by the
 `OMOP_VERSION` environment variable (see `dataset.yaml`). Settings shared by all versions are in
-`configs/pre_MEDS/common.yaml`. The table schemas, and which versions have one, come from `omop_schema`.
+`configs/pre_MEDS/common.yaml`. A site may layer its own config over both (`load_pre_meds_config`). The table
+schemas, and which versions have one, come from `omop_schema`.
 """
+
+from pathlib import Path
 
 from omegaconf import DictConfig, OmegaConf
 from omop_schema.versions import SUPPORTED_VERSIONS, get_schema_loader
 from omop_schema.versions import normalize_omop_version as _normalize_omop_version
 
-from . import PRE_MEDS_CFG_DIR
+from . import PRE_MEDS_CFG_DIR, PRE_MEDS_COMMON_CFG
 
 __all__ = [
+    "SITE_COMMON_KEYS",
     "SUPPORTED_OMOP_VERSIONS",
     "TABLE_BLOCK_KEYS",
     "get_schema_loader",
+    "load_pre_meds_config",
     "load_pre_meds_tables",
     "normalize_omop_version",
     "pre_meds_config_path",
@@ -29,6 +34,11 @@ TABLE_BLOCK_KEYS = frozenset(
         "concept_lookup_cols",
         "datetime_resolver",
     }
+)
+#: The `common.yaml` settings a site config may replace: those read on every run. The others (`subject_id`,
+#: `admission_id`, `raw_data_extensions`) are read once, on import, so a site could not change them.
+SITE_COMMON_KEYS = frozenset(
+    {"metadata_cols_to_drop", "output_data_cols", "nlp_features"}
 )
 
 
@@ -65,13 +75,7 @@ def pre_meds_config_path(version: str | float):
 
 
 def load_pre_meds_tables(version: str | float) -> DictConfig:
-    """Load the pre-MEDS table blocks for an OMOP CDM version.
-
-    Every call returns a new config, so a caller may pop keys (such as `datetime_resolver`) from it.
-
-    Raises:
-        ValueError: If the version is unsupported, or a block is not a mapping of the keys in
-            `TABLE_BLOCK_KEYS`.
+    """Load the packaged pre-MEDS table blocks for an OMOP CDM version (see `load_pre_meds_config`).
 
     Examples:
         >>> tables = load_pre_meds_tables("5.5")
@@ -80,8 +84,58 @@ def load_pre_meds_tables(version: str | float) -> DictConfig:
         >>> "datetime_resolver" in tables.note, tables is load_pre_meds_tables("5.5")
         (True, False)
     """
+    return load_pre_meds_config(version)[0]
+
+
+def load_pre_meds_config(
+    version: str | float, site_config: str | Path | None = None
+) -> tuple[DictConfig, DictConfig]:
+    """Load the pre-MEDS table blocks of an OMOP CDM version and the settings of `common.yaml`, with a site's
+    config `site_config` layered over them.
+
+    Each top-level key of the site config replaces the packaged table block, or the `SITE_COMMON_KEYS` setting,
+    of that name; every other table and setting is the packaged one. Every call returns new configs, so a caller
+    may pop keys (such as `datetime_resolver`) from them.
+
+    Raises:
+        ValueError: If the version is unsupported, a block is not a mapping of the keys in `TABLE_BLOCK_KEYS`,
+            or the site config names a table the version's config lacks or a setting not in `SITE_COMMON_KEYS`.
+
+    Examples:
+        >>> import tempfile
+        >>> with tempfile.NamedTemporaryFile("w", suffix=".yaml") as f:
+        ...     _ = f.write("specimen: {output_data_cols: [specimen_date]}\\noutput_data_cols: [xtn_ward]")
+        ...     f.flush()
+        ...     tables, common = load_pre_meds_config("5.4", f.name)
+        >>> OmegaConf.to_container(tables.specimen), list(common.output_data_cols), "person" in tables
+        ({'output_data_cols': ['specimen_date']}, ['xtn_ward'], True)
+    """
     fp = pre_meds_config_path(version)
     tables = OmegaConf.load(fp)
+    _check_table_blocks(fp, tables)
+    common = OmegaConf.load(PRE_MEDS_COMMON_CFG)
+    if site_config is None:
+        return tables, common
+    site_fp = Path(site_config).expanduser()
+    site = OmegaConf.load(site_fp)
+    if not isinstance(site, DictConfig):
+        raise ValueError(f"{site_fp}: a pre-MEDS config must be a mapping.")
+    for key, value in site.items():
+        if key in tables:
+            _check_table_blocks(site_fp, {key: value})
+            tables[key] = value
+        elif key in SITE_COMMON_KEYS:
+            common[key] = value
+        else:
+            raise ValueError(
+                f"{site_fp}: `{key}` is neither a table of the OMOP {normalize_omop_version(version)} pre-MEDS "
+                f"config {sorted(tables)} nor a shared setting {sorted(SITE_COMMON_KEYS)}."
+            )
+    return tables, common
+
+
+def _check_table_blocks(fp, tables) -> None:
+    """Raise a ValueError naming `fp` and the table unless every value of `tables` is a table block."""
     for table, block in tables.items():
         if not isinstance(block, DictConfig):
             problem = f"got {block!r}"
@@ -93,4 +147,3 @@ def load_pre_meds_tables(version: str | float) -> DictConfig:
             f"{fp}: `{table}` must be a table block with keys from {sorted(TABLE_BLOCK_KEYS)}; {problem}. "
             "Shared settings belong in common.yaml."
         )
-    return tables

@@ -3,7 +3,8 @@
 Every OMOP export has its particularities: tables it does not fill, events you do not want, options that should
 always be on. This tutorial makes your own copy of the ETL's spec, versions it, and runs it
 ([issue #4](https://github.com/rvandewater/OMOP_MEDS/issues/4)). Everything here works with the released package,
-but for [spec joins](#extension-columns-from-other-tables-spec-joins) and the recorded
+but for [spec joins](#extension-columns-from-other-tables-spec-joins), the
+[site pre-MEDS config](#change-the-pre-meds-table-configs) and the recorded
 [site spec](#a-private-versioned-site-config), new in 0.7.0 (unreleased); what does not work yet is listed under
 [Current limitations](#current-limitations).
 
@@ -17,7 +18,7 @@ The ETL has two layers of configuration:
 | Layer                                            | Decides                                                                                     | Where                                                                                                                                     | Customizable                            |
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
 | **The spec** (`event_configs.yaml`)              | which events each table gives, their codes, times and values; stage options; splits; naming | [`src/OMOP_MEDS/configs/event_configs.yaml`](https://github.com/rvandewater/OMOP_MEDS/blob/main/src/OMOP_MEDS/configs/event_configs.yaml) | **yes**: copy it, `spec=./my_spec.yaml` |
-| **The pre-MEDS configs** (`omop_<version>.yaml`) | which columns of each OMOP table are kept, the concept joins, the note time resolver        | [`src/OMOP_MEDS/configs/pre_MEDS/`](https://github.com/rvandewater/OMOP_MEDS/tree/main/src/OMOP_MEDS/configs/pre_MEDS)                    | only in a fork or an editable install   |
+| **The pre-MEDS configs** (`omop_<version>.yaml`) | which columns of each OMOP table are kept, the concept joins, the note time resolver        | [`src/OMOP_MEDS/configs/pre_MEDS/`](https://github.com/rvandewater/OMOP_MEDS/tree/main/src/OMOP_MEDS/configs/pre_MEDS)                    | **yes**: a site file, `pre_meds_config` |
 | **The CDM schema** (`omop_schema`)               | which tables are read, and their column types                                               | [`omop_schema`](https://github.com/rvandewater/omop_schema)                                                                               | no                                      |
 
 The spec is a [MEDS-Extract](https://github.com/mmcdermott/MEDS_extract) "MESSY" file. Its event blocks read the
@@ -225,25 +226,79 @@ block from the spec ([above](#drop-the-events-of-a-table)).
 
 ## Change the pre-MEDS table configs
 
-The pre-MEDS configs, `configs/pre_MEDS/omop_<version>.yaml`, are always read from the installed package
-(`OMOP_MEDS.omop_versions.pre_meds_config_path`); a run cannot point at another copy. To keep another column, join
-another concept, or change the [note time resolver](../convert/notes.md#leakage-safe-note-times), work on your own
-fork:
+The pre-MEDS configs, `configs/pre_MEDS/omop_<version>.yaml`, decide which columns of each OMOP table are kept, which
+concepts are joined, and the [note time resolver](../convert/notes.md#leakage-safe-note-times). To change them for
+your site, write a **site pre-MEDS config** and point the `pre_meds_config` option of `omop_pre_meds` at it (new in
+0.7.0, unreleased). It is layered over the packaged config of your OMOP version, key by key:
+
+- **A table block replaces that table's whole block.** Copy the packaged block and edit it; a key you leave out is
+    gone, not inherited. Every table the file does not name keeps its packaged block.
+- **A shared setting replaces that setting of `common.yaml`**: `metadata_cols_to_drop`, `output_data_cols` or
+    `nlp_features`. The other shared settings (`subject_id`, `admission_id`, `raw_data_extensions`) cannot be
+    changed.
+- **Anything else fails the run**, naming the file and the key: a table the packaged config lacks (such as
+    `episode`, or a misspelled `measurements`), a block key not in [the table block keys](../reference/options.md#pre-meds-table-configs),
+    or another shared setting. A site file cannot add a table; read other tables with
+    [spec joins](#extension-columns-from-other-tables-spec-joins).
+
+### Worked example: keep an extension column on `measurement`
+
+Say your export has a site column `XTN_LAB_SITE` on `measurement` (columns are read lower-case, as `xtn_lab_site`).
+The packaged config drops it, as it keeps only the listed `output_data_cols`. Print the packaged block of your
+version, here 5.4:
 
 ```bash
-git clone https://github.com/<you>/OMOP_MEDS && cd OMOP_MEDS
-pip install -e .
-# edit src/OMOP_MEDS/configs/pre_MEDS/omop_5.4.yaml, e.g. add "measurement_source_value" to measurement's
-# output_data_cols, and make the same change in omop_5.3.yaml and omop_5.5.yaml where the CDM has the column
-pytest tests/test_omop_versions.py
+python -c "from omegaconf import OmegaConf; from OMOP_MEDS.omop_versions import load_pre_meds_tables; \
+print(OmegaConf.to_yaml({'measurement': load_pre_meds_tables('5.4').measurement}))" > site_pre_meds.yaml
 ```
 
-Each block's keys (`reference_cols`, `output_data_cols`, `concept_cols`, `concept_lookup_cols`,
-`datetime_resolver`) are explained at the top of each file and in the [Stage options](../reference/options.md#pre-meds-table-configs)
-reference. `tests/test_omop_versions.py` checks every configured column against the CDM, and that tables the CDM
-left unchanged between versions are configured alike. Then use the new column in your spec as above.
+and add the column to its `output_data_cols`:
 
-If your change is useful beyond your site, please open a pull request.
+```yaml title="site_pre_meds.yaml" hl_lines="10"
+measurement:
+  reference_cols: [measurement_concept_id, measurement_source_concept_id]
+  output_data_cols:
+    - measurement_date
+    - measurement_datetime
+    - value_as_number
+    - unit_concept_id
+    - visit_occurrence_id
+    - unit_source_value
+    - xtn_lab_site
+  concept_lookup_cols:
+    unit_concept_id: concept_code
+    value_as_concept_id: concept_name
+  concept_cols:
+    - vocabulary_id
+    - concept_code
+    - vocabulary_id_source_concept_id
+    - concept_code_source_concept_id
+    - concept_name_source_concept_id
+```
+
+Then name the file on the stage in your spec (an absolute path; `~` is expanded), and use the column in an event:
+
+```yaml hl_lines="5 9"
+etl:
+  pre_stages:
+    - omop_pre_meds:
+        omop_version: '5.4'
+        pre_meds_config: /path/to/my_site/site_pre_meds.yaml
+measurement:
+  measurement:
+    # code, time, numeric_value, ... as shipped
+    lab_site: $xtn_lab_site
+```
+
+For one run, pass `"overrides=['++stage_cfg.pre_meds_config=/path/to/my_site/site_pre_meds.yaml']"` instead.
+`dataset.json` then records `custom_config: true` and, in `config_sha256`, a hash of the spec and the configs used
+(the packaged ones with your file layered over them); the file's path is not recorded. Keep the file in version
+control with your spec.
+
+A change that is useful beyond your site belongs in the packaged configs: edit
+`src/OMOP_MEDS/configs/pre_MEDS/omop_<version>.yaml` in a fork, in every version whose CDM has the table, run
+`pytest tests/test_omop_versions.py` (it checks every configured column against the CDM, and that tables the CDM left
+unchanged between versions are configured alike), and open a pull request.
 
 ## A private, versioned site config
 
@@ -302,11 +357,13 @@ repository if the spec names site tables or columns; it holds no data.
 
 !!! warning "Current limitations ([issue #4](https://github.com/rvandewater/OMOP_MEDS/issues/4))"
 
-    - **Pre-MEDS configs come from the package.** Changing which columns are kept needs a fork or an editable
-        install, as above. There is no option to point a run at your own `omop_<version>.yaml` yet.
-    - **An editable install is not flagged.** `custom_config` detects a changed pre-MEDS config by comparing it with
-        the hashes the installed wheel recorded; an editable install records none, so its edits are not flagged in
-        `dataset.json`. Record your fork's commit with the dataset yourself.
+    - **A site pre-MEDS config replaces whole table blocks** and cannot add tables (see
+        [above](#change-the-pre-meds-table-configs)).
+    - **Edits in an editable or source install cannot be verified.** `custom_config` detects an edited packaged
+        config by comparing it with the hashes the installed wheel recorded. An install from a local checkout or VCS
+        has no released hashes to compare with, so `dataset.json` records `install: editable` (or `source`)
+        instead; `config_sha256` still identifies the configs used. Record your fork's commit with the dataset
+        yourself.
     - **A misspelled column in a pre-MEDS config silently drops data.** A listed column missing from the input is
         skipped without a warning. `tests/test_omop_versions.py` catches names that are not CDM fields, not columns
         your export lacks. (A misspelled column in the *spec* fails the run, see [above](#change-an-event).)

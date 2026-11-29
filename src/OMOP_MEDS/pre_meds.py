@@ -26,7 +26,7 @@ from omegaconf import OmegaConf, DictConfig
 from . import dataset_info, premeds_cfg
 from .omop_versions import (
     get_schema_loader,
-    load_pre_meds_tables,
+    load_pre_meds_config,
     normalize_omop_version,
     pre_meds_config_path,
 )
@@ -263,11 +263,14 @@ def main(cfg: DictConfig) -> None:
     # Loaded afresh on every run: the setup below pops each table's `datetime_resolver`, and a config shared
     # across runs would then make a second run in this process build notes without `preferred_time`, the
     # last-edit timestamp that prevents temporal leakage.
-    preprocessors = load_pre_meds_tables(omop_version)
+    site_config = cfg.get("pre_meds_config")
+    preprocessors, common = load_pre_meds_config(omop_version, site_config)
     logger.info(f"Loaded table preprocessors from {pre_meds_config_path(omop_version)}")
+    if site_config:
+        logger.info(f"Layered the site pre-MEDS config {site_config} over them.")
     functions = {}
     schema_loader = get_schema_loader(omop_version)
-    nlp_config = premeds_cfg.get("nlp_features", None)
+    nlp_config = common.get("nlp_features", None)
 
     if cfg.prefer_source:
         logger.warning(
@@ -433,8 +436,8 @@ def main(cfg: DictConfig) -> None:
             )
             functions[table_name] = composed_fn
 
-    if premeds_cfg.get("metadata_cols_to_drop", False):
-        metadata_cols_to_drop = premeds_cfg.get(
+    if common.get("metadata_cols_to_drop", False):
+        metadata_cols_to_drop = common.get(
             "metadata_cols_to_drop", {"columns": [], "patterns": []}
         )
         logger.info(metadata_cols_to_drop)
@@ -442,7 +445,7 @@ def main(cfg: DictConfig) -> None:
             columns=metadata_cols_to_drop.get("columns", []),
             patterns=metadata_cols_to_drop.get("patterns", []),
         )
-        allowed_output_cols = premeds_cfg.get("output_data_cols", [])
+        allowed_output_cols = common.get("output_data_cols", [])
         selector = (~selector) | (
             cs.by_name(list(allowed_output_cols)) if allowed_output_cols else cs.all()
         )

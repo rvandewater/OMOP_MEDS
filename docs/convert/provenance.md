@@ -41,7 +41,11 @@ beyond what the OMOP_MEDS version implies:
     [join targets](../tutorials/custom-config.md#extension-columns-from-other-tables-spec-joins));
 - `spec_name`, `spec_distribution` and `spec_distribution_version`: the registered spec that built the dataset (its
     `MEDS_extract.pipelines` entry point, and the package providing it), unless the spec was given by path;
-- `custom_config: true` and `config_sha256`, only when the spec or a pre-MEDS config is not the packaged one;
+- `config_sha256`: a hash of the spec and the pre-MEDS configs used (with a site
+    [`pre_meds_config`](../tutorials/custom-config.md#change-the-pre-meds-table-configs) layered over them);
+    `custom_config: true` when the spec is not the packaged one, a site pre-MEDS config was given, or a packaged
+    config differs from the installed wheel's; and `install: editable` (or `source`) for an install from a local
+    checkout or VCS, whose edits cannot be verified;
 - `omop_meds_version`, `meds_extract_version`, `meds_transforms_version` and `athena_fallback` (whether
     `athena_csv_dir` was set).
 
@@ -87,6 +91,7 @@ Empty values, paths and row counts are not recorded. suMEDS adds a `sumeds_enric
         "spec_name": "OMOP",
         "spec_distribution": "OMOP-MEDS",
         "spec_distribution_version": "0.6.1",
+        "config_sha256": "...",
         "splits": {
           "split_fracs": {
             "train": 0.8,
@@ -113,6 +118,7 @@ pre-MEDS config; keep that config with the dataset, as `config_sha256` identifie
 
 !!! warning "What is not detected"
 
-    The pre-MEDS configs count as custom when a file of the installed wheel differs from the hash the wheel recorded.
-    An editable install (`pip install -e`) records no hashes, so edits there are **not** flagged. See the
+    The packaged configs count as custom when a file of the installed wheel differs from the hash the wheel
+    recorded. An editable (`pip install -e`) or source install has no released hashes, so its edits are **not**
+    flagged as `custom_config`; it is recorded as `install: editable` (or `source`) instead. See the
     [custom configs tutorial](../tutorials/custom-config.md#current-limitations).
