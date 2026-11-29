@@ -8,7 +8,16 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from OMOP_MEDS.precheck import main, machine, precheck, recommend
+from OMOP_MEDS import precheck as precheck_module
+from OMOP_MEDS.omop_versions import get_schema_loader
+from OMOP_MEDS.precheck import (
+    describe_extension,
+    machine,
+    main,
+    precheck,
+    recommend,
+    table_checks,
+)
 
 DEMO = Path(__file__).parent / "demo_resources"
 #: A value in the synthetic data that must never appear in a report.
@@ -146,26 +155,38 @@ def test_precheck_given_version_and_cli(synthetic: Path, tmp_path: Path, capsys)
 
 
 def test_precheck_extension_columns(synthetic: Path, tmp_path: Path, capsys):
-    """Counts and shares of extension columns, of converted and other tables, with 1 to 10 shown as "<11"."""
+    """Counts and shares of extension columns, of converted and other tables, with 1 to 10 shown as "<11", a
+    count whose complement is 1 to 10 as ">rows-11", and exact distinct counts of few categories."""
     # care_site, a CSV with upper-case headers: 15 null, 12 empty (quoted or blank), 3 "0", 30 values.
     values = [""] * 15 + ['""'] * 6 + ["  "] * 6 + ["0"] * 3 + [SECRET] * 30
     (synthetic / "care_site.csv").write_text(
         "CARE_SITE_ID,XTN_DEPT_SPECIALTY_SOURCE_CONCEPT_NAME\n"
         + "".join(f"{i},{v}\n" for i, v in enumerate(values))
     )
-    # A converted table with a numeric extension column: 20 zeros, 5 nulls, 1..25.
+    # A converted table with a numeric extension column: 20 zeros, 5 nulls, 1..25; and 3 of 50 visits with a
+    # concept, whose share of concept 0 (47/50) would reveal the 3.
     pl.DataFrame(
         {
             "visit_occurrence_id": range(50),
             "person_id": [1] * 50,
+            "visit_concept_id": [0] * 47 + [9201] * 3,
+            "visit_source_concept_id": [0] * 50,
             "admitted_from_concept_id": [0] * 50,
             "xtn_unit_id": [0] * 20 + [None] * 5 + list(range(1, 26)),
         }
     ).write_parquet(synthetic / "visit_occurrence.parquet")
-    # A table the ETL does not convert, with 12 distinct trace ids.
-    pl.DataFrame({"location_id": range(12), "trace_id": range(100, 112)}).write_parquet(
-        synthetic / "location.parquet"
-    )
+    # A table the ETL does not convert: 12 distinct trace ids; a column with 3 values in 40 rows, whose nulls
+    # (37) would reveal the 3; 5 categories; and 20 nulls, 17 zeros and 3 other values, which the nulls and
+    # zeros together would reveal.
+    pl.DataFrame(
+        {
+            "location_id": range(40),
+            "trace_id": list(range(100, 112)) + [None] * 28,
+            "xtn_rare": [SECRET] * 3 + [None] * 37,
+            "xtn_category": [f"{SECRET}_{i % 5}" for i in range(40)],
+            "xtn_flag": [None] * 20 + [0] * 17 + [7, 8, 9],
+        }
+    ).write_parquet(synthetic / "location.parquet")
     json_fp = tmp_path / "report.json"
     main(["--input-dir", str(synthetic), "--json", str(json_fp)])
     out = capsys.readouterr().out
@@ -181,34 +202,86 @@ def test_precheck_extension_columns(synthetic: Path, tmp_path: Path, capsys):
             "empty_share": 0.2,
             "zero_strings": "<11",
             "zero_strings_share": None,
-            "distinct_approx": "<11",
+            # "", "  ", "0" and the value: categories, not people, so shown exactly.
+            "distinct": 4,
+            "distinct_exact": True,
         }
     }
-    assert tables["visit_occurrence"]["extension_columns"]["xtn_unit_id"] == {
+    visits = tables["visit_occurrence"]
+    assert visits["extension_columns"]["xtn_unit_id"] == {
         "dtype": "Int64",
         "nulls": "<11",
         "nulls_share": None,
         "zeros": 20,
         "zeros_share": 0.4,
-        # HyperLogLog: approximate even for few values.
-        "distinct_approx": pytest.approx(26, rel=0.15),
+        "distinct": 26,
+        "distinct_exact": True,
     }
-    assert tables["location"]["extension_columns"]["trace_id"] == {
+    assert visits["zero_or_null_concepts"] == {
+        "visit_concept_id": ">39",
+        "visit_source_concept_id": 1.0,
+    }
+    location = tables["location"]["extension_columns"]
+    assert location["trace_id"] == {
         "dtype": "Int64",
-        "nulls": 0,
-        "nulls_share": 0.0,
+        "nulls": 28,
+        "nulls_share": 0.7,
         "zeros": 0,
         "zeros_share": 0.0,
-        "distinct_approx": pytest.approx(12, rel=0.15),
+        "distinct": 12,
+        "distinct_exact": True,
     }
-    assert tables["person"]["extension_columns"]["XTN_SITE"]["distinct_approx"] == "<11"
+    # 37 nulls of 40 rows would reveal the 3 values; their distinct count would bound them.
+    assert location["xtn_rare"] == {
+        "dtype": "String",
+        "nulls": ">29",
+        "nulls_share": None,
+        "empty": 0,
+        "empty_share": 0.0,
+        "zero_strings": 0,
+        "zero_strings_share": 0.0,
+        "distinct": "<11",
+        "distinct_exact": True,
+    }
+    assert (
+        location["xtn_category"]["distinct"],
+        location["xtn_category"]["distinct_exact"],
+    ) == (5, True)
+    # 20 nulls and 17 zeros would reveal the 3 other values: the larger count is a bound.
+    assert location["xtn_flag"] == {
+        "dtype": "Int64",
+        "nulls": ">12",
+        "nulls_share": None,
+        "zeros": 17,
+        "zeros_share": 0.425,
+        "distinct": "<11",
+        "distinct_exact": True,
+    }
+    assert tables["person"]["extension_columns"]["XTN_SITE"]["distinct"] == "<11"
     # The text report: one line per column, in place of the bare names.
     assert (
         "XTN_DEPT_SPECIALTY_SOURCE_CONCEPT_NAME: String, nulls 15 (0.25), empty 12 (0.2), "
-        "zero_strings <11, ~<11 distinct" in out
+        "zero_strings <11, 4 distinct" in out
     )
-    assert "      trace_id: Int64, nulls 0 (0.0), zeros 0 (0.0), ~" in out
+    assert "      trace_id: Int64, nulls 28 (0.7), zeros 0 (0.0), 12 distinct" in out
+    assert (
+        "      xtn_rare: String, nulls >29, empty 0 (0.0), zero_strings 0 (0.0), <11 distinct"
+        in out
+    )
+    assert "visit_concept_id: '>39'" in out
     assert SECRET not in out and SECRET not in json_fp.read_text()
+
+
+def test_distinct_estimate_above_exact_max(tmp_path: Path, monkeypatch):
+    """Above `EXACT_DISTINCT_MAX` distinct values (ID-like columns), the count stays the HyperLogLog estimate."""
+    monkeypatch.setattr(precheck_module, "EXACT_DISTINCT_MAX", 10)
+    fp = tmp_path / "location.parquet"
+    pl.DataFrame({"location_id": range(40), "trace_id": range(40)}).write_parquet(fp)
+    checks = table_checks(fp, get_schema_loader("5.4"), [], ["trace_id"])
+    stats = checks["extension_columns"]["trace_id"]
+    assert stats["distinct_exact"] is False
+    assert stats["distinct"] == pytest.approx(40, rel=0.15)
+    assert describe_extension(stats).endswith(f"~{stats['distinct']} distinct")
 
 
 def test_precheck_demo(tmp_path: Path):
