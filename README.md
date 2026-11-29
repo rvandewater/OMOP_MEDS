@@ -1,3 +1,5 @@
+<!-- --8<-- [start:intro] -->
+
 <div align="center">
   <img src="https://github.com/rvandewater/OMOP_MEDS/blob/main/static/omop_to_meds_logo.svg?raw=true"
 alt="omop-to-meds logo" height="300">
@@ -28,7 +30,11 @@ datasets into [MEDS](https://medical-event-data-standard.github.io/) using
 - **CSV, gzipped CSV and Parquet**, single files or directories of shards.
 - **Leakage-aware times**, code metadata from the OMOP vocabulary, and a recorded provenance for every build.
 
+<!-- --8<-- [end:intro] -->
+
 **Documentation: [rvandewater.github.io/OMOP_MEDS](https://rvandewater.github.io/OMOP_MEDS/)**
+
+<!-- --8<-- [start:body] -->
 
 ## Install
 
@@ -57,7 +63,7 @@ meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMO
 
 `$OMOP_DIR` holds the OMOP CDM tables; `$MEDS_DIR` receives the MEDS dataset (`data/` and `metadata/`).
 
-<details>
+<details markdown="1">
 <summary>What the run does</summary>
 
 The ETL is one MEDS-Extract spec, registered as `OMOP`, with three OMOP-specific stages around MEDS-Extract's own:
@@ -125,3 +131,5 @@ year = {2025}
 ## License
 
 [MIT](https://github.com/rvandewater/OMOP_MEDS/blob/main/LICENSE)
+
+<!-- --8<-- [end:body] -->
