@@ -19,11 +19,12 @@ import os
 import shutil
 import tempfile
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import polars as pl
-from omegaconf import OmegaConf
+import yaml
 from omop_schema.scan import table_name_from_path
 from pyarrow import parquet as pq
 
@@ -49,6 +50,8 @@ KNOWN_GOOD_RAM = 24 * 2**30
 #: Tables whose rows tell whether the source fills them (care sites, visit specialties, notes).
 POPULATED_TABLES = ("care_site", "visit_detail", "note", "provider")
 DATA_SUFFIXES = (".parquet", ".csv", ".csv.gz")
+#: The counts reported of an extension column: nulls, 0 (numbers), and empty and "0" (text).
+EXTENSION_COUNTS = ("nulls", "zeros", "empty", "zero_strings")
 
 
 def _data_files(fp: Path) -> list[Path]:
@@ -130,21 +133,93 @@ def choose_version(fits: dict[str, list[str]], hint: str | None) -> str:
     return max(order, key=lambda v: (counts[v], v == hint, -order.index(v)))
 
 
-def table_checks(fp: Path, schema: Any, pair: list[str]) -> dict[str, Any]:
-    """One streaming aggregate: the rows, and the share of concept 0 or null in the standard and source concept
-    columns `pair` (what `prefer_source` chooses between)."""
+def suppress(n: int) -> int | str:
+    """A count, with 1 to 10 shown as `"<11"` (small-cell suppression).
+
+    Examples:
+        >>> [suppress(n) for n in (0, 1, 10, 11)]
+        [0, '<11', '<11', 11]
+    """
+    return "<11" if 0 < n < 11 else n
+
+
+def _counted(name: str, n: int, rows: int) -> dict[str, Any]:
+    """A count and its share of `rows`; no share of a suppressed count, which it would reveal."""
+    shown = rows and suppress(n) == n
+    return {name: suppress(n), f"{name}_share": round(n / rows, 4) if shown else None}
+
+
+def describe_extension(stats: dict[str, Any]) -> str:
+    """The aggregates of an extension column on one line.
+
+    Examples:
+        >>> describe_extension({"dtype": "String", "nulls": 50, "nulls_share": 0.5, "empty": "<11",
+        ...                     "empty_share": None, "distinct_approx": 12})
+        'String, nulls 50 (0.5), empty <11, ~12 distinct'
+    """
+    counts = [
+        f"{k} {stats[k]}"
+        + (f" ({stats[f'{k}_share']})" if stats[f"{k}_share"] is not None else "")
+        for k in EXTENSION_COUNTS
+        if k in stats
+    ]
+    return ", ".join([stats["dtype"], *counts, f"~{stats['distinct_approx']} distinct"])
+
+
+def _extension_exprs(i: int, name: str, dtype: pl.DataType) -> list[pl.Expr]:
+    """Aggregates of an extension column: nulls, approximate distinct non-null values (HyperLogLog), and 0 for
+    numbers or empty and "0" for text. Counts only: no value of the column."""
+    c = pl.col(name)
+    exprs = [
+        c.null_count().alias(f"{i}:nulls"),
+        (c.approx_n_unique() - c.is_null().any()).alias(f"{i}:distinct_approx"),
+    ]
+    if dtype.is_numeric():
+        exprs.append((c == 0).sum().alias(f"{i}:zeros"))
+    elif dtype == pl.String:
+        exprs += [
+            (c.str.strip_chars() == "").sum().alias(f"{i}:empty"),
+            (c == "0").sum().alias(f"{i}:zero_strings"),
+        ]
+    return exprs
+
+
+def table_checks(
+    fp: Path, schema: Any, pair: list[str], extension: Sequence[str] = ()
+) -> dict[str, Any]:
+    """One streaming aggregate: the rows, the share of concept 0 or null in the standard and source concept
+    columns `pair` (what `prefer_source` chooses between), and counts of the `extension` columns."""
     lf = load_raw_file(fp, schema)
-    present = [c for c in pair if c in lf.collect_schema().names()]
+    names = lf.collect_schema()
+    present = [c for c in pair if c in names]
+    ext = {c: (i, c.lower(), names[c.lower()]) for i, c in enumerate(extension)}
     row = (
         lf.select(
             pl.len().alias("rows"),
             *((pl.col(c).fill_null(0) == 0).mean().alias(c) for c in present),
+            *(
+                e
+                for i, name, dtype in ext.values()
+                for e in _extension_exprs(i, name, dtype)
+            ),
         )
         .collect(engine="streaming")
         .row(0, named=True)
     )
-    shares = {c: round(row[c], 4) for c in present if row["rows"]}
-    return {"rows": row["rows"]} | ({"zero_or_null_concepts": shares} if shares else {})
+    rows = row["rows"]
+    shares = {c: round(row[c], 4) for c in present if rows}
+    stats = {}
+    for c, (i, _, dtype) in ext.items():
+        stats[c] = {"dtype": str(dtype)}
+        for stat in EXTENSION_COUNTS:
+            if f"{i}:{stat}" in row:
+                stats[c] |= _counted(stat, row[f"{i}:{stat}"], rows)
+        stats[c]["distinct_approx"] = suppress(row[f"{i}:distinct_approx"])
+    return (
+        {"rows": rows}
+        | ({"zero_or_null_concepts": shares} if shares else {})
+        | ({"extension_columns": stats} if stats else {})
+    )
 
 
 def midnight_decisions(
@@ -295,13 +370,19 @@ def precheck(
             del info["columns"]
         pre_meds = load_pre_meds_tables(chosen)
         converted = sorted(tables.keys() & {*pre_meds, "death"})
-        for t in sorted({*converted, *POPULATED_TABLES} & tables.keys()):
+        extended = {t for t, info in tables.items() if info.get("non_cdm_columns")}
+        for t in sorted({*converted, *POPULATED_TABLES, *extended} & tables.keys()):
             ref = list(pre_meds[t].reference_cols) if t in pre_meds else []
             pair = (
                 ref if len(ref) == 2 and ref[1].endswith("_source_concept_id") else []
             )
             try:
-                tables[t] |= table_checks(get_table_path(root, t), schema, pair)
+                tables[t] |= table_checks(
+                    get_table_path(root, t),
+                    schema,
+                    pair,
+                    tables[t].get("non_cdm_columns", []),
+                )
             except (pl.exceptions.PolarsError, OSError, ValueError) as e:
                 # The type only: a message may quote a value.
                 warnings.append(
@@ -346,12 +427,21 @@ def format_report(
     shown = {
         k: v for k, v in report.items() if k not in ("midnight_decisions", "warnings")
     }
+    # Extension columns on one line each, in place of their bare names.
+    shown["tables"] = {t: dict(info) for t, info in report["tables"].items()}
+    for info in shown["tables"].values():
+        if "extension_columns" in info:
+            del info["non_cdm_columns"]
+            info["extension_columns"] = {
+                c: describe_extension(s) for c, s in info["extension_columns"].items()
+            }
     rec = report["recommended"]
     env = " ".join(f"{k}={v}" for k, v in rec["env"].items())
     overrides = ",".join(f"'{o}'" for o in rec["overrides"])
     return "\n".join(
         [
-            OmegaConf.to_yaml(shown).rstrip(),
+            # Unwrapped: one line per extension column.
+            yaml.safe_dump(shown, sort_keys=False, width=2**16).rstrip(),
             *(f"WARNING: {w}" for w in report["warnings"]),
             f"{env} meds-extract-run spec=OMOP output_dir={output_dir or '$MEDS_DIR'} "
             f'do_download=false input_dir={input_dir} "overrides=[{overrides}]"',
