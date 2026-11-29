@@ -52,6 +52,9 @@ POPULATED_TABLES = ("care_site", "visit_detail", "note", "provider")
 DATA_SUFFIXES = (".parquet", ".csv", ".csv.gz")
 #: The counts reported of an extension column: nulls, 0 (numbers), and empty and "0" (text).
 EXTENSION_COUNTS = ("nulls", "zeros", "empty", "zero_strings")
+#: Extension columns with at most this many distinct values (HyperLogLog estimate) are counted exactly, in a
+#: second streaming pass over only those columns; above it, ID-like columns keep the bounded-memory estimate.
+EXACT_DISTINCT_MAX = 10_000
 
 
 def _data_files(fp: Path) -> list[Path]:
@@ -143,19 +146,51 @@ def suppress(n: int) -> int | str:
     return "<11" if 0 < n < 11 else n
 
 
-def _counted(name: str, n: int, rows: int) -> dict[str, Any]:
-    """A count and its share of `rows`; no share of a suppressed count, which it would reveal."""
-    shown = rows and suppress(n) == n
-    return {name: suppress(n), f"{name}_share": round(n / rows, 4) if shown else None}
+def suppress_counts(counts: dict[str, int], rows: int) -> dict[str, int | str]:
+    """Disjoint counts of `rows`, with each one that would reveal a count from 1 to 10 suppressed: 1 to 10 as
+    `"<11"`; one whose complement `rows - n` is 1 to 10 as `">{rows - 11}"`; and, if the rest (`rows` minus all
+    the counts) is 1 to 10 and every count is shown, the largest as `">{n + rest - 11}"`. A bound is computed
+    from shown numbers only, so it does not reveal the small count either.
+
+    Examples:
+        >>> suppress_counts({"nulls": 39_999_997}, 40_000_000)
+        {'nulls': '>39999989'}
+        >>> suppress_counts({"nulls": 0, "zeros": 5}, 40)
+        {'nulls': 0, 'zeros': '<11'}
+        >>> suppress_counts({"nulls": 20, "zeros": 17}, 40)  # the rest, 3, is neither null nor 0
+        {'nulls': '>12', 'zeros': 17}
+    """
+    shown = {k: suppress(n) for k, n in counts.items()}
+    for k, n in counts.items():
+        if shown[k] == n and 0 < rows - n < 11:
+            shown[k] = f">{rows - 11}"
+    rest = rows - sum(counts.values())
+    top = max(counts, key=counts.__getitem__)
+    if 0 < rest < 11 and shown == counts and counts[top]:
+        shown[top] = f">{counts[top] + rest - 11}"
+    return shown
+
+
+def _counted(counts: dict[str, int], rows: int) -> dict[str, Any]:
+    """The counts (suppressed) and their shares of `rows`; no share of a suppressed count, which it would reveal."""
+    shown = suppress_counts(counts, rows)
+    out: dict[str, Any] = {}
+    for k, n in counts.items():
+        out[k] = shown[k]
+        out[f"{k}_share"] = round(n / rows, 4) if rows and shown[k] == n else None
+    return out
 
 
 def describe_extension(stats: dict[str, Any]) -> str:
     """The aggregates of an extension column on one line.
 
     Examples:
-        >>> describe_extension({"dtype": "String", "nulls": 50, "nulls_share": 0.5, "empty": "<11",
-        ...                     "empty_share": None, "distinct_approx": 12})
-        'String, nulls 50 (0.5), empty <11, ~12 distinct'
+        >>> describe_extension({"dtype": "String", "nulls": ">39", "nulls_share": None, "empty": 0,
+        ...                     "empty_share": 0.0, "distinct": "<11", "distinct_exact": True})
+        'String, nulls >39, empty 0 (0.0), <11 distinct'
+        >>> describe_extension({"dtype": "Int64", "nulls": 0, "nulls_share": 0.0, "distinct": 12000,
+        ...                     "distinct_exact": False})
+        'Int64, nulls 0 (0.0), ~12000 distinct'
     """
     counts = [
         f"{k} {stats[k]}"
@@ -163,12 +198,18 @@ def describe_extension(stats: dict[str, Any]) -> str:
         for k in EXTENSION_COUNTS
         if k in stats
     ]
-    return ", ".join([stats["dtype"], *counts, f"~{stats['distinct_approx']} distinct"])
+    d = stats["distinct"]
+    distinct = (
+        "distinct withheld"
+        if d is None
+        else f"{'' if stats['distinct_exact'] else '~'}{d} distinct"
+    )
+    return ", ".join([stats["dtype"], *counts, distinct])
 
 
 def _extension_exprs(i: int, name: str, dtype: pl.DataType) -> list[pl.Expr]:
     """Aggregates of an extension column: nulls, approximate distinct non-null values (HyperLogLog), and 0 for
-    numbers or empty and "0" for text. Counts only: no value of the column."""
+    numbers or empty and "0" for text, which are disjoint. Counts only: no value of the column."""
     c = pl.col(name)
     exprs = [
         c.null_count().alias(f"{i}:nulls"),
@@ -196,7 +237,7 @@ def table_checks(
     row = (
         lf.select(
             pl.len().alias("rows"),
-            *((pl.col(c).fill_null(0) == 0).mean().alias(c) for c in present),
+            *((pl.col(c).fill_null(0) == 0).sum().alias(c) for c in present),
             *(
                 e
                 for i, name, dtype in ext.values()
@@ -207,14 +248,40 @@ def table_checks(
         .row(0, named=True)
     )
     rows = row["rows"]
-    shares = {c: round(row[c], 4) for c in present if rows}
+    # A share whose count would reveal a count from 1 to 10 shows as that suppressed count instead.
+    shares = {}
+    for c in present if rows else []:
+        shown = suppress_counts({c: row[c]}, rows)[c]
+        shares[c] = round(row[c] / rows, 4) if shown == row[c] else shown
+    few = [
+        c
+        for c, (i, _, _) in ext.items()
+        if row[f"{i}:distinct_approx"] <= EXACT_DISTINCT_MAX
+    ]
+    exact = (
+        lf.select(*(pl.col(ext[c][1]).drop_nulls().n_unique().alias(c) for c in few))
+        .collect(engine="streaming")
+        .row(0, named=True)
+        if few
+        else {}
+    )
     stats = {}
     for c, (i, _, dtype) in ext.items():
-        stats[c] = {"dtype": str(dtype)}
-        for stat in EXTENSION_COUNTS:
-            if f"{i}:{stat}" in row:
-                stats[c] |= _counted(stat, row[f"{i}:{stat}"], rows)
-        stats[c]["distinct_approx"] = suppress(row[f"{i}:distinct_approx"])
+        counts = {k: row[f"{i}:{k}"] for k in EXTENSION_COUNTS if f"{i}:{k}" in row}
+        d = exact.get(c, row[f"{i}:distinct_approx"])
+        # Distinct values bound the non-null rows, and the rest outside the counts, from below: when either is a
+        # hidden 1 to 10, so is the distinct count.
+        hidden = any(
+            0 < m < 11 for m in (rows - counts["nulls"], rows - sum(counts.values()))
+        )
+        stats[c] = (
+            {"dtype": str(dtype)}
+            | _counted(counts, rows)
+            | {
+                "distinct": ("<11" if d < 11 else None) if hidden else d,
+                "distinct_exact": c in exact,
+            }
+        )
     return (
         {"rows": rows}
         | ({"zero_or_null_concepts": shares} if shares else {})

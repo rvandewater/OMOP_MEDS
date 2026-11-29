@@ -21,8 +21,7 @@ names and the names of type concepts: never a value from a data table, nor a pat
     column of that version, compared case-insensitively: `xtn_*`, `load_table_id`, `trace_id`, ...), in the same
     streaming pass: its dtype, and the count and share of nulls, of 0 (numeric columns), and of empty or
     whitespace-only strings and the string `"0"` (text columns; CSV columns outside the CDM are read as text),
-    and the approximate number of distinct non-null values (`approx_n_unique`, HyperLogLog: memory stays bounded
-    for ID-like columns, and the estimate can be off by a few percent), one line per column (see below);
+    and the number of distinct non-null values, one line per column (see below);
 - whether `care_site`, `visit_detail`, `note` and `provider` have rows;
 - the `midnight_is_unknown_time` profile (see [Date-only and midnight times](times.md)): the `auto` verdict of each
     column and type concept, and a recommended value: `true` when every column and type concept with midnights
@@ -31,18 +30,52 @@ names and the names of type concepts: never a value from a data table, nor a pat
     `SLURM_MEM_PER_CPU`), and the free disk at the output dir, against a rough estimate of the intermediates
     (about 50 bytes per row of the converted tables: INSPECT's 245M events needed about 12 GB).
 
-Extension columns are reported as counts and shares only, never a value, example or minimum of a column; a count
-from 1 to 10 shows as `<11`, without its share, which would reveal it. In the text report:
+Extension columns are reported as counts and shares only, never a value, example or minimum of a column.
+
+The number of distinct values counts categories (how many department specialties there are), not people, so it
+is not suppressed. It is exact (`n_unique`, in a second streaming pass over only those columns) when the
+HyperLogLog estimate (`approx_n_unique`) is at most 10,000; above that (ID-like columns such as `trace_id`) it
+stays the estimate, which keeps memory bounded and can be off by a few percent, and the text report marks it `~`.
+
+Counts of rows are suppressed (small-cell suppression) whenever they would reveal a count from 1 to 10:
+
+- a count from 1 to 10 shows as `<11`;
+- a count whose complement, `rows` minus it, is from 1 to 10 shows as `>N` with `N = rows - 11`: with 40,000,000
+    rows, 39,999,997 nulls show as `>39999989`, which does not reveal the 3 values;
+- if a column's nulls, zeros, empty and `"0"` strings together leave 1 to 10 other rows, the largest of them shows
+    as a bound the same way (20 nulls and 17 zeros of 40 rows: nulls `>12`);
+- a suppressed count has no share, which would reveal it with `rows` (its `_share` is `null` in the JSON and left
+    out of the text);
+- the share of concept 0 or null in a standard or source concept column follows the same rules: when it would
+    reveal 1 to 10 rows, it shows the suppressed count (`<11` or `>N`) in place of the share;
+- the distinct count bounds the non-null rows from below, so when a column has 1 to 10 non-null rows, or 1 to 10
+    rows besides its reported counts, its distinct count shows as `<11` too (or, in the rare case that it is
+    above 10, as `null`, "distinct withheld").
+
+The table's `rows` itself is not suppressed: a table with fewer than 11 rows shows its row count. In the text
+report (synthetic data):
 
 ```text
   care_site:
     rows: 60
     extension_columns:
-      XTN_DEPT_SPECIALTY_SOURCE_CONCEPT_NAME: String, nulls 15 (0.25), empty 12 (0.2), zero_strings <11, ~<11 distinct
+      XTN_DEPT_SPECIALTY_SOURCE_CONCEPT_NAME: String, nulls 15 (0.25), empty 12 (0.2), zero_strings <11, 4 distinct
+  location:
+    rows: 40
+    extension_columns:
+      trace_id: Int64, nulls 28 (0.7), zeros 0 (0.0), 12 distinct
+      xtn_rare: String, nulls >29, empty 0 (0.0), zero_strings 0 (0.0), <11 distinct
+      xtn_category: String, nulls 0 (0.0), empty 0 (0.0), zero_strings 0 (0.0), 5 distinct
+      xtn_flag: Int64, nulls >12, zeros 17 (0.425), <11 distinct
+  visit_occurrence:
+    rows: 50
+    zero_or_null_concepts:
+      visit_concept_id: '>39'
+      visit_source_concept_id: 1.0
 ```
 
-The `--json` report has the same counts as fields (`nulls`, `nulls_share`, `zeros`, `empty`, `zero_strings`,
-`distinct_approx`, ...).
+The `--json` report has the same counts as fields (`nulls`, `nulls_share`, `zeros`, `empty`, `zero_strings`, ...,
+`distinct`, and `distinct_exact`, false for an estimate).
 
 It ends with the recommended settings as a `meds-extract-run` command. The data decides `omop_version` and
 `midnight_is_unknown_time`, the same on every machine; the machine decides only performance settings, which do
