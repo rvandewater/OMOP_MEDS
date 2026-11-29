@@ -29,7 +29,8 @@ beyond what the OMOP_MEDS version implies:
 - the `omop_pre_meds` options but the batching ones (`omop_version`, resolved; `prefer_source`,
     `midnight_is_unknown_time`, `join_on_visit`, `limit_subjects`), with `tables_to_ignore` as its difference from the default (`tables_to_ignore_added`,
     `tables_to_ignore_removed`);
-- the input's tables by name (`tables_converted`, `tables_present_not_converted`), `missing_vocabulary_tables`
+- the input's tables by name: `tables_converted` (those with a pre-MEDS config that the spec reads),
+    `tables_present_not_converted` (those the spec does not read), `missing_vocabulary_tables`
     (without `concept_relationship`, codes have no "Maps to" parents), and `cdm_source_name`,
     `cdm_source_abbreviation`, `cdm_release_date`, `cdm_version` and `vocabulary_version` from `cdm_source` (the
     vocabulary version, else, from the `vocabulary` table; of several `cdm_source` rows, the first);
