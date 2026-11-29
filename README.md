@@ -1,9 +1,9 @@
-<!-- --8<-- [start:intro] -->
-
 <div align="center">
   <img src="https://github.com/rvandewater/OMOP_MEDS/blob/main/static/omop_to_meds_logo.svg?raw=true"
 alt="omop-to-meds logo" height="300">
 </div>
+
+<!-- --8<-- [start:intro] -->
 
 # MEDS OMOP ETL
 
