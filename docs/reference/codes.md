@@ -51,17 +51,21 @@ an event whose code has a null part, so without the fallback such events would d
 | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `MEDS_BIRTH`                                     | `birth_datetime`, else `year_of_birth`, `month_of_birth`, `day_of_birth` ([MEDS canonical code](https://github.com/Medical-Event-Data-Standard/meds#canonical-codes)) |
 | `MEDS_DEATH`                                     | the [`death`](https://ohdsi.github.io/CommonDataModel/cdm54.html#death) table                                                                                         |
-| `GENDER//Male`, `GENDER//Female`, `GENDER//<id>` | `gender_source_concept_id` (8507 and 8532 named), else `gender_concept_id`; static (no time)                                                                          |
+| `GENDER//Male`, `GENDER//Female`, `GENDER//<id>` | `gender_concept_id` (8507 and 8532 named), per person falling back to `gender_source_concept_id`; static (no time)                                                    |
 | `RACE//<race_concept_id>`                        | `person.race_concept_id`; static                                                                                                                                      |
 | `ETHNICITY//<ethnicity_concept_id>`              | `person.ethnicity_concept_id`; static                                                                                                                                 |
 
 Only `RACE//` and `ETHNICITY//` end in a `concept_id`.
 
-!!! note "Gender comes from the source concept"
+!!! note "Gender comes from the standard concept"
 
-    The `GENDER//` code is read from `gender_source_concept_id` when the table has that column, which every CDM
-    version does. Exports that leave it 0 get `GENDER//0` for everyone, although their standard `gender_concept_id`
-    is filled; the MIMIC-IV demo is one. Map `GENDER//0` with the `person` table if you need the standard gender.
+    `GENDER//Male` (concept 8507), `GENDER//Female` (8532) or `GENDER//<concept_id>` comes from the standard
+    [`person.gender_concept_id`](https://ohdsi.github.io/CommonDataModel/cdm54.html#person), which OMOP requires,
+    and falls back per person to `gender_source_concept_id` when the standard concept is empty or 0. With
+    `prefer_source=true` the order is reversed: the source concept first, the standard one when the source concept
+    is empty or 0. Before 0.7.0 the source concept came first whenever the column existed, so exports that leave it
+    0, such as the MIMIC-IV demo, got `GENDER//0` for everyone
+    ([#67](https://github.com/rvandewater/OMOP_MEDS/issues/67)).
 
 ## Code metadata
 

@@ -46,6 +46,9 @@ DEMO_N_SUBJECTS = 100
 # Observations without a mapped concept name. MEDS-Extract >= 0.7 drops rows whose code has a null component
 # unless the event config coalesces it, which these events need to survive.
 DEMO_N_UNK_OBSERVATIONS = 1_282
+# The demo's standard gender_concept_id: 57 x 8507 (MALE) and 43 x 8532 (FEMALE); its gender_source_concept_id is
+# 0 for every person and must not become the code (GENDER//0).
+DEMO_GENDER_COUNTS = {"GENDER//Male": 57, "GENDER//Female": 43}
 DEMO_EVENT_COLUMNS = {
     "subject_id",
     "time",
@@ -166,6 +169,9 @@ def test_local_e2e_demo_events(local_demo_events: pl.DataFrame):
         events.filter(pl.col("code") == "OMOP_observation//UNK").height
         == DEMO_N_UNK_OBSERVATIONS
     )
+    gender_events = events.filter(pl.col("code").str.starts_with("GENDER//"))
+    assert dict(gender_events["code"].value_counts().iter_rows()) == DEMO_GENDER_COUNTS
+    assert gender_events["subject_id"].n_unique() == DEMO_N_SUBJECTS
 
 
 def test_local_e2e_demo_codes_metadata_covers_every_code(

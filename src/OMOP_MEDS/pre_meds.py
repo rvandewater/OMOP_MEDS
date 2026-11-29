@@ -483,6 +483,7 @@ def main(cfg: DictConfig) -> None:
         selector=selector,
         join_on_visit=cfg.join_on_visit,
         null_midnights=lambda df: null_midnights(df, "death"),
+        prefer_source=cfg.prefer_source,
     )
 
     # Cache care_site lookup once per run; False means unavailable and skip subsequent attempts.
