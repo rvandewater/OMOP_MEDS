@@ -46,8 +46,10 @@ nav:
 
 theme:
   name: material
+  # The OMOP to MEDS logo (docs/assets links to static/omop_to_meds_logo.svg, the README's logo).
+  logo: assets/omop_to_meds_logo.svg
+  favicon: assets/omop_to_meds_logo.svg
   icon:
-    logo: material/swap-horizontal-bold
     repo: fontawesome/brands/github
   features:
     - content.action.edit
