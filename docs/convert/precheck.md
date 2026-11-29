@@ -17,6 +17,12 @@ names and the names of type concepts: never a value from a data table, nor a pat
     5.4 export, and the version most tables fit (ties: the `cdm_source` version, then the lowest);
 - per converted table, one streaming pass: its rows, and the share of concept 0 or null in its standard and source
     concept columns (what `prefer_source` chooses between; the pre-check reports it and does not decide);
+- per extension column (every column, of any table of the chosen OMOP version, converted or not, that is no CDM
+    column of that version, compared case-insensitively: `xtn_*`, `load_table_id`, `trace_id`, ...), in the same
+    streaming pass: its dtype, and the count and share of nulls, of 0 (numeric columns), and of empty or
+    whitespace-only strings and the string `"0"` (text columns; CSV columns outside the CDM are read as text),
+    and the approximate number of distinct non-null values (`approx_n_unique`, HyperLogLog: memory stays bounded
+    for ID-like columns, and the estimate can be off by a few percent), one line per column (see below);
 - whether `care_site`, `visit_detail`, `note` and `provider` have rows;
 - the `midnight_is_unknown_time` profile (see [Date-only and midnight times](times.md)): the `auto` verdict of each
     column and type concept, and a recommended value: `true` when every column and type concept with midnights
@@ -24,6 +30,19 @@ names and the names of type concepts: never a value from a data table, nor a pat
 - CPUs, RAM (inside a SLURM job, its allocation: `SLURM_CPUS_PER_TASK`, `SLURM_MEM_PER_NODE` or
     `SLURM_MEM_PER_CPU`), and the free disk at the output dir, against a rough estimate of the intermediates
     (about 50 bytes per row of the converted tables: INSPECT's 245M events needed about 12 GB).
+
+Extension columns are reported as counts and shares only, never a value, example or minimum of a column; a count
+from 1 to 10 shows as `<11`, without its share, which would reveal it. In the text report:
+
+```text
+  care_site:
+    rows: 60
+    extension_columns:
+      XTN_DEPT_SPECIALTY_SOURCE_CONCEPT_NAME: String, nulls 15 (0.25), empty 12 (0.2), zero_strings <11, ~<11 distinct
+```
+
+The `--json` report has the same counts as fields (`nulls`, `nulls_share`, `zeros`, `empty`, `zero_strings`,
+`distinct_approx`, ...).
 
 It ends with the recommended settings as a `meds-extract-run` command. The data decides `omop_version` and
 `midnight_is_unknown_time`, the same on every machine; the machine decides only performance settings, which do

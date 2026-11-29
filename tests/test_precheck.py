@@ -145,6 +145,72 @@ def test_precheck_given_version_and_cli(synthetic: Path, tmp_path: Path, capsys)
     assert str(synthetic) not in json_fp.read_text()
 
 
+def test_precheck_extension_columns(synthetic: Path, tmp_path: Path, capsys):
+    """Counts and shares of extension columns, of converted and other tables, with 1 to 10 shown as "<11"."""
+    # care_site, a CSV with upper-case headers: 15 null, 12 empty (quoted or blank), 3 "0", 30 values.
+    values = [""] * 15 + ['""'] * 6 + ["  "] * 6 + ["0"] * 3 + [SECRET] * 30
+    (synthetic / "care_site.csv").write_text(
+        "CARE_SITE_ID,XTN_DEPT_SPECIALTY_SOURCE_CONCEPT_NAME\n"
+        + "".join(f"{i},{v}\n" for i, v in enumerate(values))
+    )
+    # A converted table with a numeric extension column: 20 zeros, 5 nulls, 1..25.
+    pl.DataFrame(
+        {
+            "visit_occurrence_id": range(50),
+            "person_id": [1] * 50,
+            "admitted_from_concept_id": [0] * 50,
+            "xtn_unit_id": [0] * 20 + [None] * 5 + list(range(1, 26)),
+        }
+    ).write_parquet(synthetic / "visit_occurrence.parquet")
+    # A table the ETL does not convert, with 12 distinct trace ids.
+    pl.DataFrame({"location_id": range(12), "trace_id": range(100, 112)}).write_parquet(
+        synthetic / "location.parquet"
+    )
+    json_fp = tmp_path / "report.json"
+    main(["--input-dir", str(synthetic), "--json", str(json_fp)])
+    out = capsys.readouterr().out
+    tables = json.loads(json_fp.read_text())["tables"]
+
+    assert tables["care_site"]["rows"] == 60
+    assert tables["care_site"]["extension_columns"] == {
+        "XTN_DEPT_SPECIALTY_SOURCE_CONCEPT_NAME": {
+            "dtype": "String",
+            "nulls": 15,
+            "nulls_share": 0.25,
+            "empty": 12,
+            "empty_share": 0.2,
+            "zero_strings": "<11",
+            "zero_strings_share": None,
+            "distinct_approx": "<11",
+        }
+    }
+    assert tables["visit_occurrence"]["extension_columns"]["xtn_unit_id"] == {
+        "dtype": "Int64",
+        "nulls": "<11",
+        "nulls_share": None,
+        "zeros": 20,
+        "zeros_share": 0.4,
+        # HyperLogLog: approximate even for few values.
+        "distinct_approx": pytest.approx(26, rel=0.15),
+    }
+    assert tables["location"]["extension_columns"]["trace_id"] == {
+        "dtype": "Int64",
+        "nulls": 0,
+        "nulls_share": 0.0,
+        "zeros": 0,
+        "zeros_share": 0.0,
+        "distinct_approx": pytest.approx(12, rel=0.15),
+    }
+    assert tables["person"]["extension_columns"]["XTN_SITE"]["distinct_approx"] == "<11"
+    # The text report: one line per column, in place of the bare names.
+    assert (
+        "XTN_DEPT_SPECIALTY_SOURCE_CONCEPT_NAME: String, nulls 15 (0.25), empty 12 (0.2), "
+        "zero_strings <11, ~<11 distinct" in out
+    )
+    assert "      trace_id: Int64, nulls 0 (0.0), zeros 0 (0.0), ~" in out
+    assert SECRET not in out and SECRET not in json_fp.read_text()
+
+
 def test_precheck_demo(tmp_path: Path):
     shutil.copytree(DEMO, tmp_path / "demo")
     before = _snapshot(tmp_path / "demo")
