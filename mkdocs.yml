@@ -1,0 +1,155 @@
+site_name: OMOP_MEDS
+site_url: https://rvandewater.github.io/OMOP_MEDS/
+site_description: Convert OMOP Common Data Model datasets into MEDS with MEDS-Extract.
+site_author: Robin van de Water
+repo_url: https://github.com/rvandewater/OMOP_MEDS
+repo_name: rvandewater/OMOP_MEDS
+edit_uri: edit/main/docs/
+copyright: Copyright © Robin van de Water and contributors. MIT License.
+
+nav:
+  - Home: index.md
+  - Getting started:
+      - getting-started/index.md
+      - Install: getting-started/install.md
+      - Convert the MIMIC-IV demo: getting-started/demo.md
+      - Read the output: getting-started/output.md
+  - Convert your OMOP data:
+      - convert/index.md
+      - Pre-check: convert/precheck.md
+      - OMOP CDM versions: convert/omop-versions.md
+      - Input files and formats: convert/input-formats.md
+      - Missing and vocabulary tables: convert/vocabulary.md
+      - Standard or source concepts: convert/concepts.md
+      - Date-only and midnight times: convert/times.md
+      - Notes and leakage-safe note times: convert/notes.md
+      - Visits, visit_detail and care sites: convert/visits.md
+      - Large datasets: convert/large-datasets.md
+      - Athena fallback and suMEDS enrichment: convert/code-metadata.md
+      - Provenance and versioning: convert/provenance.md
+      - Subject splits: convert/splits.md
+      - INSPECT and EHRSHOT (Redivis): convert/redivis.md
+  - Tutorials:
+      - tutorials/index.md
+      - Custom configs for your site: tutorials/custom-config.md
+  - Concepts and reference:
+      - reference/index.md
+      - How a run works: reference/pipeline.md
+      - How codes are built: reference/codes.md
+      - Event config: reference/event-config.md
+      - Stage options: reference/options.md
+      - Time handling: reference/time-handling.md
+      - Differences with meds_etl_omop: reference/meds-etl-omop.md
+      - Upgrading: reference/upgrading.md
+  - API reference: api/
+  - Contributing: contributing.md
+
+theme:
+  name: material
+  icon:
+    logo: material/swap-horizontal-bold
+    repo: fontawesome/brands/github
+  features:
+    - content.action.edit
+    - content.code.annotate
+    - content.code.copy
+    - content.tabs.link
+    - navigation.footer
+    - navigation.indexes
+    - navigation.sections
+    - navigation.tabs
+    - navigation.top
+    - navigation.tracking
+    - search.highlight
+    - search.share
+    - search.suggest
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme)"
+      toggle:
+        icon: material/brightness-auto
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to system preference
+
+# docs/gen_ref_pages.py builds the site (it writes the API pages); it is not a page itself.
+exclude_docs: |
+  *.py
+
+# Broken internal links and anchors fail `mkdocs build --strict` (MkDocs reports them only as info by default).
+validation:
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: warn
+  anchors: warn
+
+markdown_extensions:
+  - abbr
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  # Embeds repository files (e.g. the shipped spec) into pages, so they never go stale.
+  - pymdownx.snippets:
+      base_path: [.]
+      check_paths: true
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+
+plugins:
+  - search
+  - gen-files:
+      scripts:
+        - docs/gen_ref_pages.py
+  - literate-nav:
+      nav_file: SUMMARY.md
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          options:
+            docstring_style: google
+            docstring_options:
+              # Some docstrings document Hydra config keys or use NumPy-style sections; do not fail on those.
+              warn_unknown_params: false
+              warn_missing_types: false
+            show_source: true
+            # Show undocumented functions and the module constants (e.g. PRE_MEDS_DEFAULTS) with their values.
+            show_if_no_docstring: true
+            show_root_heading: true
+            show_root_full_path: false
+            show_symbol_type_heading: true
+            show_symbol_type_toc: true
+            members_order: source
+            separate_signature: true
+            show_signature_annotations: true
+            signature_crossrefs: true
+            merge_init_into_class: true
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/rvandewater/OMOP_MEDS
+    - icon: fontawesome/brands/python
+      link: https://pypi.org/project/OMOP_MEDS/

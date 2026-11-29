@@ -45,6 +45,17 @@ slurm_parallelism = ["hydra-submitit-launcher"]
 large_data = ["polars[rt64]>=2.1"]
 # MEDS-Extract's `redivis` download source, for OMOP releases on Redivis such as INSPECT (see the README).
 redivis = ["MEDS-extract[redivis]"]
+# The documentation site (mkdocs.yml): `mkdocs serve`, `mkdocs build --strict`. The API reference is generated from
+# the docstrings by mkdocstrings; docs/gen_ref_pages.py lists the modules.
+docs = [
+  "mkdocs>=1.6,<2",
+  "mkdocs-material>=9.5,<10",
+  "mkdocstrings[python]>=0.26",
+  "mkdocs-gen-files>=0.5",
+  "mkdocs-literate-nav>=0.6",
+  # mkdocstrings formats the API signatures with Ruff.
+  "ruff",
+]
 
 [tool.pytest.ini_options]
 markers = [
@@ -75,4 +86,5 @@ OMOP = "OMOP_MEDS:sumeds_rules.yaml"
 
 [project.urls]
 Homepage = "https://github.com/rvandewater/OMOP_MEDS"
+Documentation = "https://rvandewater.github.io/OMOP_MEDS/"
 Issues = "https://github.com/rvandewater/OMOP_MEDS/issues"

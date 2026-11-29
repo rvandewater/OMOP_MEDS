@@ -1,0 +1,111 @@
+# Provenance and versioning
+
+A MEDS dataset should say what it was built from and how, so that a model trained on it can be traced and the build
+repeated. OMOP_MEDS records that in `metadata/dataset.json`, the MEDS
+[dataset metadata](https://github.com/Medical-Event-Data-Standard/meds#the-datasetmetadataschema-schema).
+
+## Name and version a build
+
+```bash
+meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMOP_DIR \
+	dataset_version=2026-01 "overrides=['etl_metadata.dataset_name=MY_OMOP_DATASET']"
+```
+
+| Field             | With the options above | Without them                                                                                                                                                                |
+| ----------------- | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dataset_name`    | `MY_OMOP_DATASET`      | `OMOP`                                                                                                                                                                      |
+| `dataset_version` | `2026-01`              | `<cdm_release_date>:<OMOP_MEDS version>` from the input's [`cdm_source`](https://ohdsi.github.io/CommonDataModel/cdm54.html#cdm_source), else `unknown:<OMOP_MEDS version>` |
+
+Name the source release in `dataset_version` (an export date, a data freeze), so two builds of different exports
+never share a version. A build from [your own copy of the spec](../tutorials/custom-config.md) names itself with
+`etl.dataset_name` in the spec, and its version without `dataset_version=` is the spec's raw version alone (e.g.
+`unknown`).
+
+## What `dataset.json` records
+
+`etl_name` is `OMOP_MEDS` and `etl_version` its version, and an `omop_meds` block records what built the dataset
+beyond what the OMOP_MEDS version implies:
+
+- the `omop_pre_meds` options but the batching ones (`omop_version`, resolved; `prefer_source`,
+    `midnight_is_unknown_time`, `join_on_visit`, `limit_subjects`), with `tables_to_ignore` as its difference from the default (`tables_to_ignore_added`,
+    `tables_to_ignore_removed`);
+- the input's tables by name (`tables_converted`, `tables_present_not_converted`), `missing_vocabulary_tables`
+    (without `concept_relationship`, codes have no "Maps to" parents), and `cdm_source_name`,
+    `cdm_source_abbreviation`, `cdm_release_date`, `cdm_version` and `vocabulary_version` from `cdm_source` (the
+    vocabulary version, else, from the `vocabulary` table; of several `cdm_source` rows, the first);
+- `midnight_decisions`: with `midnight_is_unknown_time: auto`, the decision for each `<x>_datetime` column and type
+    concept (see [Date-only and midnight times](times.md#midnight-times-midnight_is_unknown_time));
+- `splits`: the split fractions, `seed`, `n_subjects_per_shard` and `external_splits` (whether external splits were
+    given);
+- `custom_config: true` and `config_sha256`, only when the spec or a pre-MEDS config is not the packaged one;
+- `omop_meds_version`, `meds_extract_version`, `meds_transforms_version` and `athena_fallback` (whether
+    `athena_csv_dir` was set).
+
+Empty values, paths and row counts are not recorded. suMEDS adds a `sumeds_enrichment` block (see
+[Was a build enriched?](code-metadata.md#was-a-build-enriched)).
+
+??? example "`dataset.json` of the checked-in demo sample (versions shortened)"
+
+    ```json
+    {
+      "dataset_name": "OMOP",
+      "dataset_version": "unknown:0.6.1",
+      "etl_name": "OMOP_MEDS",
+      "etl_version": "0.6.1",
+      "meds_version": "0.4.1",
+      "created_at": "2026-11-29T17:47:34.606210+00:00",
+      "raw_source_id_columns": [
+        "visit_occurrence_id",
+        "link_id"
+      ],
+      "other_extension_columns": [
+        "table_name",
+        "source_block",
+        "unit"
+      ],
+      "omop_meds": {
+        "omop_meds_version": "0.6.1",
+        "omop_version": "5.3",
+        "prefer_source": false,
+        "midnight_is_unknown_time": false,
+        "join_on_visit": false,
+        "limit_subjects": 0,
+        "tables_converted": [
+          "death",
+          "note",
+          "observation",
+          "person",
+          "visit_occurrence"
+        ],
+        "missing_vocabulary_tables": [
+          "concept_relationship"
+        ],
+        "splits": {
+          "split_fracs": {
+            "train": 0.8,
+            "tuning": 0.1,
+            "held_out": 0.1
+          },
+          "seed": 1,
+          "n_subjects_per_shard": 10000,
+          "external_splits": false
+        },
+        "meds_extract_version": "0.9.2",
+        "meds_transforms_version": "0.7.3",
+        "athena_fallback": false
+      }
+    }
+    ```
+
+## Reproduce a build
+
+A build is reproducible from the same input, the versions in `dataset.json` and the recorded options. Pin the
+versions when you install (`pip install OMOP_MEDS==<omop_meds_version>`, which pins compatible MEDS-Extract and
+suMEDS ranges), and pass the same options. `custom_config: true` tells you the build used a modified spec or
+pre-MEDS config; keep that config with the dataset, as `config_sha256` identifies it but cannot restore it.
+
+!!! warning "What is not detected"
+
+    The pre-MEDS configs count as custom when a file of the installed wheel differs from the hash the wheel recorded.
+    An editable install (`pip install -e`) records no hashes, so edits there are **not** flagged. See the
+    [custom configs tutorial](../tutorials/custom-config.md#current-limitations).

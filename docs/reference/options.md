@@ -1,0 +1,96 @@
+# Stage options
+
+Set an option for one run as an override, or for good in [your copy of the spec](../tutorials/custom-config.md#set-stage-options-for-good):
+
+=== "One run"
+
+    ```bash
+    meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMOP_DIR \
+    	"overrides=['++stage_cfg.limit_subjects=50','++stage_cfg.prefer_source=true']"
+    ```
+
+=== "In the spec"
+
+    ```yaml
+    etl:
+      pre_stages:
+        - omop_pre_meds:
+            limit_subjects: 50
+            prefer_source: true
+    ```
+
+## `omop_pre_meds`
+
+Defaults are [`PRE_MEDS_DEFAULTS`](../api/OMOP_MEDS/stages.md#OMOP_MEDS.stages.PRE_MEDS_DEFAULTS) in `src/OMOP_MEDS/stages.py`. An unknown option
+stops the stage with `Unknown pre-MEDS option(s)`.
+
+| Option                     | Default   | Meaning                                                                                                                                                                                                                                                                     |
+| -------------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `omop_version`             | `null`    | the OMOP CDM version of the input (5.3, 5.4 or 5.5); `null` reads the `OMOP_VERSION` environment variable, else 5.3. See [OMOP CDM versions](../convert/omop-versions.md)                                                                                                   |
+| `prefer_source`            | `false`   | use the source concept rather than the standard concept of tables that have both. See [Standard or source concepts](../convert/concepts.md)                                                                                                                                 |
+| `join_on_visit`            | `false`   | keep only persons with at least one visit                                                                                                                                                                                                                                   |
+| `midnight_is_unknown_time` | `false`   | whether a `<x>_datetime` of exactly 00:00:00 is an unknown time: `false`, `true` or `auto` (decided per column and type concept, recorded in `dataset.json`). New in 0.7.0. See [Date-only and midnight times](../convert/times.md#midnight-times-midnight_is_unknown_time) |
+| `limit_subjects`           | `0`       | convert only the first N persons (0: all), for debugging                                                                                                                                                                                                                    |
+| `tables_to_ignore`         | see below | CDM tables that are present but not converted, without a warning. Setting it replaces the list. It does not drop tables that are converted                                                                                                                                  |
+
+The default `tables_to_ignore`: `note_nlp`, `fact_relationship`, `location`, `care_site`, `provider`,
+`payer_plan_period`, `cost`, `metadata`, `cdm_source`, `concept_class`, `cohort_definition`, `attribute_definition`,
+`vocabulary`, `concept_ancestor`, `concept_relationship`, `pack_content`, `concept_metadata`,
+`concept_relationship_metadata`.
+
+Batching options, for very large tables (see [Large datasets](../convert/large-datasets.md#batching-large-tables)):
+
+| Option                            | Default                            | Meaning                                        |
+| --------------------------------- | ---------------------------------- | ---------------------------------------------- |
+| `pre_meds_chunked_tables`         | `[measurement, observation, note]` | tables eligible for batched processing         |
+| `pre_meds_batching_row_threshold` | `10000000`                         | row count above which a table is batched       |
+| `pre_meds_batch_mode`             | `auto`                             | `auto`, `per_shard`, `by_shards`, or `by_rows` |
+| `pre_meds_batch_size_shards`      | `1`                                | shards per batch in `by_shards` mode           |
+| `pre_meds_batch_input_rows`       | `10000000`                         | max rows per batch in `by_rows` mode           |
+
+## `omop_codes_metadata`
+
+Defaults are [`CODES_METADATA_DEFAULTS`](../api/OMOP_MEDS/stages.md#OMOP_MEDS.stages.CODES_METADATA_DEFAULTS) in `src/OMOP_MEDS/stages.py`.
+
+| Option           | Default | Meaning                                                                                                                                                                                                                                                       |
+| ---------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `athena_csv_dir` | `null`  | a local OHDSI Athena download (the directory with `CONCEPT.csv` and `CONCEPT_RELATIONSHIP.csv`), to fill descriptions and parents of concepts missing from the source's own concept table. See [Athena fallback](../convert/code-metadata.md#athena-fallback) |
+
+## `sumeds_enrich`
+
+The stage comes from [suMEDS](https://github.com/rvandewater/SumMEDS). Its options (`rules`, `strict`, `offline`,
+`ontology_source`, `loinc_hierarchy`, ...) are those of `suMEDS-enrich`, spelled with underscores; see the
+[suMEDS documentation](https://github.com/rvandewater/SumMEDS/blob/main/docs/usage.md#enrich-inside-a-meds-extract-etl)
+and [suMEDS enrichment](../convert/code-metadata.md#sumeds-enrichment). The spec sets `rules: OMOP`.
+
+## MEDS-Extract and runner options
+
+| Setting                                  | Where                                                                                          | Default                                    |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| `dataset_version=`                       | `meds-extract-run` argument                                                                    | see [Provenance](../convert/provenance.md) |
+| `etl_metadata.dataset_name`              | override (registered spec), `etl.dataset_name` (own spec)                                      | `OMOP`                                     |
+| `cleanup_intermediates`                  | override, or `etl.cleanup_intermediates`                                                       | `true` in the spec                         |
+| `n_subjects_per_shard`                   | `++stage_cfg.n_subjects_per_shard` override, or `etl:`                                         | `10000`                                    |
+| `split_fracs`, `external_splits_json_fp` | `etl:` block of your spec                                                                      | 80/10/10, none                             |
+| `seed`                                   | `"overrides=['seed=7']"`                                                                       | `1`                                        |
+| `skip_stages=[...]`                      | `meds-extract-run` argument; e.g. `[sumeds_enrich]`                                            | none                                       |
+| `stage_runner_fp=`                       | `meds-extract-run` argument; [parallel workers](../convert/large-datasets.md#parallel-workers) | none                                       |
+
+See the [MEDS-Extract documentation](https://meds-extract.readthedocs.io/en/latest/) for the rest.
+
+## Pre-MEDS table configs
+
+`configs/pre_MEDS/omop_<version>.yaml` has one block per OMOP table, with these keys
+(`OMOP_MEDS.omop_versions.TABLE_BLOCK_KEYS`; any other key fails loudly):
+
+| Key                   | Meaning                                                                                                                                                                                   |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `reference_cols`      | concept ID columns joined to the `concept` table to build the event code. List the mapped `*_concept_id` before its `*_source_concept_id`: the first is preferred, unless `prefer_source` |
+| `output_data_cols`    | columns kept in the pre-MEDS output. A listed column missing from the input is skipped without a warning, so use the CDM field names                                                      |
+| `concept_cols`        | columns kept from the concept join                                                                                                                                                        |
+| `concept_lookup_cols` | `<x>_concept_id: concept_code \| concept_name`; adds that field of the concept as `<x>_concept_code` or `<x>_concept_name` (null for concept 0 or a concept missing from the vocabulary)  |
+| `datetime_resolver`   | builds `preferred_time` from a primary and an optional later (last-edit) timestamp; see [Notes](../convert/notes.md#leakage-safe-note-times)                                              |
+
+`configs/pre_MEDS/common.yaml` holds the settings shared by every version: `subject_id` (`person_id`),
+`admission_id` (`visit_occurrence_id`), `raw_data_extensions`, `metadata_cols_to_drop`, and the optional
+`nlp_features`.

@@ -1,0 +1,69 @@
+name: Docs
+
+# Builds the documentation site (mkdocs.yml, docs/) with `mkdocs build --strict` on every pull request, so broken
+# links, anchors and API pages fail the check, and publishes it to GitHub Pages from main. The build never runs the
+# ETL: mkdocstrings reads the docstrings statically, and doctests run in tests.yaml.
+#
+# Publishing needs GitHub Pages enabled once, with "GitHub Actions" as its source (Settings > Pages).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main, "release/*", "dev"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install packages
+        run: |
+          pip install -e '.[docs]'
+
+      - name: Build the site
+        run: mkdocs build --strict
+        env:
+          # Silence the MkDocs 2 / Material end-of-life banners in the logs.
+          NO_MKDOCS_2_WARNING: 1
+          DISABLE_MKDOCS_2_WARNING: true
+
+      - name: Upload the site
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
