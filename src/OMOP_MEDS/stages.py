@@ -61,6 +61,10 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     # concepts whose midnights are far more common than other whole hours, and records each decision in
     # metadata/dataset.json (see `OMOP_MEDS.unknown_times`). `omop-meds-precheck` recommends a value.
     "midnight_is_unknown_time": False,
+    # Give visits and visit details their provider's specialty (from the provider table): a
+    # `VISIT_SPECIALTY//...` / `VISIT_DETAIL_SPECIALTY//...` event at their start and a `visit_specialty` column on
+    # their start event.
+    "visit_specialty": True,
     # Keep only persons with at least one visit.
     "join_on_visit": False,
     # Convert only the first N persons (0: all), for debugging.
@@ -99,6 +103,10 @@ CODES_METADATA_DEFAULTS: dict[str, Any] = {
     # A local OHDSI Athena vocabulary download (the directory with CONCEPT.csv and CONCEPT_RELATIONSHIP.csv),
     # to fill descriptions and parents of concepts missing from the source's own concept tables.
     "athena_csv_dir": None,
+    # Also give every event of a visit the visit's provider specialty in the `visit_specialty` column (filled from
+    # the visit's start event; see `visit_specialty` of `omop_pre_meds`). Off: only visit and visit_detail start
+    # events carry it.
+    "visit_specialty_on_all_events": False,
 }
 
 
@@ -344,6 +352,12 @@ def _codes_metadata(cfg: DictConfig) -> None:
     cohort_dir = Path(stage_cfg.data_input_dir).parent
     pre_MEDS_dir = Path(cfg.output_dir) / PRE_MEDS_STAGE
     spec_fp = MessyConfig.load(cfg.MESSY_config_fp).source_fp
+    on_all_events = bool(stage_cfg.get("visit_specialty_on_all_events", False))
+    if on_all_events:
+        from .utils import fill_visit_specialty
+
+        n = fill_visit_specialty(cohort_dir)
+        logger.info(f"Gave {n:,} more events their visit's provider specialty.")
     codes_fp = finish_codes_metadata(cohort_dir, pre_MEDS_dir, spec_fp)
     athena_csv_dir = stage_cfg.get("athena_csv_dir")
     if athena_csv_dir and codes_fp is not None:
@@ -351,17 +365,26 @@ def _codes_metadata(cfg: DictConfig) -> None:
         enrich_codes_metadata_with_athena(
             codes_fp, pre_MEDS_dir, Path(athena_csv_dir).expanduser()
         )
-    record_provenance(cohort_dir, pre_MEDS_dir, athena_fallback=bool(athena_csv_dir))
+    record_provenance(
+        cohort_dir,
+        pre_MEDS_dir,
+        athena_fallback=bool(athena_csv_dir),
+        visit_specialty_on_all_events=on_all_events,
+    )
 
 
 def record_provenance(
-    cohort_dir: Path, pre_MEDS_dir: Path, athena_fallback: bool = False
+    cohort_dir: Path,
+    pre_MEDS_dir: Path,
+    athena_fallback: bool = False,
+    visit_specialty_on_all_events: bool = False,
 ) -> None:
     """Record in `metadata/dataset.json` which OMOP_MEDS version and settings built the dataset.
 
     MEDS-Extract names MEDS-Transforms as the ETL; this sets `etl_name`/`etl_version` to OMOP_MEDS and adds an
     `omop_meds` block: the settings `omop_pre_meds` wrote (`SETTINGS_FILE`), the MEDS-Extract and MEDS-Transforms
-    versions, and whether the Athena fallback was used (never its path). A build without `dataset_version=` is
+    versions, whether the Athena fallback was used (never its path) and whether every event of a visit got its
+    specialty (`visit_specialty_on_all_events`). A build without `dataset_version=` is
     versioned by the input's `cdm_release_date`. Other keys are kept, and a re-run gives the same file.
 
     Examples:
@@ -376,7 +399,7 @@ def record_provenance(
         >>> dataset["dataset_name"], dataset["etl_name"], dataset["etl_version"] == __version__
         ('X', 'OMOP_MEDS', True)
         >>> sorted(dataset["omop_meds"])
-        ['athena_fallback', 'meds_extract_version', 'meds_transforms_version', 'omop_meds_version']
+        ['athena_fallback', 'meds_extract_version', 'meds_transforms_version', 'omop_meds_version', 'visit_specialty_on_all_events']
     """
     from importlib.metadata import version
 
@@ -402,6 +425,7 @@ def record_provenance(
         "meds_extract_version": version("MEDS_extract"),
         "meds_transforms_version": version("MEDS_transforms"),
         "athena_fallback": athena_fallback,
+        "visit_specialty_on_all_events": visit_specialty_on_all_events,
     }
     dataset = json.loads(dataset_fp.read_text())
     # Without dataset_version=, the version is the spec's `unknown:<OMOP_MEDS version>`: name the source release.

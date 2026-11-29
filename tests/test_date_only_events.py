@@ -27,6 +27,9 @@ EVENT_CONFIGS = (
 START_OF_DAY = {
     ("visit_occurrence", "visit"),
     ("visit_detail", "visit_detail"),
+    # A visit's (segment's) provider specialty, at the visit's (segment's) start.
+    ("visit_occurrence", "visit_specialty"),
+    ("visit_detail", "visit_detail_specialty"),
     ("observation_period", "observation_period"),
 }
 #: Times resolved in pre-MEDS: birth, death and the note's last-edit-aware `preferred_time`.

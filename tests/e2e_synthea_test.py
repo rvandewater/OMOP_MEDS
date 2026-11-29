@@ -35,8 +35,9 @@ E2E_TIMEOUT_S = 10 * 60
 
 N_SUBJECTS = 28
 N_DEATHS = 3
-# Identical under MEDS-Extract 0.6.2 and 0.8.0 before visit_detail events (27_056).
-N_EVENTS = 30_638
+# Identical under MEDS-Extract 0.6.2 and 0.8.0 before visit_detail events (27_056), and 30_638 before the
+# provider specialty of every visit and segment (2 x 1_791).
+N_EVENTS = 34_220
 # Visits by type, from `visit_concept_id` (9201 Inpatient, 9202 Outpatient, 9203 Emergency Room). Their
 # `visit_source_concept_id` is 0, so a source-only concept lookup would code every visit as
 # `OMOP_visit_occurrence//UNK`.
@@ -161,7 +162,7 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
     assert events.height == N_EVENTS
     assert events["subject_id"].n_unique() == N_SUBJECTS
     visit_codes = dict(
-        events.filter(pl.col("table_name") == "visit_occurrence")
+        events.filter(pl.col("code").str.starts_with("Visit//"))
         .group_by("code")
         .len()
         .iter_rows()
@@ -190,12 +191,21 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
     )[:10]
     # Synthea writes one visit_detail segment per visit, coded like it but kept apart by the prefix.
     detail_codes = dict(
-        events.filter(pl.col("table_name") == "visit_detail")
+        events.filter(pl.col("code").str.starts_with("VISIT_DETAIL//"))
         .group_by("code")
         .len()
         .iter_rows()
     )
     assert detail_codes == {f"VISIT_DETAIL//{c}": n for c, n in visit_codes.items()}
+    # Every Synthea visit and segment has a provider, all of one specialty (General Practice, as free text: its
+    # specialty concept is not in Synthea's concept table).
+    specialty = events.filter(pl.col("code").str.contains("SPECIALTY//"))
+    n_visits = sum(N_VISITS_BY_TYPE.values())
+    assert sorted(
+        specialty.group_by(pl.col("code").str.extract(r"^(\w+?)//").alias("prefix"))
+        .agg(pl.col("code").n_unique(), pl.len())
+        .rows()
+    ) == [("VISIT_DETAIL_SPECIALTY", 1, n_visits), ("VISIT_SPECIALTY", 1, n_visits)]
     prefixes = set(events["code_prefix"].unique().to_list())
     assert EXPECTED_CODE_PREFIXES <= prefixes, (
         f"missing: {EXPECTED_CODE_PREFIXES - prefixes}"
@@ -213,12 +223,15 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
     )
 
     # Synthea ships the concepts its tables use, so every code built from a concept is described. Only
-    # literal codes and concepts missing from its concept table stay undescribed.
+    # literal codes, concepts missing from its concept table and the free-text specialty stay undescribed.
     codes_table = pq.read_table(metadata / "codes.parquet")
     CodeMetadataSchema.validate(codes_table)
     codes = pl.from_arrow(codes_table)
     assert set(codes["code"]) == set(events["code"])
-    undescribed = codes.filter(pl.col("description").is_null()).explode("tables")
+    undescribed = codes.filter(
+        pl.col("description").is_null()
+        & ~pl.col("code").str.contains("SPECIALTY//specialty_source_value//")
+    ).explode("tables")
     assert set(undescribed["tables"]) <= {
         "person",
         "person_death",

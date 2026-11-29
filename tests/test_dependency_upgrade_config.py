@@ -142,6 +142,13 @@ def test_event_config_has_no_legacy_syntax():
     assert "time_format" not in text
 
 
+#: Events that exist only when their component does: a visit without a provider specialty has no specialty event.
+OPTIONAL_EVENTS = {
+    ("visit_occurrence", "visit_specialty"),
+    ("visit_detail", "visit_detail_specialty"),
+}
+
+
 @pytest.mark.parametrize(
     "dtype", [pl.String, pl.Int64], ids=["string_cols", "int_cols"]
 )
@@ -150,7 +157,7 @@ def test_event_config_has_no_legacy_syntax():
     [
         pytest.param(table, event, code, id=f"{table}-{event}")
         for table, event, code in _code_events()
-        if "$" in code
+        if "$" in code and (table, event) not in OPTIONAL_EVENTS
     ],
 )
 def test_null_code_components_render_as_unk(table, event, code, dtype):
@@ -181,3 +188,18 @@ def test_null_code_components_render_as_unk(table, event, code, dtype):
         re.sub(r"\{[^}]*\}", str(present), template),
         re.sub(r"\{[^}]*\}", "UNK", template),
     ]
+
+
+@pytest.mark.parametrize(("table", "event"), sorted(OPTIONAL_EVENTS))
+def test_optional_events_are_dropped_without_their_component(table, event):
+    code = _event_cfg()[table][event]["code"]
+    cols = sorted(set(re.findall(r"\$(\w+)", code)))
+    raw = pl.DataFrame(
+        {"subject_id": [1, 2], **{c: pl.Series(["X", None]) for c in cols}}
+    )
+    out = (
+        EventConfig.parse(event, {"code": code, "time": None})
+        .extract(raw.lazy(), f"{table}/{event}")
+        .collect()
+    )
+    assert out["subject_id"].to_list() == [1]

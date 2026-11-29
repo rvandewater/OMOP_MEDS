@@ -581,6 +581,72 @@ def join_concept_lookups(
     return df
 
 
+#: The columns `provider_specialty_lookup` adds to visits: `visit_specialty` drives the `VISIT_SPECIALTY//...` codes and
+#: the extension column, `visit_specialty_concept_id` links those codes to their concept in `codes.parquet`.
+SPECIALTY_COLUMNS = {
+    "visit_specialty": pl.String,
+    "visit_specialty_concept_id": pl.Int64,
+}
+
+
+def provider_specialty_lookup(
+    provider_df: pl.LazyFrame, concept_df: pl.LazyFrame
+) -> pl.LazyFrame:
+    """Each provider's specialty, as `provider_id` and the `SPECIALTY_COLUMNS`.
+
+    OMOP keeps specialty only on the provider (`provider.specialty_concept_id`, "the most common specialty" of the
+    provider). It is coded `vocabulary_id//concept_code`; a provider without a specialty concept (null, 0 or not
+    in the concept table) falls back to its free-text `specialty_source_value`, coded
+    `specialty_source_value//<text>`, and otherwise has none. One row per `provider_id` (the lowest specialty
+    concept of duplicated providers), so the join cannot multiply visits.
+
+    Examples:
+        >>> provider = pl.LazyFrame({
+        ...     "provider_id": [1, 2, 3, 4, 4],
+        ...     "specialty_concept_id": [38004456, 0, None, 38004456, 38004458],
+        ...     "specialty_source_value": ["IM", " Cardiology ", None, None, None],
+        ... })
+        >>> concept = pl.LazyFrame({
+        ...     "concept_id": [38004456, 38004458], "vocabulary_id": ["Medicare Specialty"] * 2,
+        ...     "concept_code": ["11", "13"],
+        ... })
+        >>> provider_specialty_lookup(provider, concept).sort("provider_id").collect().rows()
+        [(1, 'Medicare Specialty//11', 38004456), (2, 'specialty_source_value//Cardiology', None), (3, None, None), (4, 'Medicare Specialty//11', 38004456)]
+    """
+    concept = concept_df.select(
+        pl.col("concept_id").cast(pl.Int64).alias("visit_specialty_concept_id"),
+        pl.concat_str("vocabulary_id", "concept_code", separator="//").alias(
+            "_concept_code"
+        ),
+    )
+    source = pl.col("specialty_source_value").cast(pl.String).str.strip_chars()
+    return (
+        provider_df.select(
+            pl.col("provider_id").cast(pl.Int64),
+            pl.col("specialty_concept_id")
+            .cast(pl.Int64)
+            .alias("visit_specialty_concept_id"),
+            source.alias("_source"),
+        )
+        .join(concept, on="visit_specialty_concept_id", how="left")
+        .with_columns(
+            pl.when(pl.col("_concept_code").is_null())
+            .then(pl.lit(None, pl.Int64))
+            .otherwise(pl.col("visit_specialty_concept_id"))
+            .alias("visit_specialty_concept_id"),
+            pl.coalesce(
+                "_concept_code",
+                pl.when(pl.col("_source") != "").then(
+                    pl.lit("specialty_source_value//") + pl.col("_source")
+                ),
+            ).alias("visit_specialty"),
+        )
+        .sort("provider_id", "visit_specialty_concept_id", nulls_last=True)
+        .unique("provider_id", keep="first", maintain_order=True)
+        .select("provider_id", *SPECIALTY_COLUMNS)
+    )
+
+
 def col_selector(
     columns: Optional[list[str]] = None,
     patterns: Optional[list[str]] = None,
