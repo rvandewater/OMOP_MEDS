@@ -56,9 +56,11 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     # Use the source concept rather than the mapped (standard) concept of tables that have both.
     "prefer_source": False,
     # Treat a `*_datetime` of exactly 00:00:00 as an unknown time, as the CDM's general conventions fill it: the event
-    # is timed at the end of its date (23:59:59), a visit start at its start (00:00). False keeps midnights as
-    # they are, for sources whose midnights are real.
-    "midnight_is_unknown_time": True,
+    # is timed at the end of its date (23:59:59), a visit start at its start (00:00). `auto` does so only for the
+    # columns and type concepts whose midnights are far more common than other whole hours, and records each
+    # decision in metadata/dataset.json (see `OMOP_MEDS.unknown_times`); true does so for every midnight, and
+    # false keeps them all.
+    "midnight_is_unknown_time": "auto",
     # Keep only persons with at least one visit.
     "join_on_visit": False,
     # Convert only the first N persons (0: all), for debugging.
@@ -171,6 +173,7 @@ def _write_settings(
     """
     from . import __version__, dataset_info
     from .omop_versions import normalize_omop_version
+    from .unknown_times import read_decisions
 
     omop_version = normalize_omop_version(
         options["omop_version"] or dataset_info.omop_version
@@ -186,6 +189,7 @@ def _write_settings(
         **_input_provenance(Path(cfg.input_dir), out_dir, omop_version),
         **_custom_config(spec_fp, omop_version),
         "splits": _split_settings(cfg),
+        "midnight_decisions": read_decisions(out_dir) or [],
     }
     settings = {
         k: v

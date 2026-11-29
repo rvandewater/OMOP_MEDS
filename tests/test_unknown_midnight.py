@@ -5,6 +5,7 @@ its start (00:00), so that it never leaks into predictions made earlier that day
 """
 
 from datetime import datetime, time
+import json
 from pathlib import Path
 
 import polars as pl
@@ -129,10 +130,15 @@ def _events(cohort: Path) -> pl.DataFrame:
 
 @pytest.fixture(scope="module")
 def runs(tmp_path_factory) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
-    """The raw visits and the events with and without `midnight_is_unknown_time`."""
+    """The raw visits and the events with `midnight_is_unknown_time` true and false."""
     tmp = tmp_path_factory.mktemp("unknown_midnight")
     raw = _stage_with_midnights(tmp / "raw")
-    run_omop(tmp / "on", raw, "skip_stages=[sumeds_enrich]")
+    run_omop(
+        tmp / "on",
+        raw,
+        "skip_stages=[sumeds_enrich]",
+        "overrides=['++stage_cfg.midnight_is_unknown_time=true']",
+    )
     run_omop(
         tmp / "off",
         raw,
@@ -251,3 +257,74 @@ def test_observation_periods_hold_every_event_of_their_first_and_last_day(runs):
     assert inside.filter(
         (pl.col("time") < pl.col("start")) | (pl.col("time") > pl.col("end"))
     ).is_empty()
+
+
+#: A type concept for the date-only half of the observations in `test_auto_*`.
+DATE_ONLY_TYPE = 32865
+
+
+def test_auto_treats_only_the_midnights_of_date_only_type_concepts_as_unknown(tmp_path):
+    """`auto` (the default) judges each type concept: a source that puts every row at midnight has unknown times,
+    one whose midnights are as common as its other hours has real ones. Its decisions are in dataset.json."""
+    raw = _stage_with_midnights(tmp_path / "raw")
+    observations = pl.read_csv(raw / "observation.csv", infer_schema=False)
+    date_only = pl.int_range(pl.len()) % 2 == 0
+    observations = observations.with_columns(
+        observation_type_concept_id=pl.when(date_only)
+        .then(pl.lit(str(DATE_ONLY_TYPE)))
+        .otherwise("observation_type_concept_id"),
+        observation_datetime=pl.when(date_only)
+        .then(pl.col("observation_date") + " 00:00:00")
+        .otherwise("observation_datetime"),
+    )
+    observations.write_csv(raw / "observation.csv")
+    run_omop(tmp_path / "auto", raw, "skip_stages=[sumeds_enrich]")
+
+    record = json.loads((tmp_path / "auto/metadata/dataset.json").read_text())[
+        "omop_meds"
+    ]
+    assert record["midnight_is_unknown_time"] == "auto"
+    verdicts = {
+        d["type_concept_id"]: d["unknown"]
+        for d in record["midnight_decisions"]
+        if d["column"] == "observation_datetime"
+    }
+    timed_types = set(observations["observation_type_concept_id"].cast(pl.Int64)) - {
+        DATE_ONLY_TYPE
+    }
+    assert verdicts[DATE_ONLY_TYPE] is True
+    assert {verdicts[t] for t in timed_types if t in verdicts} == {False}
+    # The few midnights staged in visits and notes are no evidence: they are kept.
+    assert not any(
+        d["unknown"]
+        for d in record["midnight_decisions"]
+        if d["table"] in {"visit_occurrence", "note"}
+    )
+
+    def days(rows: pl.DataFrame) -> set[tuple[int, object]]:
+        return set(
+            rows.select(
+                pl.col("person_id").cast(pl.Int64),
+                pl.col("observation_date").str.to_date(),
+            ).iter_rows()
+        )
+
+    midnight_rows = observations.filter(
+        pl.col("observation_datetime").str.ends_with("00:00:00")
+    )
+    timed_midnight_days = days(
+        midnight_rows.filter(
+            pl.col("observation_type_concept_id") != str(DATE_ONLY_TYPE)
+        )
+    )
+    only_date_only_days = days(midnight_rows) - timed_midnight_days
+    events = _events(tmp_path / "auto").filter(pl.col("table_name") == "observation")
+    at_midnight = days(
+        events.filter(IS_MIDNIGHT).select(
+            person_id=pl.col("subject_id"),
+            observation_date=pl.col("time").dt.date().cast(pl.Utf8),
+        )
+    )
+    # The timed source's midnights stay at 00:00; the date-only source's move to the end of their day.
+    assert at_midnight and at_midnight <= timed_midnight_days
+    assert not at_midnight & only_date_only_days

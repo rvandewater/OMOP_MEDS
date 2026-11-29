@@ -21,7 +21,7 @@ CARE_SITES = {"1": "Medical ICU", "2": "Cardiology ward"}
 SEGMENTS = [
     ("32037", "1", True, True),
     ("9201", "2", True, True),
-    # Date-only: timed at the end of the date.
+    # Date-only: the start at the start of its date (an anchor, like a visit start), the end at its end.
     ("32037", "1", False, True),
     # A care site missing from care_site; and concept 0, which no concept row resolves.
     ("0", "99", True, True),
@@ -157,13 +157,17 @@ def test_visit_detail_segments_become_start_and_end_events(tmp_path: Path, versi
     assert starts["text_value"].null_count() == 1
     assert ends["text_value"].null_count() == ends.height
 
-    # The date-only segment is timed at the end of its dates.
+    # The date-only segment starts at the start of its date, as visits do, and ends at the end of its end date.
     date_only = segments.filter(pl.col("visit_detail_start_datetime").is_null())
     date_only_events = details.join(
         date_only.select("visit_occurrence_id"), on="visit_occurrence_id"
     )
     assert date_only_events.height == 2
-    assert (date_only_events["time"].dt.time() == time(23, 59, 59)).all()
+    assert dict(
+        date_only_events.select(
+            pl.col("code").str.extract(r"//(start|end)$"), pl.col("time").dt.time()
+        ).iter_rows()
+    ) == {"start": time(0), "end": time(23, 59, 59)}
 
     codes = pl.read_parquet(cohort / "metadata" / "codes.parquet")
     described = dict(
