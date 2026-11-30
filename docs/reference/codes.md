@@ -112,7 +112,11 @@ vocabulary tables, each code gets:
     [`concept_relationship`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept_relationship). A standard
     concept maps to itself, so a prefixed code (e.g. `CONDITION_ERA//SNOMED//44054006//start`) lists the vocabulary
     code of its concept (`SNOMED//44054006`), while a code that already is that vocabulary code does not list itself;
-- `vocabulary_id` and `concept_code` of the concept.
+- `vocabulary_id` and `concept_code` of the concept;
+- `domain_id`, `concept_class_id` and `standard_concept` of the concept, as strings, to filter codes by domain, class
+    or standardness. They are null for a code without a concept (e.g. `MEDS_BIRTH`) or whose concept is not in the
+    `concept` table (the [Athena fallback](../convert/code-metadata.md#athena-fallback) fills those). They describe
+    the vocabulary, not a subject, so they carry no temporal leakage.
 
 The file validates against [`meds.CodeMetadataSchema`](https://github.com/Medical-Event-Data-Standard/meds#the-codemetadataschema-schema).
 Concepts missing from the source's `concept` table keep their `concept_id` but get no description; the
