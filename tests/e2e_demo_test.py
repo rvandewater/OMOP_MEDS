@@ -68,6 +68,13 @@ DEMO_EVENT_COLUMNS = {
     "source_block",
     # The visit's provider specialty, on visit start events (null in the demo, which has no providers).
     "visit_specialty",
+    # A measurement's operator and reference range, a drug's route, refills and days supply.
+    "value_operator",
+    "range_low",
+    "range_high",
+    "route",
+    "refills",
+    "days_supply",
 }
 
 

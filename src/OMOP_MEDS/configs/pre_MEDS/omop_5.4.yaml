@@ -84,19 +84,22 @@ measurement:
       "value_as_number",
       #        "value_as_concept_id",
       "unit_concept_id",
-      #        "range_low",
-      #        "range_high",
+      "range_low",
+      "range_high",
       #        "provider_id",
       "visit_occurrence_id",
       #        "visit_detail_id",
       #        "measurement_source_value",
       #        "measurement_source_concept_id",
       "unit_source_value",
-      #        "value_source_value",
+      "value_source_value",
     ]
+  # The result's reference range, its operator (`<`, `>`, ...) and its verbatim value are part of the result,
+  # known when it is: no temporal leakage.
   concept_lookup_cols:
     unit_concept_id: concept_code
     value_as_concept_id: concept_name
+    operator_concept_id: code
   concept_cols:
     [
       "vocabulary_id",
@@ -172,6 +175,9 @@ drug_exposure:
       "route_source_value",
       "dose_unit_source_value",
     ]
+  # The route is known when the drug is ordered or given: no temporal leakage.
+  concept_lookup_cols:
+    route_concept_id: code
   concept_cols:
     [
       "vocabulary_id",
