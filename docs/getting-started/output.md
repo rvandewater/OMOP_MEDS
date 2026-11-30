@@ -27,6 +27,8 @@ events.group_by("table_name").len().collect()
 | `visit_occurrence_id` | int64    | the OMOP visit the event belongs to                                                                                                                                                                 |
 | `link_id`             | int64    | the OMOP `note_id` of a note event, to join it back to its text                                                                                                                                     |
 | `visit_specialty`     | string   | the provider specialty of a visit or `visit_detail` start event (of every event of a visit with `visit_specialty_on_all_events`); see [provider specialty](../convert/visits.md#provider-specialty) |
+| `record_type`         | string   | the type concept of the event's row (its provenance: EHR, EHR billing record, claim, ...); see [record type](../convert/record-type.md)                                                             |
+| `condition_status`    | string   | a condition's status (admitting, primary, discharge diagnosis, ...); see [condition status](../convert/record-type.md#condition-status-condition_status)                                            |
 | `table_name`          | string   | the OMOP table the event comes from (`person_death` for birth, death and gender)                                                                                                                    |
 | `source_block`        | string   | the event-config block that made the event, e.g. `observation/observation`                                                                                                                          |
 

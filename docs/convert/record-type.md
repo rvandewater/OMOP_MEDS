@@ -1,0 +1,84 @@
+# Record type, condition status and billing times
+
+Every OMOP clinical row says where it came from in its `*_type_concept_id` (EHR, EHR billing record, claim, lab,
+EHR prescription, ...; the [Type Concept vocabulary](https://github.com/OHDSI/Vocabulary-v5.0/wiki/Vocab.-TYPE_CONCEPT)),
+and a diagnosis may say when in the visit it was given in its `condition_status_concept_id` (admitting, primary,
+discharge, ...). OMOP_MEDS keeps both as extension columns, and can move the rows known only at the end of their
+visit to that end.
+
+## Record type: `record_type`
+
+With `record_type` (on by default), every event of `condition_occurrence`, `drug_exposure`,
+`procedure_occurrence`, `measurement`, `observation`, `device_exposure`, `specimen`, `note`, `visit_occurrence`,
+`visit_detail` and `death` (`MEDS_DEATH`) carries its row's type concept in the `record_type`
+[extension column](../getting-started/output.md), as `<vocabulary_id>//<concept_code>`, e.g.
+`Type Concept//OMOP4976894` (EHR billing record). It tells a dispensed drug from an administered or prescribed one,
+and a billing diagnosis from a problem-list entry.
+
+The concept is looked up in the dataset's own `concept` table, whatever its vocabulary or standard status: many
+exports still use the deprecated per-domain type vocabularies (Condition Type, Drug Type, Meas Type, ...), which
+are kept as they are. A type concept missing from the concept table is kept as `concept_id//<id>` (the MIMIC-IV
+demo's concept table, for one, has no type concepts: its rows are `concept_id//32817`, EHR). Concept 0 gives null.
+Turn it off with `"overrides=['++stage_cfg.record_type=false']"`; the column is then null.
+
+!!! note "Leakage"
+
+    A record type is known when its row is, but it can reveal more than the row itself: "EHR billing record" on a
+    diagnosis says that the visit has been billed, which happens at or after discharge. Such rows are often dated
+    at the visit's start; see the [leak guard](#billing-and-discharge-times-billing_leak_guard) below.
+
+## Condition status: `condition_status`
+
+Condition events carry the diagnosis's `condition_status_concept_id` in the `condition_status` column, as
+`<vocabulary_id>//<concept_code>` (the [Condition Status vocabulary](https://athena.ohdsi.org/search-terms/terms?domain=Condition+Status&standardConcept=Standard&page=1&pageSize=15&query=):
+admission, primary, secondary, discharge, preliminary diagnosis, ...); without a known concept, as
+`condition_status_source_value//<text>`, else as `concept_id//<id>`. It is null for every other table.
+
+A discharge-type status (discharge, primary discharge, secondary discharge, primary diagnosis) is settled at
+discharge. If the source dates such a diagnosis at the visit's start, both the diagnosis and its status leak into
+every prediction made during the stay, unless the leak guard below moves it to the visit's end.
+
+## Billing and discharge times: `billing_leak_guard`
+
+Billing and claim codes, and diagnoses settled at discharge, are assigned at or after discharge but many ETLs date
+them at the visit's start. FEMR's Stanford pipeline moves its billing codes to the visit's end for this reason
+(`move_billing_codes`). `billing_leak_guard` (off by default) does the same from OMOP's own fields:
+
+```bash
+meds-extract-run spec=OMOP ... "overrides=['++stage_cfg.billing_leak_guard=true']"
+```
+
+A row is **known only at its visit's end** when its `*_type_concept_id` or its `condition_status_concept_id` is one
+of the concept ids of `known_at_visit_end` in `configs/pre_MEDS/common.yaml`:
+
+| Rule                          | Concepts (default)                                                                                                                                                                                                                                                                                                                                                    |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `type_concept_id`             | EHR billing record (32821), EHR discharge record (32823), EHR discharge summary (32824), and every claim type: Claim (32810), Claim discharge record (32812), Dental (32816), Facility (32844–32846), Inpatient (32853–32855), Outpatient (32859–32861), Pharmacy (32869), Professional (32871–32873) and Vision claim (32886), with their header and detail concepts |
+| `condition_status_concept_id` | Discharge diagnosis (32896), Primary discharge diagnosis (32903), Secondary discharge diagnosis (32909), Primary diagnosis (32902)                                                                                                                                                                                                                                    |
+
+`type_concept_id` stands for each table's own `*_type_concept_id`. The ids are those of the OMOP Type Concept and
+Condition Status vocabularies (2020;
+[Vocabulary-v5.0](https://github.com/OHDSI/Vocabulary-v5.0/blob/master/working/manual_changes/2020/2020-08-20.sql)).
+Claim authorization, enrolment and cost records are left out, as they are not about the visit's care. An export that
+still uses the deprecated per-domain type concepts (e.g. Procedure Type "Outpatient detail - 1st position",
+38000267\) needs them added: a [site pre-MEDS config](../tutorials/custom-config.md#change-the-pre-meds-table-configs)
+may replace the `known_at_visit_end` list.
+
+In pre-MEDS, every time of such a row in a table other than the visits themselves (the start and end of a condition,
+drug or device, a procedure, measurement, observation, specimen or note time) that is before the end of its visit is
+set to that end (`visit_end_datetime`, else the end of `visit_end_date`, as the visit's end event has it). A time
+already at or after the visit's end is kept, so the move is to `max(time, visit end)`. Rows without a
+`visit_occurrence_id`, or whose visit has no end or is missing from `visit_occurrence`, keep their times. The
+setting, and with it on, the rules applied, are recorded in `metadata/dataset.json` (`omop_meds.billing_leak_guard`,
+`omop_meds.known_at_visit_end`).
+
+The guard is off by default because it changes event times, and so the content of every task built on them.
+[`omop-meds-precheck`](precheck.md) counts, per table, the rows it would move (`visit_end_moves`) and warns when
+there are any, so you can decide. In the public MIMIC-IV OMOP demo, diagnoses from `diagnoses_icd` are EHR billing
+records (32821).
+
+!!! warning "What the guard cannot fix"
+
+    It moves rows by their type and status, not by when they were really recorded: a billing code the source dates
+    correctly is moved too, at most to its visit's end. It cannot move a row whose visit is unknown, and it does not
+    touch the visit's own events.

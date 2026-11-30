@@ -66,6 +66,9 @@ DEMO_EVENT_COLUMNS = {
     "source_block",
     # The visit's provider specialty, on visit start events (null in the demo, which has no providers).
     "visit_specialty",
+    # Each event's provenance (its `*_type_concept_id`), and a condition's status.
+    "record_type",
+    "condition_status",
 }
 
 

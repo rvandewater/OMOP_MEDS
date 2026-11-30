@@ -43,6 +43,11 @@ from .pre_meds_utils import (
     null_unknown_midnight,
     provider_specialty_lookup,
     SPECIALTY_COLUMNS,
+    VISIT_TABLES,
+    add_record_type,
+    concept_value,
+    move_to_visit_end,
+    visit_ends,
 )
 from .unknown_times import (
     DECISIONS_FILE,
@@ -341,6 +346,8 @@ def main(cfg: DictConfig) -> None:
         )
     # Per table, the rules of `auto` mode; None nulls every midnight (True), and False keeps them all.
     midnight_rules: dict[str, dict] | None = None
+    # Each event's provenance, its `*_type_concept_id`, as the `record_type` column (on by default).
+    record_type = bool(cfg.get("record_type", True))
     MEDS_input_dir = Path(cfg.pre_MEDS_dir)
     MEDS_input_dir.mkdir(parents=True, exist_ok=True)
     migrate_legacy_batched_outputs(MEDS_input_dir)
@@ -559,13 +566,14 @@ def main(cfg: DictConfig) -> None:
         join_on_visit=cfg.join_on_visit,
         null_midnights=lambda df: null_midnights(df, "death"),
         prefer_source=cfg.prefer_source,
+        record_type=record_type,
     )
 
     # Cache care_site lookup once per run; False means unavailable and skip subsequent attempts.
     care_site_lookup: pl.LazyFrame | bool | None = None
 
     # Tables whose events carry the care site's name as `text_value`, and the provider's specialty.
-    care_site_tables = ("visit_occurrence", "visit_detail")
+    care_site_tables = VISIT_TABLES
 
     def maybe_join_care_site(table_df: pl.LazyFrame) -> pl.LazyFrame:
         """
@@ -624,9 +632,56 @@ def main(cfg: DictConfig) -> None:
             specialty_lookup, on="provider_id", how="left"
         )
 
-    def join_visit_context(table_df: pl.LazyFrame) -> pl.LazyFrame:
-        """The care site's name and the provider's specialty of a visit or visit_detail table."""
-        return maybe_join_specialty(maybe_join_care_site(table_df))
+    # Rows known only at their visit's end (billing and claim records, discharge diagnoses) are moved there with
+    # `billing_leak_guard`; off by default. The visits' ends are read once, lazily, when first needed.
+    leak_guard_rules = (
+        OmegaConf.to_container(common.get("known_at_visit_end") or {})
+        if cfg.get("billing_leak_guard", False)
+        else {}
+    )
+    if not leak_guard_rules:
+        logger.info(
+            "billing_leak_guard=false (default): billing and claim records and discharge diagnoses keep their "
+            "times, often the visit's start, though they are coded at or after discharge; omop-meds-precheck "
+            "counts the rows the guard would move."
+        )
+    visit_end_lookup: pl.LazyFrame | bool | None = None
+
+    def maybe_move_to_visit_end(table_df: pl.LazyFrame) -> pl.LazyFrame:
+        """`move_to_visit_end` with the visits' ends, if `billing_leak_guard` is on and there is a visit table."""
+        nonlocal visit_end_lookup
+        if not leak_guard_rules or visit_end_lookup is False:
+            return table_df
+        if visit_end_lookup is None:
+            visit_fp = get_table_path(OMOP_input_dir, "visit_occurrence")
+            visit_df = data_loader.load_table(visit_fp) if visit_fp else None
+            if visit_df is None:
+                logger.warning(
+                    "billing_leak_guard: no visit_occurrence table, so no row is moved to its visit's end."
+                )
+                visit_end_lookup = False
+                return table_df
+            # The visits' ends as their end events have them, unknown midnights included.
+            visit_end_lookup = visit_ends(null_midnights(visit_df, "visit_occurrence"))
+        return move_to_visit_end(table_df, visit_end_lookup, leak_guard_rules)
+
+    def join_visit_context(table_df: pl.LazyFrame, table: str) -> pl.LazyFrame:
+        """What a table's rows get from their concepts and visit: `record_type` (every table) and
+        `condition_status` (conditions); the care site's name and the provider's specialty of a visit or
+        visit_detail table; and with `billing_leak_guard`, the move of the other tables' rows known only at their
+        visit's end."""
+        table_df = add_record_type(table_df, concept_df if record_type else None)
+        if table == "condition_occurrence":
+            table_df = concept_value(
+                table_df,
+                concept_df,
+                "condition_status_concept_id",
+                "condition_status",
+                "condition_status_source_value",
+            )
+        if table in care_site_tables:
+            return maybe_join_specialty(maybe_join_care_site(table_df))
+        return maybe_move_to_visit_end(table_df)
 
     def write_through(table: str, columns: list[str], keys: list[list[str]]) -> None:
         """Write a table the spec reads but no preprocessor produces, typically a join target (provider,
@@ -733,9 +788,9 @@ def main(cfg: DictConfig) -> None:
                 ),
                 start=1,
             ):
-                processed_df = fn(df, concept_df, patient_df)
-                if tbl_prefix in care_site_tables:
-                    processed_df = join_visit_context(processed_df)
+                processed_df = join_visit_context(
+                    fn(df, concept_df, patient_df), tbl_prefix
+                )
 
                 processed_df = processed_df.with_columns(table_name=pl.lit(tbl_prefix))
                 part_fp = temp_out_dir / f"part_{batch_idx:05d}.parquet"
@@ -780,8 +835,7 @@ def main(cfg: DictConfig) -> None:
                     f"Skipping {tbl_prefix} as it is empty after preprocessing (potentially due to filtering subjects)."
                 )
                 continue
-            if tbl_prefix in care_site_tables:
-                processed_df = join_visit_context(processed_df)
+            processed_df = join_visit_context(processed_df, tbl_prefix)
 
             processed_df = processed_df.with_columns(table_name=pl.lit(tbl_prefix))
             if processed_df.limit(1).collect().is_empty():
@@ -814,9 +868,9 @@ def main(cfg: DictConfig) -> None:
         empty = pl.LazyFrame(schema=schema_loader.get_polars_schema(table)).select(
             selector
         )
-        processed_df = functions[table](empty, concept_df, patient_df)
-        if table in care_site_tables:
-            processed_df = join_visit_context(processed_df)
+        processed_df = join_visit_context(
+            functions[table](empty, concept_df, patient_df), table
+        )
         processed_df.with_columns(table_name=pl.lit(table)).sink_parquet(
             MEDS_input_dir / f"{table}.parquet"
         )
