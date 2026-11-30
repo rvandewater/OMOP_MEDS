@@ -173,7 +173,9 @@ def test_record_type_can_be_turned_off(runs, tmp_path: Path, monkeypatch):
         df = pl.read_parquet(tmp_path / f"{table}.parquet")
         assert df.height and df["record_type"].is_null().all(), table
     assert (
-        pl.read_parquet(tmp_path / "condition_occurrence.parquet")["condition_status"]
+        pl.read_parquet(tmp_path / "condition_occurrence.parquet")[
+            "condition_status_code"
+        ]
         .is_not_null()
         .any()
     )

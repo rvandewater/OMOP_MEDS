@@ -35,6 +35,8 @@ TABLE_BLOCK_KEYS = frozenset(
         "concept_cols",
         "concept_lookup_cols",
         "datetime_resolver",
+        # `{older CDM name: CDM 5.4 name}`: input columns renamed before the block's columns are read.
+        "column_renames",
     }
 )
 #: The `common.yaml` settings a site config may replace: those read on every run. The others (`subject_id`,
@@ -133,9 +135,10 @@ def load_pre_meds_config(
     """Load the pre-MEDS table blocks of an OMOP CDM version and the settings of `common.yaml`, with a site's
     config `site_config` layered over them.
 
-    Each top-level key of the site config replaces the packaged table block, or the `SITE_COMMON_KEYS` setting,
-    of that name; every other table and setting is the packaged one. Every call returns new configs, so a caller
-    may pop keys (such as `datetime_resolver`) from them.
+    Each top-level key of the site config replaces the packaged table block (keeping its `column_renames` unless
+    the site block sets them), or the `SITE_COMMON_KEYS` setting, of that name; every other table and setting is
+    the packaged one. Every call returns new configs, so a caller may pop keys (such as `datetime_resolver`) from
+    them.
 
     Raises:
         ValueError: If the version is unsupported, a block is not a mapping of the keys in `TABLE_BLOCK_KEYS`,
@@ -163,6 +166,9 @@ def load_pre_meds_config(
     for key, value in site.items():
         if key in tables:
             _check_table_blocks(site_fp, {key: value})
+            # The renames follow from the CDM version, so a site block keeps them unless it sets its own.
+            if "column_renames" in tables[key] and "column_renames" not in value:
+                value.column_renames = tables[key].column_renames
             tables[key] = value
         elif key in SITE_COMMON_KEYS:
             common[key] = value

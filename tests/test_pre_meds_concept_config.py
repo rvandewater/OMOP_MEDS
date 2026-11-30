@@ -77,6 +77,7 @@ PERSONS = pl.LazyFrame({SUBJECT_ID: [1]})
 def _resolve(table: str, version: str, rows: dict, prefer_source: bool = False):
     block = _block(table, version)
     block.pop("datetime_resolver", None)
+    block.pop("column_renames", None)  # Applied by pre_meds.main before join_concept.
     fn = join_concept(table_name=table, **block, prefer_source=prefer_source)
     out = fn(
         pl.LazyFrame({SUBJECT_ID: [1] * len(next(iter(rows.values()))), **rows}),

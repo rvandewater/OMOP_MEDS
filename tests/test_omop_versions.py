@@ -1,7 +1,7 @@
 """OMOP CDM versions: the per-version pre-MEDS configs and what each version produces.
 
 The configs are checked against the CDM tables and fields of `omop_schema`'s schemas, which its own tests hold
-to the official CDM specification, not only against each other: a configured column missing from the input is
+to the official CDM specification, not only against each other: a configured column that is no CDM field is
 left out, so a wrong field name drops data (with a warning).
 """
 
@@ -76,10 +76,14 @@ def test_every_supported_version_has_a_config_and_a_schema(version):
 
 @pytest.mark.parametrize("version", SUPPORTED_OMOP_VERSIONS)
 def test_configured_tables_and_columns_are_cdm_fields(version):
+    # Under their CDM 5.4 name, for fields in the block's column_renames.
     unknown = {
         table: sorted(
             set().union(*configured_columns(block).values())
-            - set(CDM[version].get(table, {}))
+            - {
+                block.get("column_renames", {}).get(c, c)
+                for c in CDM[version].get(table, {})
+            }
             - EXTENSION_COLUMNS.get(table, set())
         )
         for table, block in CONFIGS[version].items()
@@ -89,19 +93,42 @@ def test_configured_tables_and_columns_are_cdm_fields(version):
     assert {table: cols for table, cols in unknown.items() if cols} == {}
 
 
+@pytest.mark.parametrize("version", SUPPORTED_OMOP_VERSIONS)
+def test_column_renames_are_fields_cdm_5_4_renamed(version):
+    renames = {
+        table: block["column_renames"]
+        for table, block in CONFIGS[version].items()
+        if "column_renames" in block
+    }
+
+    for table, table_renames in renames.items():
+        for old, new in table_renames.items():
+            assert old in CDM[version][table] and old not in CDM["5.4"][table]
+            assert new in CDM["5.4"][table] and new not in CDM[version][table]
+            assert CDM[version][table][old] == CDM["5.4"][table][new]
+    # Every field CDM 5.4 renamed in a configured table.
+    expected = {} if version != "5.3" else {"visit_occurrence": 4, "visit_detail": 5}
+    assert {t: len(r) for t, r in renames.items()} == expected
+
+
+def _renamed(version: str, table: str) -> tuple[dict, dict]:
+    """A table's CDM fields under the names its block's `column_renames` gives them, and its block without them."""
+    block = dict(CONFIGS[version][table])
+    renames = block.pop("column_renames", {})
+    return {renames.get(c, c): t for c, t in CDM[version][table].items()}, block
+
+
 @pytest.mark.parametrize(("older", "newer"), CONSECUTIVE_VERSIONS)
 def test_tables_the_cdm_left_unchanged_are_configured_alike(older, newer):
-    # A fix made in one version's file must be made in the others too.
-    unchanged = [
-        table
-        for table in set(CONFIGS[older]) & set(CONFIGS[newer])
-        if CDM[older][table] == CDM[newer][table]
-    ]
+    # A fix made in one version's file must be made in the others too. Tables whose fields CDM 5.4 only renamed
+    # (visit_occurrence, visit_detail) count as unchanged once the older block's column_renames are applied.
+    common = set(CONFIGS[older]) & set(CONFIGS[newer])
+    old = {t: _renamed(older, t) for t in common}
+    new = {t: _renamed(newer, t) for t in common}
+    unchanged = [t for t in common if old[t][0] == new[t][0]]
 
-    assert unchanged, f"no table is unchanged between OMOP {older} and {newer}"
-    assert {t: CONFIGS[newer][t] for t in unchanged} == {
-        t: CONFIGS[older][t] for t in unchanged
-    }
+    assert {"visit_occurrence", "visit_detail"} <= set(unchanged)
+    assert {t: new[t][1] for t in unchanged} == {t: old[t][1] for t in unchanged}
 
 
 def test_omop_5_5_config_is_the_5_4_config_plus_fields_new_in_5_5():
@@ -298,19 +325,19 @@ def test_pre_meds_keeps_each_versions_cdm_columns(tmp_path: Path, monkeypatch, v
     pre_meds_main(_main_cfg(raw, tmp_path / "out"))
 
     pre = tmp_path / "out" / "pre_MEDS"
-    admission = list(
-        VISIT_COLUMNS_RENAMED_IN_5_4.values()
-        if version != "5.3"
-        else VISIT_COLUMNS_RENAMED_IN_5_4
-    )
+    # Every version gives the CDM 5.4 names (OMOP 5.3's are renamed).
+    admission = list(VISIT_COLUMNS_RENAMED_IN_5_4.values())
     persons = pl.read_csv(raw / "person.csv").select("person_id")
-    raw_visits = pl.read_csv(raw / "visit_occurrence.csv").join(
-        persons, on="person_id", how="semi"
+    raw_visits = (
+        pl.read_csv(raw / "visit_occurrence.csv")
+        .join(persons, on="person_id", how="semi")
+        .rename(VISIT_COLUMNS_RENAMED_IN_5_4, strict=False)
     )
     visits = pl.read_parquet(pre / "visit_occurrence.parquet")
     assert _non_null_counts(visits, admission) == _non_null_counts(
         raw_visits, admission
     )
+    assert not set(VISIT_COLUMNS_RENAMED_IN_5_4) & set(visits.columns)
     assert "preferred_time" in pl.read_parquet(pre / "note.parquet").columns
 
     specimens = pl.read_parquet(pre / "specimen.parquet")

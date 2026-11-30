@@ -208,14 +208,14 @@ condition_occurrence:
     time: $condition_start_datetime ?? ($condition_start_date @ 11:59:59 p.m.)
     visit_occurrence_id: $visit_occurrence_id
     record_type: $record_type
-    condition_status: $condition_status
+    condition_status: $condition_status_code
     table_name: $table_name
   condition_end:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
     time: $condition_end_datetime ?? ($condition_end_date @ 11:59:59 p.m.)
     visit_occurrence_id: $visit_occurrence_id
     record_type: $record_type
-    condition_status: $condition_status
+    condition_status: $condition_status_code
     table_name: $table_name
 
 # DRUG_ERA prefix: see dose_era.

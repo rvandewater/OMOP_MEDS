@@ -397,7 +397,9 @@ def test_configured_columns_the_input_lacks_are_named(
         tmp_path, "observation", lambda b: b.output_data_cols.append("value_as_numbr")
     )
     obs = pl.read_csv(raw / "observation.csv", infer_schema=False)
-    obs.drop("unit_source_value").write_csv(raw / "observation.csv")
+    obs.drop("unit_source_value", "qualifier_concept_id").write_csv(
+        raw / "observation.csv"
+    )
     if sharded:
         _shard_as_parquet(raw, "observation", 2)
 
@@ -407,9 +409,66 @@ def test_configured_columns_the_input_lacks_are_named(
     (warning,) = [m for m in caplog.messages if "configures" in m]
     assert warning.startswith("The input observation table lacks")
     assert "site_pre_meds.yaml configures for OMOP 5.3" in warning
-    assert "CDM 5.3 column(s) ['unit_source_value']: the export may be" in warning
-    assert "['value_as_numbr'] are not CDM 5.3 fields of observation" in warning
+    assert (
+        "CDM 5.3 column(s) ['qualifier_concept_id', 'unit_source_value'] are added to its pre-MEDS table as "
+        "nulls: the export may be"
+    ) in warning
+    assert (
+        "['value_as_numbr'] are not CDM 5.3 fields of observation and are left out"
+        in warning
+    )
     assert "misspelled" in warning
+    # The missing CDM column is a null of its CDM type; the misspelled one stays out.
+    out = pl.read_parquet(tmp_path / "pre_MEDS" / "observation.parquet")
+    assert out.height > 0
+    assert out.schema["qualifier_concept_id"] == pl.Int64
+    assert out["qualifier_concept_id"].null_count() == out.height
+    assert "value_as_numbr" not in out.columns
+
+
+def test_omop_5_3_columns_cdm_5_4_renamed_come_out_under_their_5_4_names(
+    raw: Path, tmp_path: Path
+):
+    # A tiny CDM 5.3 visit_detail with the 5.3 names of the fields 5.4 renamed, and without
+    # visit_detail_end_datetime.
+    renamed = load_pre_meds_tables("5.3").visit_detail.column_renames
+    persons = pl.read_csv(raw / "person.csv").get_column("person_id").head(2)
+    known = {
+        "visit_detail_id": ["1", "2"],
+        "person_id": persons.cast(pl.Utf8).to_list(),
+        "visit_detail_concept_id": ["9201", "9201"],
+        "visit_detail_start_date": ["2020-01-01", "2020-01-02"],
+        "visit_detail_end_date": ["2020-01-03", "2020-01-04"],
+        "admitting_source_value": ["ER", None],
+        "admitting_source_concept_id": ["8870", None],
+        "discharge_to_source_value": [None, "home"],
+        "discharge_to_concept_id": [None, "581476"],
+        "visit_detail_parent_id": [None, "1"],
+    }
+    cdm = SCHEMA_5_3.get_polars_schema("visit_detail")
+    pl.DataFrame(
+        {
+            c: known.get(c, [None, None])
+            for c in cdm
+            if c != "visit_detail_end_datetime"
+        },
+        schema={c: pl.Utf8 for c in cdm if c != "visit_detail_end_datetime"},
+    ).write_csv(raw / "visit_detail.csv")
+
+    pre_meds_main(_cfg(raw, tmp_path))
+
+    out = pl.read_parquet(tmp_path / "pre_MEDS" / "visit_detail.parquet").sort(
+        "visit_detail_id"
+    )
+    assert not set(renamed) & set(out.columns)
+    assert out["admitted_from_source_value"].to_list() == ["ER", None]
+    assert out["admitted_from_concept_id"].to_list() == [8870, None]
+    assert out["discharged_to_source_value"].to_list() == [None, "home"]
+    assert out["discharged_to_concept_id"].to_list() == [None, 581476]
+    assert out["parent_visit_detail_id"].to_list() == [None, 1]
+    # A configured CDM column the input lacks is a null of its CDM type.
+    assert out.schema["visit_detail_end_datetime"] == cdm["visit_detail_end_datetime"]
+    assert out["visit_detail_end_datetime"].null_count() == 2
 
 
 def test_a_table_whose_time_no_input_column_gives_fails_before_writing(

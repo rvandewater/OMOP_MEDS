@@ -32,7 +32,9 @@ Turn it off with `"overrides=['++stage_cfg.record_type=false']"`; the column is 
 Condition events carry the diagnosis's `condition_status_concept_id` in the `condition_status` column, as
 `<vocabulary_id>//<concept_code>` (the [Condition Status vocabulary](https://athena.ohdsi.org/search-terms/terms?domain=Condition+Status&standardConcept=Standard&page=1&pageSize=15&query=):
 admission, primary, secondary, discharge, preliminary diagnosis, ...); without a known concept, as
-`condition_status_source_value//<text>`, else as `concept_id//<id>`. It is null for every other table.
+`condition_status_source_value//<text>`, else as `concept_id//<id>`: the
+[`code` lookup](../reference/options.md#pre-meds-table-configs) `condition_status_concept_id: code` of the pre-MEDS
+`condition_occurrence` block, which `record_type` uses too. It is null for every other table.
 
 A discharge-type status (discharge, primary discharge, secondary discharge, primary diagnosis) is settled at
 discharge. If the source dates such a diagnosis at the visit's start, both the diagnosis and its status leak into
