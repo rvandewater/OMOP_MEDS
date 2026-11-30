@@ -29,6 +29,7 @@ meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMO
 | has dates without times, or times filled with midnight          | [Date-only and midnight times](times.md)                  |
 | has clinical notes                                              | [Notes and leakage-safe note times](notes.md)             |
 | has ICU stays, transfers or care sites                          | [Visits, visit_detail and care sites](visits.md)          |
+| has text lab results, reference ranges, drug routes or refills  | [Lab results and drug details](values.md)                 |
 | is large (hundreds of millions of rows or more)                 | [Large datasets](large-datasets.md)                       |
 | has codes without descriptions, or runs without internet        | [Athena fallback and suMEDS enrichment](code-metadata.md) |
 | must be traceable: which version and options built it           | [Provenance and versioning](provenance.md)                |
