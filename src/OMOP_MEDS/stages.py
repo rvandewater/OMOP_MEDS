@@ -66,6 +66,10 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     # `VISIT_SPECIALTY//...` / `VISIT_DETAIL_SPECIALTY//...` event at their start and a `visit_specialty` column on
     # their start event.
     "visit_specialty": True,
+    # Keep a drug exposure's `refills` and `days_supply` (on its start event) and `stop_reason` (the text_value of
+    # its end event, as the reason is known only at the stop). Off: they are null, as they are mostly empty in
+    # real exports.
+    "drug_exposure_details": False,
     # Keep only persons with at least one visit.
     "join_on_visit": False,
     # Convert only the first N persons (0: all), for debugging.

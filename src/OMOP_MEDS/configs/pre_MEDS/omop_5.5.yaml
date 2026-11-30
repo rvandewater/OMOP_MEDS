@@ -9,8 +9,9 @@
 #   output_data_cols: columns kept in the pre-MEDS output. A listed column missing from the input is left out,
 #     with a warning; use the CDM 5.5 field names, which tests/test_omop_versions.py checks.
 #   concept_cols: columns kept from the concept join.
-#   concept_lookup_cols: `<x>_concept_id: concept_code | concept_name`; adds that field of the concept as
-#     `<x>_concept_code` or `<x>_concept_name` (null for concept 0 or a concept missing from the vocabulary).
+#   concept_lookup_cols: `<x>_concept_id: concept_code | concept_name | code`; adds that field of the concept
+#     as `<x>_concept_code` or `<x>_concept_name`, or `vocabulary_id//concept_code` as `<x>_code` (null for
+#     concept 0 or a concept missing from the vocabulary).
 #   datetime_resolver: builds `preferred_time` from a primary and an optional later (last-edit) timestamp.
 # Output data cols should never contain case_id or patient_id.
 person:
@@ -87,19 +88,22 @@ measurement:
       #        "value_as_concept_id",
       #        "value_as_source_concept_id",
       "unit_concept_id",
-      #        "range_low",
-      #        "range_high",
+      "range_low",
+      "range_high",
       #        "provider_id",
       "visit_occurrence_id",
       #        "visit_detail_id",
       #        "measurement_source_value",
       #        "measurement_source_concept_id",
       "unit_source_value",
-      #        "value_source_value",
+      "value_source_value",
     ]
+  # The result's reference range, its operator (`<`, `>`, ...) and its verbatim value are part of the result,
+  # known when it is: no temporal leakage.
   concept_lookup_cols:
     unit_concept_id: concept_code
     value_as_concept_id: concept_name
+    operator_concept_id: code
   concept_cols:
     [
       "vocabulary_id",
@@ -175,6 +179,9 @@ drug_exposure:
       "route_source_value",
       "dose_unit_source_value",
     ]
+  # The route is known when the drug is ordered or given: no temporal leakage.
+  concept_lookup_cols:
+    route_concept_id: code
   concept_cols:
     [
       "vocabulary_id",

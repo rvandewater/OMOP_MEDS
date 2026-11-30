@@ -1,7 +1,8 @@
 """Categorical results (`value_as_concept_id`) and units (`unit_concept_id`) reach MEDS as strings.
 
-`concept_lookup_cols` adds a concept's `concept_name` or `concept_code`; the event configs use the name of a
-categorical result as `text_value` and the UCUM code of a unit, else its source value, as `unit`.
+`concept_lookup_cols` adds a concept's `concept_name`, `concept_code` or `vocabulary_id//concept_code`; the event
+configs use the name of a categorical result as `text_value` and the UCUM code of a unit, else its source value, as
+`unit`.
 """
 
 from pathlib import Path
@@ -23,6 +24,7 @@ CONCEPTS = pl.DataFrame(
         (9189, "Negative", "Meas Value", "SNOMED", "Qualifier Value", "260385009"),
         (45879404, "Never smoker", "Meas Value", "LOINC", "Answer", "LA18978-9"),
         (3013682, "Urea nitrogen", "Measurement", "LOINC", "Lab Test", "3094-0"),
+        (4132161, "Oral", "Route", "SNOMED", "Qualifier Value", "26643006"),
     ],
     schema=[
         "concept_id",
@@ -40,7 +42,11 @@ CONCEPTS = pl.DataFrame(
     invalid_reason=pl.lit(None, pl.String),
 )
 # A known concept and the field a lookup gives for it, per field; and a concept missing from the vocabulary.
-KNOWN = {"concept_code": (8840, "mg/dL"), "concept_name": (9191, "Positive")}
+KNOWN = {
+    "concept_code": (8840, "mg/dL"),
+    "concept_name": (9191, "Positive"),
+    "code": (4132161, "SNOMED//26643006"),
+}
 UNKNOWN = 999_999_999
 
 
@@ -60,7 +66,9 @@ def test_concept_lookups_of_each_versions_blocks(version):
         "measurement": {
             "unit_concept_id": "concept_code",
             "value_as_concept_id": "concept_name",
+            "operator_concept_id": "code",
         },
+        "drug_exposure": {"route_concept_id": "code"},
         "specimen": {"unit_concept_id": "concept_code"},
         "dose_era": {"unit_concept_id": "concept_code"},
     }

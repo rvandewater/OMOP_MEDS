@@ -92,13 +92,21 @@ observation:
     visit_occurrence_id: $visit_occurrence_id
     table_name: $table_name
 
+# A result with neither a number nor a value concept keeps its verbatim value, `value_source_value`, as text_value
+# (dftly has no null test: `($value_as_number::str ?? '') == ''` is "no number"). `value_operator` is the result's
+# operator concept as vocabulary_id//concept_code (concept 4171756 is "<"), so that a censored "<0.01" is not read
+# as exactly 0.01; `range_low` and `range_high` are its reference range. All are part of the result, known when it
+# is: no leakage.
 measurement:
   measurement:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}"
     time: $measurement_datetime ?? ($measurement_date @ 11:59:59 p.m.)
     numeric_value: $value_as_number
     unit: $unit_concept_code ?? $unit_source_value
-    text_value: $value_as_concept_name
+    text_value: $value_as_concept_name ?? ($value_source_value if ($value_as_number::str ?? '') == '')
+    value_operator: $operator_code
+    range_low: $range_low::float32
+    range_high: $range_high::float32
     visit_occurrence_id: $visit_occurrence_id
     table_name: $table_name
 
@@ -133,16 +141,24 @@ observation_period:
     time: ($observation_period_end_date @ 11:59:59 p.m.)
     table_name: $table_name
 
+# `route` is the route concept (vocabulary_id//concept_code), else `route_source_value//<text>`. It, `refills` and
+# `days_supply` are known when the drug is ordered or dispensed, so they are on the start event; why a drug was
+# stopped is known only when it is, so `stop_reason` is the text_value of the end event only. `omop_pre_meds` nulls
+# refills, days_supply and stop_reason unless drug_exposure_details is on.
 drug_exposure:
   drug_exposure:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
     time: $drug_exposure_start_datetime ?? ($drug_exposure_start_date @ 11:59:59 p.m.)
     numeric_value: $quantity
+    route: $route_code ?? f"route_source_value//{$route_source_value}"
+    refills: $refills
+    days_supply: $days_supply
     visit_occurrence_id: $visit_occurrence_id
     table_name: $table_name
   drug_exposure_end:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
     time: $drug_exposure_end_datetime ?? ($drug_exposure_end_date @ 11:59:59 p.m.)
+    text_value: $stop_reason
     visit_occurrence_id: $visit_occurrence_id
     table_name: $table_name
 

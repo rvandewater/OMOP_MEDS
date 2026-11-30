@@ -2,7 +2,7 @@
 
 import os
 import shutil
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import datetime
 from pathlib import Path
 
@@ -66,6 +66,28 @@ DATA_FILE_EXTENSIONS = premeds_cfg.raw_data_extensions
 IGNORE_TABLES = []
 #: The tables pre-MEDS writes besides those of its table preprocessors (`set_up_metadata`).
 METADATA_TABLES = ("person_birth_death", "concept", "concept_relationship", "codes")
+#: The drug_exposure columns kept only with `drug_exposure_details` (null otherwise): mostly empty in real exports.
+DRUG_EXPOSURE_DETAILS = ("refills", "days_supply", "stop_reason")
+
+
+def with_null_columns(
+    preprocessor: Callable[..., pl.LazyFrame], columns: Mapping[str, pl.DataType]
+) -> Callable[..., pl.LazyFrame]:
+    """`preprocessor` with each of `columns` of its output replaced by (or, if missing, added as) nulls of the
+    given type, so the event config finds them either way.
+
+    Examples:
+        >>> fn = with_null_columns(lambda df: df, {"refills": pl.Int64, "stop_reason": pl.String})
+        >>> fn(pl.LazyFrame({"refills": [3], "quantity": [1.0]})).collect().rows()
+        [(None, 1.0, None)]
+    """
+
+    def fn(*args: pl.LazyFrame) -> pl.LazyFrame:
+        return preprocessor(*args).with_columns(
+            pl.lit(None, dtype).alias(c) for c, dtype in columns.items()
+        )
+
+    return fn
 
 
 def get_shard_prefix(root: Path, path: Path) -> str:
@@ -461,6 +483,13 @@ def main(cfg: DictConfig) -> None:
             )
         # Always register the preprocessor function so it's available later
         add_preprocessor(table_name, preprocessor_cfg)
+        if table_name == "drug_exposure" and not cfg.get(
+            "drug_exposure_details", False
+        ):
+            cdm = schema_loader.get_polars_schema(table_name)
+            functions[table_name] = with_null_columns(
+                functions[table_name], {c: cdm[c] for c in DRUG_EXPOSURE_DETAILS}
+            )
 
         # Determine output file path and whether we should skip or remove it
         output_file = (

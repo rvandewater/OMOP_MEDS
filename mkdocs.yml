@@ -24,6 +24,7 @@ nav:
       - Date-only and midnight times: convert/times.md
       - Notes and leakage-safe note times: convert/notes.md
       - Visits, visit_detail and care sites: convert/visits.md
+      - Lab results and drug details: convert/values.md
       - Large datasets: convert/large-datasets.md
       - Athena fallback and suMEDS enrichment: convert/code-metadata.md
       - Provenance and versioning: convert/provenance.md

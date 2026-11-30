@@ -399,8 +399,8 @@ def join_concept(
         reference_cols: list of all columns that link to the concept_id
         concept_cols: list of all columns that are included in the concept table and
         should be added to the output
-        concept_lookup_cols: `{<x>_concept_id: concept_code | concept_name}`; adds that field of the concept
-            as the column `<x>_concept_code` or `<x>_concept_name` (see `join_concept_lookups`).
+        concept_lookup_cols: `{<x>_concept_id: concept_code | concept_name | code}`; adds that field of the
+            concept as the column `<x>_concept_code`, `<x>_concept_name` or `<x>_code` (see `join_concept_lookups`).
         prefer_source: If True, prefer the source concept over the mapped concept.
     Returns:
         Function that expects the raw data stored in the `table_name` table and the joined output of the
@@ -548,16 +548,19 @@ def concept_lookup_names(lookups: dict[str, str]) -> list[str]:
 def join_concept_lookups(
     df: pl.LazyFrame, concept_df: pl.LazyFrame, lookups: dict[str, str]
 ) -> pl.LazyFrame:
-    """Adds the `concept_code` or `concept_name` of each `*_concept_id` column in `lookups`.
+    """Adds the `concept_code`, `concept_name` or `code` of each `*_concept_id` column in `lookups`.
 
+    `code` is the concept as `vocabulary_id//concept_code`, the form of the event codes and of `visit_specialty`.
     A concept ID that is 0, null or not in `concept_df` gives null, and so does a column missing from `df`, so
     that event configs can fall back to the source value `<x>_source_value`. A single input file need not have
     every CDM column, so that fallback is added as null when `df` lacks it. `concept_id` is the concept table's
-    primary key, so each left join keeps the row count; it reads only two columns of `concept_df`.
+    primary key, so each left join keeps the row count; it reads only the columns it needs of `concept_df`.
 
     Examples:
         >>> df = pl.LazyFrame({"unit_concept_id": [8840, 0, None, 9]})
-        >>> concept_df = pl.LazyFrame({"concept_id": [8840], "concept_code": ["mg/dL"], "concept_name": ["mg"]})
+        >>> concept_df = pl.LazyFrame({
+        ...     "concept_id": [8840], "vocabulary_id": ["UCUM"], "concept_code": ["mg/dL"], "concept_name": ["mg"]
+        ... })
         >>> out = join_concept_lookups(
         ...     df, concept_df, {"unit_concept_id": "concept_code", "value_as_concept_id": "concept_name"}
         ... ).collect().sort("unit_concept_id", nulls_last=True)
@@ -565,6 +568,9 @@ def join_concept_lookups(
         ([None, None, 'mg/dL', None], 4)
         >>> out["unit_source_value"].dtype, out["unit_source_value"].null_count()
         (String, 4)
+        >>> out = join_concept_lookups(df, concept_df, {"unit_concept_id": "code"}).collect()
+        >>> out.sort("unit_concept_id", nulls_last=True)["unit_code"].to_list()
+        [None, None, 'UCUM//mg/dL', None]
     """
     schema = df.collect_schema()
     for (col, field), out in zip(lookups.items(), concept_lookup_names(lookups)):
@@ -573,9 +579,14 @@ def join_concept_lookups(
         if col not in schema:
             df = df.with_columns(pl.lit(None, pl.String).alias(out))
             continue
+        value = (
+            pl.concat_str("vocabulary_id", "concept_code", separator="//")
+            if field == "code"
+            else pl.col(field)
+        )
         right = concept_df.select(
             pl.col("concept_id").cast(pl.Int64).alias("_lookup_id"),
-            pl.col(field).cast(pl.String).alias(out),
+            value.cast(pl.String).alias(out),
         )
         df = (
             df.with_columns(

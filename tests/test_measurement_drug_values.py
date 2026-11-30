@@ -1,0 +1,206 @@
+"""Lab text results, reference ranges and operators, and drug routes and (behind `drug_exposure_details`)
+refills, days supply and stop reasons."""
+
+import json
+from pathlib import Path
+
+import polars as pl
+import pytest
+from omop_run import run_omop
+from test_concept_values import CONCEPTS
+from test_omop_versions import CDM, _stage_demo_as
+from test_visit_detail import _write_export
+
+#: A synthetic operator concept ("<"), and a route concept of the demo's concept table.
+OPERATOR = ("2000900001", "<", "Meas Value Operator", "TEST", "Qualifier Value", "LT")
+ROUTE_CONCEPT_ID = "2000002019"
+ROUTE = "mimiciv_drug_route//SUBCUT"
+#: Measurements: (value_as_number, value_as_concept_id, value_source_value, operator_concept_id, range_low,
+#: range_high).
+MEASUREMENTS = [
+    ("0.01", None, "<0.01", OPERATOR[0], "0.5", "1.5"),
+    (None, None, "see comment", None, None, None),
+    (None, "9191", "pos", "0", None, None),
+    ("120", "0", "120", None, "90", None),
+    (None, "0", None, None, None, None),
+]
+#: Drug exposures: (route_concept_id, route_source_value, refills, days_supply, stop_reason).
+DRUGS = [
+    (ROUTE_CONCEPT_ID, "SC", "2", "30", "Adverse reaction"),
+    ("0", "PO", None, "7", None),
+    (None, None, None, None, None),
+]
+
+
+def _rows(columns: list[str], rows: list[tuple], **constant: str) -> pl.DataFrame:
+    return pl.DataFrame(
+        dict(zip(columns, map(list, zip(*rows)))),
+        schema=dict.fromkeys(columns, pl.Utf8),
+    ).with_columns(pl.lit(v).alias(c) for c, v in constant.items())
+
+
+def _stage(raw: Path) -> None:
+    _stage_demo_as("5.4", raw)
+    concepts = pl.read_csv(raw / "concept.csv", infer_schema=False)
+    new = pl.concat(
+        [
+            CONCEPTS.cast(pl.Utf8).select(CONCEPTS.columns[:6]),
+            _rows(CONCEPTS.columns[:6], [OPERATOR]),
+        ]
+    )
+    pl.concat([concepts, new], how="diagonal").write_csv(raw / "concept.csv")
+
+    visit = pl.read_csv(raw / "visit_occurrence.csv", infer_schema=False).row(
+        0, named=True
+    )
+    date = visit["visit_start_date"]
+    ids = {
+        "person_id": visit["person_id"],
+        "visit_occurrence_id": visit["visit_occurrence_id"],
+    }
+    measurements = _rows(
+        [
+            "value_as_number",
+            "value_as_concept_id",
+            "value_source_value",
+            "operator_concept_id",
+            "range_low",
+            "range_high",
+        ],
+        MEASUREMENTS,
+        measurement_concept_id="3013682",
+        measurement_date=date,
+        measurement_type_concept_id="32817",
+        **ids,
+    ).with_columns(
+        measurement_id=pl.int_range(1, pl.len() + 1).cast(pl.Utf8),
+        # One time per row, so that no two events collapse into one.
+        measurement_datetime=pl.lit(f"{date} 08:00:0")
+        + pl.int_range(pl.len()).cast(pl.Utf8),
+    )
+    _write_export(measurements, CDM["5.4"]["measurement"], raw / "measurement.csv")
+
+    drugs = _rows(
+        [
+            "route_concept_id",
+            "route_source_value",
+            "refills",
+            "days_supply",
+            "stop_reason",
+        ],
+        DRUGS,
+        drug_concept_id="2000011360",
+        drug_exposure_start_date=date,
+        drug_type_concept_id="32817",
+        **ids,
+    ).with_columns(
+        drug_exposure_id=pl.int_range(1, pl.len() + 1).cast(pl.Utf8),
+        drug_exposure_start_datetime=pl.lit(f"{date} 09:00:0")
+        + pl.int_range(pl.len()).cast(pl.Utf8),
+        drug_exposure_end_datetime=pl.lit(f"{date} 10:00:0")
+        + pl.int_range(pl.len()).cast(pl.Utf8),
+        drug_exposure_end_date=pl.lit(date),
+    )
+    _write_export(drugs, CDM["5.4"]["drug_exposure"], raw / "drug_exposure.csv")
+
+
+@pytest.fixture(scope="module")
+def runs(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("values")
+    _stage(tmp / "raw")
+    env = {"OMOP_VERSION": "5.4"}
+    run_omop(tmp / "default", tmp / "raw", "skip_stages=[sumeds_enrich]", env=env)
+    run_omop(
+        tmp / "details",
+        tmp / "raw",
+        "skip_stages=[sumeds_enrich]",
+        "overrides=['++stage_cfg.drug_exposure_details=true']",
+        env=env,
+    )
+    return {
+        run: (
+            pl.concat(
+                pl.read_parquet(fp)
+                for fp in sorted((tmp / run / "data").rglob("*.parquet"))
+            ),
+            json.loads((tmp / run / "metadata" / "dataset.json").read_text()),
+        )
+        for run in ("default", "details")
+    }
+
+
+def _table(events: pl.DataFrame, table: str, suffix: str = "") -> pl.DataFrame:
+    return events.filter(
+        (pl.col("table_name") == table) & pl.col("code").str.ends_with(suffix)
+    ).sort("time")
+
+
+def test_measurement_text_results_ranges_and_operators(runs):
+    events, _ = runs["default"]
+    m = _table(events, "measurement")
+
+    assert m.height == len(MEASUREMENTS)
+    # The verbatim value only of the result without a number or value concept.
+    assert m["text_value"].to_list() == [None, "see comment", "Positive", None, None]
+    assert m["numeric_value"].to_list()[3] == 120
+    assert m["value_operator"].to_list() == ["TEST//LT", None, None, None, None]
+    assert m["range_low"].to_list() == [0.5, None, None, 90, None]
+    assert m["range_high"].to_list() == [1.5, None, None, None, None]
+    assert {
+        c: events.schema[c] for c in ("value_operator", "range_low", "range_high")
+    } == {
+        "value_operator": pl.String,
+        "range_low": pl.Float32,
+        "range_high": pl.Float32,
+    }
+    # Drug and measurement columns are null on every other table's events.
+    others = events.filter(
+        ~pl.col("table_name").is_in(["measurement", "drug_exposure"])
+    )
+    for col in (
+        "value_operator",
+        "range_low",
+        "range_high",
+        "route",
+        "refills",
+        "days_supply",
+    ):
+        assert others[col].null_count() == others.height, col
+
+
+def test_drug_route_on_the_start_event_and_details_off_by_default(runs):
+    events, dataset = runs["default"]
+    starts = _table(events, "drug_exposure", "//start")
+    ends = _table(events, "drug_exposure", "//end")
+
+    assert starts.height == ends.height == len(DRUGS)
+    assert starts["route"].to_list() == [ROUTE, "route_source_value//PO", None]
+    assert ends["route"].null_count() == ends.height
+    for col in ("refills", "days_supply"):
+        assert starts[col].null_count() == starts.height, col
+    assert ends["text_value"].null_count() == ends.height
+    assert dataset["omop_meds"].get("drug_exposure_details") is False
+
+
+def test_drug_details_on_start_and_stop_reason_on_end(runs):
+    events, dataset = runs["details"]
+    starts = _table(events, "drug_exposure", "//start")
+    ends = _table(events, "drug_exposure", "//end")
+
+    assert starts["refills"].to_list() == [2, None, None]
+    assert starts["days_supply"].to_list() == [30, 7, None]
+    assert (events.schema["refills"], events.schema["days_supply"]) == (
+        pl.Int64,
+        pl.Int64,
+    )
+    # Known only when the drug is stopped: never on the start event.
+    assert ends["text_value"].to_list() == ["Adverse reaction", None, None]
+    assert starts["text_value"].null_count() == starts.height
+    assert (
+        ends["refills"].null_count() == ends["days_supply"].null_count() == ends.height
+    )
+    assert dataset["omop_meds"]["drug_exposure_details"] is True
+    # Everything else is the same as without the details.
+    default = runs["default"][0]
+    drop = ["refills", "days_supply", "text_value"]
+    assert events.drop(drop).sort(pl.all()).equals(default.drop(drop).sort(pl.all()))
