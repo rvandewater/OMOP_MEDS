@@ -1,6 +1,8 @@
-/* Material colours every Mermaid label with one colour, light on the dark (slate) scheme, which overrides the
-   text colour a diagram's classDef gives its nodes (the README's diagrams: dark text on light fills). With
-   currentColor, a node label keeps its classDef colour and any other label (subgraph titles) the page's. */
+/* The README's timeline (a Mermaid gantt) brings its own light colours and white background, so it reads the same
+   on the light and the dark (slate) scheme; on slate it is a white card. Round the card's corners and drop the
+   line-height gap Material leaves below a diagram, which shows as a dark strip under the card. */
 .md-typeset .mermaid {
-  --md-mermaid-label-fg-color: currentColor;
+  border-radius: 0.2rem;
+  line-height: 0;
+  overflow: hidden;
 }

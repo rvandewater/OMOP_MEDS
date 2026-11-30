@@ -81,162 +81,123 @@ By default only `data/` and `metadata/` are kept. See
 
 ## From OMOP tables to one timeline per subject
 
-Every table of OMOP CDM 5.4 and where it ends up: the clinical tables become the events of one timeline per person
-(`person_id`) in `data/`, the vocabulary describes their codes in `metadata/codes.parquet`, and the dataset
-metadata is recorded in `metadata/dataset.json`.
+Every clinical OMOP table becomes events on one time-sorted timeline per person (`person_id`) in `data/`. A made-up
+subject with an emergency admission and a follow-up visit, one lane per table:
 
 ```mermaid
-flowchart LR
-  %% Every OMOP CDM 5.4 table, and where OMOP_MEDS puts it in the MEDS dataset.
-  %% To edit: each table is one node line, id["label"]:::class, in the subgraph of its group.
-  %%   - To regroup a table, move its line to another subgraph and change its :::class.
-  %%   - The labels on the arrows into the MEDS dataset give the codes of each group.
-  %%   - The colours are the classDef lines at the end, one class per group.
+---
+config:
+  # Fixed light colours on a white background, so the chart reads the same in light and dark mode.
+  theme: base
+  themeVariables:
+    fontSize: 13px
+    sectionBkgColor: "#a5b4fc"
+    altSectionBkgColor: "#e2e8f0"
+    taskBkgColor: "#bfdbfe"
+    taskBorderColor: "#1d4ed8"
+    taskTextColor: "#111827"
+    taskTextOutsideColor: "#111827"
+    taskTextDarkColor: "#111827"
+    activeTaskBkgColor: "#bbf7d0"
+    activeTaskBorderColor: "#15803d"
+    doneTaskBkgColor: "#e5e7eb"
+    doneTaskBorderColor: "#6b7280"
+    critBkgColor: "#fecdd3"
+    critBorderColor: "#be123c"
+    titleColor: "#111827"
+    gridColor: "#cbd5e1"
+    textColor: "#4b5563"
+  # themeCSS paints the white background (the time axis line, filled and widened) and light day lines.
+  themeCSS: "g.grid path.domain { fill: #fff; stroke: #fff; stroke-width: 1600px; stroke-linecap: square; } g.grid .tick line { stroke: #cbd5e1; }"
+  gantt:
+    useWidth: 760
+    leftPadding: 160
+    barHeight: 20
+    barGap: 6
+    fontSize: 12
+    sectionFontSize: 13
+    numberSectionStyles: 2
+---
+gantt
+  %% One made-up subject on its MEDS timeline. A row is one event (diamond) or a //start and //end pair (bar).
+  %% Add an event:  label : [tag,] id, start, end   in the section of its table, e.g.
+  %%   LOINC//718-7 · 7.9 g/dL : milestone, m3, 2023-03-03 07:00:00, 0m
+  %%   RxNorm//197361          : d2, 2023-03-03 08:00:00, 2023-03-04 08:00:00
+  %% Tags colour a row: active (green) = visits and periods, done (grey) = eras, crit (red) = birth and death.
+  %% Add a lane: a "section <table>" line with its events below it.
+  %% Labels cannot contain ":", ";" or "#"; write a colon as #58; (e.g. 23#58;59#58;59).
+  dateFormat YYYY-MM-DD HH:mm:ss
+  axisFormat %a %d %b
+  tickInterval 1day
+  todayMarker off
 
-  subgraph PERSON["The person"]
-    direction TB
-    person["<b>person</b><br/>MEDS_BIRTH<br/>GENDER//, RACE//,<br/>ETHNICITY// (no time)"]:::person
-    death["<b>death</b><br/>MEDS_DEATH"]:::person
-  end
-
-  subgraph CONTEXT["Health-system context"]
-    direction TB
-    visit_occurrence["<b>visit_occurrence</b><br/>Visit//IP//start<br/>Visit//IP//end"]:::context
-    visit_detail["<b>visit_detail</b><br/>VISIT_DETAIL//…//start<br/>VISIT_DETAIL//…//end"]:::context
-    care_site["<b>care_site</b><br/>care_site_name"]:::context
-    provider["<b>provider</b><br/>VISIT_SPECIALTY//…"]:::context
-    care_site & provider -.-> visit_occurrence & visit_detail
-  end
-
-  subgraph INTERVALS["Clinical events with an end"]
-    direction TB
-    condition_occurrence["<b>condition_occurrence</b>"]:::event
-    drug_exposure["<b>drug_exposure</b>"]:::event
-    device_exposure["<b>device_exposure</b>"]:::event
-  end
-
-  subgraph POINTS["Clinical events at one time"]
-    direction TB
-    measurement["<b>measurement</b><br/>value · unit"]:::event
-    observation["<b>observation</b><br/>value · unit · text"]:::event
-    procedure_occurrence["<b>procedure_occurrence</b>"]:::event
-    specimen["<b>specimen</b><br/>quantity · unit"]:::event
-    note["<b>note</b><br/>title · leakage-safe time"]:::event
-  end
-
-  subgraph DERIVED["Spans and eras"]
-    direction TB
-    observation_period["<b>observation_period</b><br/>vocab//code//start<br/>vocab//code//end"]:::derived
-    condition_era["<b>condition_era</b><br/>CONDITION_ERA//…//start<br/>CONDITION_ERA//…//end"]:::derived
-    drug_era["<b>drug_era</b><br/>DRUG_ERA//…//start<br/>DRUG_ERA//…//end"]:::derived
-    dose_era["<b>dose_era</b><br/>DOSE_ERA//…//start<br/>DOSE_ERA//…//end"]:::derived
-  end
-
-  subgraph VOCAB["Vocabulary"]
-    direction TB
-    concept["<b>concept</b><br/>every code, its description,<br/>domain and class"]:::vocab
-    concept_relationship["<b>concept_relationship</b><br/>parent codes (Maps to)"]:::vocab
-  end
-
-  subgraph META["Dataset metadata"]
-    direction TB
-    cdm_source["<b>cdm_source</b><br/>source and CDM release"]:::meta
-    metadata["<b>metadata</b><br/>site notes"]:::meta
-    vocabulary["<b>vocabulary</b><br/>vocabulary version<br/>(if not in cdm_source)"]:::meta
-  end
-
-  subgraph SKIPPED["Not converted"]
-    direction TB
-    cost["cost<br/><i>billing</i>"]:::skipped
-    payer_plan_period["payer_plan_period<br/><i>insurance</i>"]:::skipped
-    location["location<br/><i>address</i>"]:::skipped
-    fact_relationship["fact_relationship<br/><i>links</i>"]:::skipped
-    note_nlp["note_nlp<br/><i>NLP</i>"]:::skipped
-    episode["episode<br/><i>oncology</i>"]:::skipped
-    episode_event["episode_event<br/><i>oncology</i>"]:::skipped
-    cohort["cohort<br/><i>analyses</i>"]:::skipped
-    cohort_definition["cohort_definition<br/><i>analyses</i>"]:::skipped
-    source_to_concept_map["source_to_concept_map<br/><i>ETL</i>"]:::skipped
-    concept_ancestor["concept_ancestor<br/><i>suMEDS</i>"]:::skipped
-    concept_synonym["concept_synonym<br/><i>synonyms</i>"]:::skipped
-    domain["domain<br/><i>lookup</i>"]:::skipped
-    concept_class["concept_class<br/><i>lookup</i>"]:::skipped
-    relationship["relationship<br/><i>lookup</i>"]:::skipped
-    drug_strength["drug_strength<br/><i>dosing</i>"]:::skipped
-    %% Invisible links (~~~) only lay these tables out in a grid.
-    cost ~~~ payer_plan_period ~~~ location ~~~ fact_relationship
-    note_nlp ~~~ episode ~~~ episode_event ~~~ cohort
-    cohort_definition ~~~ source_to_concept_map ~~~ concept_ancestor ~~~ concept_synonym
-    domain ~~~ concept_class ~~~ relationship ~~~ drug_strength
-  end
-
-  subgraph MEDS["MEDS dataset"]
-    direction TB
-    timeline[("<b>One timeline per subject</b><br/>data/*.parquet<br/>subject_id · time · code<br/>numeric_value · text_value")]:::output
-    codes_parquet["<b>metadata/codes.parquet</b><br/>one row per code"]:::output
-    dataset_json["<b>metadata/dataset.json</b><br/>provenance"]:::output
-  end
-
-  %% Each group flows into the MEDS file it ends up in; the label is the codes it gives.
-  PERSON -- "birth, death, static codes" --> timeline
-  CONTEXT -- "visits and their segments" --> timeline
-  INTERVALS -- "vocab//code//start, //end" --> timeline
-  POINTS -- "vocab//code" --> timeline
-  DERIVED -- "//start, //end" --> timeline
-  VOCAB --> codes_parquet
-  META --> dataset_json
-  %% Not converted: an invisible link keeps the group below the others.
-  SKIPPED ~~~ dataset_json
-
-  classDef person fill:#fde2e4,stroke:#c9184a,color:#1f2937
-  classDef context fill:#dcfce7,stroke:#15803d,color:#1f2937
-  classDef event fill:#dbeafe,stroke:#1d4ed8,color:#1f2937
-  classDef derived fill:#ede9fe,stroke:#6d28d9,color:#1f2937
-  classDef vocab fill:#fef3c7,stroke:#b45309,color:#1f2937
-  classDef meta fill:#ccfbf1,stroke:#0f766e,color:#1f2937
-  classDef output fill:#312e81,stroke:#1e1b4b,color:#ffffff
-  classDef group fill:none,stroke:#94a3b8
-  class PERSON,CONTEXT,INTERVALS,POINTS,DERIVED,VOCAB,META,SKIPPED,MEDS group
-  classDef skipped fill:none,stroke:#9ca3af,color:#6b7280,stroke-dasharray:4 3
+  section person
+    MEDS_BIRTH ◀ 1958-04-12, off the chart                 : crit, milestone, birth, 2023-03-02 00:00:00, 0m
+  section visit_occurrence
+    Visit//ERIP · ER, then inpatient                       : active, v1, 2023-03-02 08:10:00, 2023-03-06 14:30:00
+    Visit//OP · date only, 00#58;00 to 23#58;59#58;59      : active, v2, 2023-03-07 00:00:00, 2023-03-07 23:59:59
+  section visit_detail
+    VISIT_DETAIL//Visit//ER                                : active, vd1, 2023-03-02 08:10:00, 2023-03-02 13:00:00
+    VISIT_DETAIL//Visit//OMOP4822460 · ICU                 : active, vd2, 2023-03-02 13:00:00, 2023-03-04 10:00:00
+    VISIT_DETAIL//Visit//IP · ward                         : active, vd3, 2023-03-04 10:00:00, 2023-03-06 14:30:00
+  section condition_occurrence
+    SNOMED//233604007 · at 23#58;59#58;59                  : c1, 2023-03-02 23:59:59, 2023-03-06 23:59:59
+  section procedure_occurrence
+    SNOMED//399208008                                      : milestone, p1, 2023-03-02 09:30:00, 0m
+  section measurement
+    LOINC//1988-5 · 08#58;45, 182 mg/L                     : milestone, m1, 2023-03-02 08:45:00, 0m
+    LOINC//1988-5 · 40 mg/L                                : milestone, m2, 2023-03-05 06:00:00, 0m
+  section drug_exposure
+    RxNorm//1665021                                        : d1, 2023-03-02 10:15:00, 2023-03-05 10:15:00
+  section device_exposure
+    HCPCS//A4615                                           : dv1, 2023-03-02 13:00:00, 2023-03-04 10:00:00
+  section observation
+    LOINC//72166-2 · Never smoker                          : milestone, o1, 2023-03-02 09:00:00, 0m
+  section specimen
+    SNOMED//119297000                                      : milestone, s1, 2023-03-02 08:40:00, 0m
+  section note
+    LOINC//18842-5 · at its last edit                      : milestone, n1, 2023-03-06 18:20:00, 0m
+  section condition_era, drug_era
+    CONDITION_ERA//SNOMED//233604007                       : done, ce1, 2023-03-02 23:59:59, 2023-03-06 23:59:59
+    DRUG_ERA//RxNorm//2193                                 : done, de1, 2023-03-02 23:59:59, 2023-03-05 23:59:59
+  section observation_period
+    Type Concept//OMOP4976890                              : active, op1, 2023-03-02 00:00:00, 2023-03-08 23:59:59
+  section death
+    MEDS_DEATH · date only                                 : crit, milestone, death, 2023-03-08 23:59:59, 0m
 ```
 
-The diagram shows OMOP CDM 5.4 in this version of OMOP_MEDS. Details:
-[which tables are converted](https://rvandewater.github.io/OMOP_MEDS/convert/vocabulary/) and
-[how codes are built](https://rvandewater.github.io/OMOP_MEDS/reference/codes/).
+A diamond is one event. A bar is two: `<code>//start` at its left end and `<code>//end` at its right end (e.g.
+`Visit//ERIP//start`, `Visit//ERIP//end`). `<vocab>//<code>` is the `vocabulary_id` and `concept_code` of the row's
+concept. Every event also has `table_name`.
 
-One subject's events in time order, in a made-up example:
+| OMOP table                              | MEDS code                                                                            | Time; if only a date is known                                 | Other columns                                                                                           |
+| --------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `person`                                | `MEDS_BIRTH`; `GENDER//Female`, `RACE//<concept_id>`, `ETHNICITY//<concept_id>`      | birth: its datetime, else 00:00; the others: none (static)    |                                                                                                         |
+| `death`                                 | `MEDS_DEATH`                                                                         | datetime, else 23:59:59                                       |                                                                                                         |
+| `visit_occurrence`                      | `Visit//<code>//start`, `//end`; `VISIT_SPECIALTY//<specialty>`                      | start: datetime, else **00:00**; end: datetime, else 23:59:59 | `visit_occurrence_id`; on the start: `text_value` = care site name, `visit_specialty`                   |
+| `visit_detail`                          | `VISIT_DETAIL//Visit//<code>//start`, `//end`; `VISIT_DETAIL_SPECIALTY//<specialty>` | as `visit_occurrence`                                         | as `visit_occurrence`                                                                                   |
+| `condition_occurrence`                  | `<vocab>//<code>//start`, `//end`                                                    | datetime, else 23:59:59                                       | `visit_occurrence_id`                                                                                   |
+| `procedure_occurrence`                  | `<vocab>//<code>`                                                                    | datetime, else 23:59:59                                       | `numeric_value` = quantity, `visit_occurrence_id`                                                       |
+| `measurement`                           | `<vocab>//<code>`                                                                    | datetime, else 23:59:59                                       | `numeric_value`, `unit`, `text_value` = value concept name, `visit_occurrence_id`                       |
+| `drug_exposure`                         | `<vocab>//<code>//start`, `//end`                                                    | datetime, else 23:59:59                                       | `numeric_value` = quantity (start), `visit_occurrence_id`                                               |
+| `device_exposure`                       | `<vocab>//<code>//start`, `//end`                                                    | datetime, else 23:59:59                                       | `numeric_value` = quantity, `visit_occurrence_id`                                                       |
+| `observation`                           | `<vocab>//<code>`                                                                    | datetime, else 23:59:59                                       | `numeric_value`, `unit`, `text_value` = value as string, else value concept name, `visit_occurrence_id` |
+| `specimen`                              | `<vocab>//<code>`                                                                    | datetime, else 23:59:59                                       | `numeric_value` = quantity, `unit`                                                                      |
+| `note`                                  | `<vocab>//<code>` of its note class, else its note type                              | `note_datetime`, or its last edit if later; else 23:59:59     | `text_value` = title, `visit_occurrence_id`, `link_id` = `note_id`                                      |
+| `condition_era`, `drug_era`, `dose_era` | `CONDITION_ERA//<vocab>//<code>//start`, `//end`; `DRUG_ERA//…`, `DOSE_ERA//…`       | dates only: 23:59:59                                          | `numeric_value` = count of occurrences, of exposures, or the dose (`dose_era`: also `unit`)             |
+| `observation_period`                    | `<vocab>//<code>//start`, `//end` of its period type                                 | dates only: start **00:00**, end 23:59:59                     |                                                                                                         |
 
-```mermaid
-flowchart LR
-  %% A made-up subject: how the tables above meet in one MEDS timeline, oldest first.
-  %% Each subgraph is one time; its events are chained with invisible links (~~~) to stack them.
-  %% The classes are those of the table diagram: colour an event by the group of its table.
-  subgraph T0["no time (static)"]
-    direction TB
-    gender["GENDER//Female"]:::person ~~~ race["RACE//8527"]:::person
-  end
-  subgraph T1["1958-04-12"]
-    birth["MEDS_BIRTH"]:::person
-  end
-  subgraph T2["2023-03-02"]
-    direction TB
-    visit_start["Visit//IP//start"]:::context ~~~ diagnosis["SNOMED//44054006//start"]:::event ~~~ lab["LOINC//718-7<br/>numeric_value 13.2"]:::event ~~~ drug_start["RxNorm//6809//start"]:::event
-  end
-  subgraph T3["2023-03-06"]
-    direction TB
-    drug_end["RxNorm//6809//end"]:::event ~~~ visit_end["Visit//IP//end"]:::context
-  end
-  subgraph T4["2025-08-19"]
-    death["MEDS_DEATH"]:::person
-  end
-  T0 --> T1 --> T2 --> T3 --> T4
+- **Vocabulary**: `concept` and `concept_relationship` describe the codes in `metadata/codes.parquet` (description,
+    "Maps to" parent codes, domain and concept class).
+- **Dataset metadata**: `cdm_source` and `metadata` (and `vocabulary` for its version) are recorded in
+    `metadata/dataset.json`.
+- **Not converted**: `cost`, `payer_plan_period`, `location`, `fact_relationship`, `note_nlp`, `episode`,
+    `episode_event`, `cohort`, `cohort_definition`, `attribute_definition`, `source_to_concept_map` and the other
+    vocabulary tables. `care_site` and `provider` only add the care site name and specialty to visits.
 
-  classDef person fill:#fde2e4,stroke:#c9184a,color:#1f2937
-  classDef context fill:#dcfce7,stroke:#15803d,color:#1f2937
-  classDef event fill:#dbeafe,stroke:#1d4ed8,color:#1f2937
-  classDef time fill:none,stroke:#94a3b8
-  class T0,T1,T2,T3,T4 time
-```
+Details: [how codes are built](https://rvandewater.github.io/OMOP_MEDS/reference/codes/),
+[time handling](https://rvandewater.github.io/OMOP_MEDS/reference/time-handling/) and
+[which tables are converted](https://rvandewater.github.io/OMOP_MEDS/convert/vocabulary/).
 
 ## Where to go next
 
