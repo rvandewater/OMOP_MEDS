@@ -26,20 +26,21 @@ input leaves empty gives a null.
 
 ## Drug exposures
 
-| Output                | Event     | From                                          | Default |
-| --------------------- | --------- | --------------------------------------------- | ------- |
-| `route` (string)      | `//start` | `route_concept_id`, else `route_source_value` | on      |
-| `refills` (int64)     | `//start` | `refills`                                     | off     |
-| `days_supply` (int64) | `//start` | `days_supply`                                 | off     |
-| `text_value`          | `//end`   | `stop_reason`                                 | off     |
+| Output                | Event     | From                                          |
+| --------------------- | --------- | --------------------------------------------- |
+| `route` (string)      | `//start` | `route_concept_id`, else `route_source_value` |
+| `refills` (int64)     | `//start` | `refills`                                     |
+| `days_supply` (int64) | `//start` | `days_supply`                                 |
+| `text_value`          | `//end`   | `stop_reason`                                 |
 
 - **Route** is the route concept as `<vocabulary_id>//<concept_code>` (e.g. `SNOMED//26643006`, oral), or, without
     one, `route_source_value//<text>`, the form of the [provider specialty](visits.md#provider-specialty) (a
     [`code` lookup](../reference/options.md#pre-meds-table-configs)). IV and oral
     forms of a drug often map to the same ingredient concept; the route tells them apart.
-- **`drug_exposure_details`** (off by default) keeps `refills`, `days_supply` and `stop_reason`, which are mostly empty
-    in real exports. Turn it on with `"overrides=['++stage_cfg.drug_exposure_details=true']"`; it is recorded in
-    `metadata/dataset.json` (`omop_meds.drug_exposure_details`). Off, the three are null.
+- **Refills, days supply and stop reason** are always extracted. Many exports leave them empty, and an export without
+    the columns gets them as typed nulls, so they are null there. A site that does not want them, e.g. the free-text
+    `stop_reason`, drops them from the `drug_exposure` events of its own spec; see
+    [Change an event](../tutorials/custom-config.md#change-an-event).
 
 ## Temporal leakage
 

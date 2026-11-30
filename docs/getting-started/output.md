@@ -31,8 +31,8 @@ events.group_by("table_name").len().collect()
 | `range_low`           | float32  | a measurement's reference range, low end                                                                                                                                                            |
 | `range_high`          | float32  | a measurement's reference range, high end                                                                                                                                                           |
 | `route`               | string   | a drug exposure's route (start event); see [drug details](../convert/values.md#drug-exposures)                                                                                                      |
-| `refills`             | int64    | a drug exposure's refills (start event), with `drug_exposure_details`                                                                                                                               |
-| `days_supply`         | int64    | a drug exposure's days supply (start event), with `drug_exposure_details`                                                                                                                           |
+| `refills`             | int64    | a drug exposure's refills (start event)                                                                                                                                                             |
+| `days_supply`         | int64    | a drug exposure's days supply (start event)                                                                                                                                                         |
 | `table_name`          | string   | the OMOP table the event comes from (`person_death` for birth, death and gender)                                                                                                                    |
 | `source_block`        | string   | the event-config block that made the event, e.g. `observation/observation`                                                                                                                          |
 

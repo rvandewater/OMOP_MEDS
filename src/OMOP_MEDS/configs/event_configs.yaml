@@ -143,8 +143,8 @@ observation_period:
 
 # `route` is the route concept (vocabulary_id//concept_code), else `route_source_value//<text>`. It, `refills` and
 # `days_supply` are known when the drug is ordered or dispensed, so they are on the start event; why a drug was
-# stopped is known only when it is, so `stop_reason` is the text_value of the end event only. `omop_pre_meds` nulls
-# refills, days_supply and stop_reason unless drug_exposure_details is on.
+# stopped is known only when it is, so `stop_reason` is the text_value of the end event only. All are null where the
+# export leaves them empty; a site that does not want them removes them here, in its own copy of this spec.
 drug_exposure:
   drug_exposure:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"

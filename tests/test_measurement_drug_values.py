@@ -1,7 +1,5 @@
-"""Lab text results, reference ranges and operators, and drug routes and (behind `drug_exposure_details`)
-refills, days supply and stop reasons."""
+"""Lab text results, reference ranges and operators, and drug routes, refills, days supply and stop reasons."""
 
-import json
 from pathlib import Path
 
 import polars as pl
@@ -105,28 +103,18 @@ def _stage(raw: Path) -> None:
 
 
 @pytest.fixture(scope="module")
-def runs(tmp_path_factory):
+def events(tmp_path_factory) -> pl.DataFrame:
     tmp = tmp_path_factory.mktemp("values")
     _stage(tmp / "raw")
-    env = {"OMOP_VERSION": "5.4"}
-    run_omop(tmp / "default", tmp / "raw", "skip_stages=[sumeds_enrich]", env=env)
     run_omop(
-        tmp / "details",
+        tmp / "out",
         tmp / "raw",
         "skip_stages=[sumeds_enrich]",
-        "overrides=['++stage_cfg.drug_exposure_details=true']",
-        env=env,
+        env={"OMOP_VERSION": "5.4"},
     )
-    return {
-        run: (
-            pl.concat(
-                pl.read_parquet(fp)
-                for fp in sorted((tmp / run / "data").rglob("*.parquet"))
-            ),
-            json.loads((tmp / run / "metadata" / "dataset.json").read_text()),
-        )
-        for run in ("default", "details")
-    }
+    return pl.concat(
+        pl.read_parquet(fp) for fp in sorted((tmp / "out" / "data").rglob("*.parquet"))
+    )
 
 
 def _table(events: pl.DataFrame, table: str, suffix: str = "") -> pl.DataFrame:
@@ -135,8 +123,7 @@ def _table(events: pl.DataFrame, table: str, suffix: str = "") -> pl.DataFrame:
     ).sort("time")
 
 
-def test_measurement_text_results_ranges_and_operators(runs):
-    events, _ = runs["default"]
+def test_measurement_text_results_ranges_and_operators(events):
     m = _table(events, "measurement")
 
     assert m.height == len(MEASUREMENTS)
@@ -168,25 +155,12 @@ def test_measurement_text_results_ranges_and_operators(runs):
         assert others[col].null_count() == others.height, col
 
 
-def test_drug_route_on_the_start_event_and_details_off_by_default(runs):
-    events, dataset = runs["default"]
+def test_drug_details_on_start_and_stop_reason_on_end(events):
     starts = _table(events, "drug_exposure", "//start")
     ends = _table(events, "drug_exposure", "//end")
 
     assert starts.height == ends.height == len(DRUGS)
     assert starts["route"].to_list() == [ROUTE, "route_source_value//PO", None]
-    assert ends["route"].null_count() == ends.height
-    for col in ("refills", "days_supply"):
-        assert starts[col].null_count() == starts.height, col
-    assert ends["text_value"].null_count() == ends.height
-    assert dataset["omop_meds"].get("drug_exposure_details") is False
-
-
-def test_drug_details_on_start_and_stop_reason_on_end(runs):
-    events, dataset = runs["details"]
-    starts = _table(events, "drug_exposure", "//start")
-    ends = _table(events, "drug_exposure", "//end")
-
     assert starts["refills"].to_list() == [2, None, None]
     assert starts["days_supply"].to_list() == [30, 7, None]
     assert (events.schema["refills"], events.schema["days_supply"]) == (
@@ -196,11 +170,5 @@ def test_drug_details_on_start_and_stop_reason_on_end(runs):
     # Known only when the drug is stopped: never on the start event.
     assert ends["text_value"].to_list() == ["Adverse reaction", None, None]
     assert starts["text_value"].null_count() == starts.height
-    assert (
-        ends["refills"].null_count() == ends["days_supply"].null_count() == ends.height
-    )
-    assert dataset["omop_meds"]["drug_exposure_details"] is True
-    # Everything else is the same as without the details.
-    default = runs["default"][0]
-    drop = ["refills", "days_supply", "text_value"]
-    assert events.drop(drop).sort(pl.all()).equals(default.drop(drop).sort(pl.all()))
+    for col in ("route", "refills", "days_supply"):
+        assert ends[col].null_count() == ends.height, col
