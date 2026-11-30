@@ -262,3 +262,46 @@ visit_detail:
     time: $visit_detail_end_datetime ?? ($visit_detail_end_date @ 11:59:59 p.m.)
     visit_occurrence_id: $visit_occurrence_id
     table_name: $table_name
+
+# The tables below are converted only when their omop_pre_meds option is on (payer_plan_period, note_nlp, episode;
+# all off by default). A table that is off is written without rows and gives no events.
+#
+# Health plan enrolment. A payer without a concept falls back to its source value, as `PAYER//payer_source_value//<text>`.
+# Enrolment can be recorded retroactively (backdated eligibility), so a period may enter the data after its start
+# date; both ends are timed at the end of their date.
+payer_plan_period:
+  payer:
+    code: f"PAYER//{$preferred_vocabulary_name}//{$preferred_concept_name}//start" ?? f"PAYER//payer_source_value//{$payer_source_value}//start" ?? 'PAYER//UNK//start'
+    time: ($payer_plan_period_start_date @ 11:59:59 p.m.)
+    table_name: $table_name
+  payer_end:
+    code: f"PAYER//{$preferred_vocabulary_name}//{$preferred_concept_name}//end" ?? f"PAYER//payer_source_value//{$payer_source_value}//end" ?? 'PAYER//UNK//end'
+    time: ($payer_plan_period_end_date @ 11:59:59 p.m.)
+    table_name: $table_name
+
+# Concepts an NLP system extracted from a note, at the note's own time (`preferred_time`, with its last-edit
+# protection), never at nlp_date, when the NLP ran. Terms that do not exist (term_exists = 'N': negated,
+# hypothetical, about someone else) are dropped in pre-MEDS. The NOTE_NLP prefix keeps them apart from coded events.
+note_nlp:
+  note_nlp:
+    code: f"NOTE_NLP//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}"
+    time: $preferred_time
+    visit_occurrence_id: $visit_occurrence_id
+    table_name: $table_name
+    link_id: $note_id
+
+# Disease and treatment episodes (oncology, CDM 5.4+): what the episode is (episode_concept_id, e.g. a treatment
+# regimen or disease progression), with its object (the regimen or the condition) as `episode_object`. Episodes are
+# abstracted after the fact, so their boundaries, numbers and existence can depend on later data.
+episode:
+  episode:
+    code: f"EPISODE//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
+    time: $episode_start_datetime ?? ($episode_start_date @ 11:59:59 p.m.)
+    numeric_value: $episode_number
+    episode_object: $episode_object_code
+    table_name: $table_name
+  episode_end:
+    code: f"EPISODE//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
+    time: $episode_end_datetime ?? ($episode_end_date @ 11:59:59 p.m.)
+    episode_object: $episode_object_code
+    table_name: $table_name

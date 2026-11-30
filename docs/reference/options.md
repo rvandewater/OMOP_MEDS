@@ -34,21 +34,25 @@ stops the stage with `Unknown pre-MEDS option(s)`.
 | `limit_subjects`           | `0`       | convert only the first N persons (0: all), for debugging                                                                                                                                                                                                                    |
 | `pre_meds_config`          | `null`    | a site pre-MEDS config (a YAML path) layered over the packaged one: each table block or shared setting it has replaces the packaged one. New in 0.7.0. See [Change the pre-MEDS table configs](../tutorials/custom-config.md#change-the-pre-meds-table-configs)             |
 | `tables_to_ignore`         | see below | CDM tables that are present but not converted, without a warning. Setting it replaces the list. It does not drop tables that are converted                                                                                                                                  |
+| `payer_plan_period`        | `false`   | convert health plan enrolment periods: `PAYER//...//start` and `...//end` events. Enrolment can be recorded retroactively. See [Payer periods](../convert/optional-tables.md#payer_plan_period-health-plan-enrolment)                                                       |
+| `note_nlp`                 | `false`   | convert NLP-extracted note terms: `NOTE_NLP//...` events at their note's leakage-safe time, never `nlp_date`; terms with `term_exists = 'N'` are dropped. See [NLP terms](../convert/optional-tables.md#note_nlp-concepts-extracted-from-notes)                             |
+| `episode`                  | `false`   | convert oncology episodes (CDM 5.4+): `EPISODE//...//start` and `...//end` events with an `episode_object` column. Abstracted after the fact. See [Episodes](../convert/optional-tables.md#episode-oncology-episodes-cdm-54)                                                |
 
-The default `tables_to_ignore`: `note_nlp`, `fact_relationship`, `location`, `care_site`, `provider`,
-`payer_plan_period`, `cost`, `metadata`, `cdm_source`, `concept_class`, `cohort_definition`, `attribute_definition`,
-`vocabulary`, `concept_ancestor`, `concept_relationship`, `pack_content`, `concept_metadata`,
-`concept_relationship_metadata`.
+The default `tables_to_ignore`: `fact_relationship`, `location`, `care_site`, `provider`, `cost`, `metadata`,
+`cdm_source`, `concept_class`, `cohort_definition`, `attribute_definition`, `vocabulary`, `concept_ancestor`,
+`concept_relationship`, `pack_content`, `concept_metadata`, `concept_relationship_metadata`. `payer_plan_period`,
+`note_nlp` and `episode` are converted only with their option on; a present one that is off is logged, and listed in
+`dataset.json` as not converted.
 
 Batching options, for very large tables (see [Large datasets](../convert/large-datasets.md#batching-large-tables)):
 
-| Option                            | Default                            | Meaning                                        |
-| --------------------------------- | ---------------------------------- | ---------------------------------------------- |
-| `pre_meds_chunked_tables`         | `[measurement, observation, note]` | tables eligible for batched processing         |
-| `pre_meds_batching_row_threshold` | `10000000`                         | row count above which a table is batched       |
-| `pre_meds_batch_mode`             | `auto`                             | `auto`, `per_shard`, `by_shards`, or `by_rows` |
-| `pre_meds_batch_size_shards`      | `1`                                | shards per batch in `by_shards` mode           |
-| `pre_meds_batch_input_rows`       | `10000000`                         | max rows per batch in `by_rows` mode           |
+| Option                            | Default                                      | Meaning                                        |
+| --------------------------------- | -------------------------------------------- | ---------------------------------------------- |
+| `pre_meds_chunked_tables`         | `[measurement, observation, note, note_nlp]` | tables eligible for batched processing         |
+| `pre_meds_batching_row_threshold` | `10000000`                                   | row count above which a table is batched       |
+| `pre_meds_batch_mode`             | `auto`                                       | `auto`, `per_shard`, `by_shards`, or `by_rows` |
+| `pre_meds_batch_size_shards`      | `1`                                          | shards per batch in `by_shards` mode           |
+| `pre_meds_batch_input_rows`       | `10000000`                                   | max rows per batch in `by_rows` mode           |
 
 ## `omop_codes_metadata`
 
@@ -86,13 +90,13 @@ See the [MEDS-Extract documentation](https://meds-extract.readthedocs.io/en/late
 `configs/pre_MEDS/omop_<version>.yaml` has one block per OMOP table, with these keys
 (`OMOP_MEDS.omop_versions.TABLE_BLOCK_KEYS`; any other key fails loudly):
 
-| Key                   | Meaning                                                                                                                                                                                   |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `reference_cols`      | concept ID columns joined to the `concept` table to build the event code. List the mapped `*_concept_id` before its `*_source_concept_id`: the first is preferred, unless `prefer_source` |
-| `output_data_cols`    | columns kept in the pre-MEDS output. A listed column missing from the input is left out, with a warning (below), so use the CDM field names                                               |
-| `concept_cols`        | columns kept from the concept join                                                                                                                                                        |
-| `concept_lookup_cols` | `<x>_concept_id: concept_code \| concept_name`; adds that field of the concept as `<x>_concept_code` or `<x>_concept_name` (null for concept 0 or a concept missing from the vocabulary)  |
-| `datetime_resolver`   | builds `preferred_time` from a primary and an optional later (last-edit) timestamp; see [Notes](../convert/notes.md#leakage-safe-note-times)                                              |
+| Key                   | Meaning                                                                                                                                                                                                                                              |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `reference_cols`      | concept ID columns joined to the `concept` table to build the event code. List the mapped `*_concept_id` before its `*_source_concept_id`: the first is preferred, unless `prefer_source`                                                            |
+| `output_data_cols`    | columns kept in the pre-MEDS output. A listed column missing from the input is left out, with a warning (below), so use the CDM field names                                                                                                          |
+| `concept_cols`        | columns kept from the concept join                                                                                                                                                                                                                   |
+| `concept_lookup_cols` | `<x>_concept_id: concept_code \| concept_name \| code`; adds that field of the concept as `<x>_concept_code` or `<x>_concept_name`, or its `vocabulary_id//concept_code` as `<x>_code` (null for concept 0 or a concept missing from the vocabulary) |
+| `datetime_resolver`   | builds `preferred_time` from a primary and an optional later (last-edit) timestamp; see [Notes](../convert/notes.md#leakage-safe-note-times)                                                                                                         |
 
 Before it converts any table, `omop_pre_meds` checks each block against the columns of the input table as read. A
 configured column the input lacks is left out of the pre-MEDS table, with one warning per table that names the table,
@@ -105,7 +109,7 @@ pre-MEDS table. CDM 5.3 column(s) ['unit_source_value']: the export may be of an
 ```
 
 The extension columns that only some exports have (`OMOP_MEDS.omop_versions.EXTENSION_COLUMNS`, such as the notes'
-last-edit times) are left out without a warning. An input table with none of a block's `reference_cols`, or none of its
+last-edit times, and the columns `note_nlp` gets from its parent note) are left out without a warning. An input table with none of a block's `reference_cols`, or none of its
 `datetime_resolver` columns, fails the run instead, as no event of the table would get its concept or its time.
 
 `configs/pre_MEDS/common.yaml` holds the settings shared by every version: `subject_id` (`person_id`),

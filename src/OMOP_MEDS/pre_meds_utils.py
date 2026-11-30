@@ -399,8 +399,8 @@ def join_concept(
         reference_cols: list of all columns that link to the concept_id
         concept_cols: list of all columns that are included in the concept table and
         should be added to the output
-        concept_lookup_cols: `{<x>_concept_id: concept_code | concept_name}`; adds that field of the concept
-            as the column `<x>_concept_code` or `<x>_concept_name` (see `join_concept_lookups`).
+        concept_lookup_cols: `{<x>_concept_id: concept_code | concept_name | code}`; adds that field of the
+            concept as the column `<x>_concept_code`, `<x>_concept_name` or `<x>_code` (see `join_concept_lookups`).
         prefer_source: If True, prefer the source concept over the mapped concept.
     Returns:
         Function that expects the raw data stored in the `table_name` table and the joined output of the
@@ -548,7 +548,8 @@ def concept_lookup_names(lookups: dict[str, str]) -> list[str]:
 def join_concept_lookups(
     df: pl.LazyFrame, concept_df: pl.LazyFrame, lookups: dict[str, str]
 ) -> pl.LazyFrame:
-    """Adds the `concept_code` or `concept_name` of each `*_concept_id` column in `lookups`.
+    """Adds the `concept_code` or `concept_name` of each `*_concept_id` column in `lookups`, or with `code` its
+    `vocabulary_id//concept_code`, the form of the concept part of an event code.
 
     A concept ID that is 0, null or not in `concept_df` gives null, and so does a column missing from `df`, so
     that event configs can fall back to the source value `<x>_source_value`. A single input file need not have
@@ -565,6 +566,9 @@ def join_concept_lookups(
         ([None, None, 'mg/dL', None], 4)
         >>> out["unit_source_value"].dtype, out["unit_source_value"].null_count()
         (String, 4)
+        >>> concept_df = concept_df.with_columns(vocabulary_id=pl.lit("UCUM"))
+        >>> join_concept_lookups(df, concept_df, {"unit_concept_id": "code"}).collect()["unit_code"].to_list()
+        ['UCUM//mg/dL', None, None, None]
     """
     schema = df.collect_schema()
     for (col, field), out in zip(lookups.items(), concept_lookup_names(lookups)):
@@ -573,9 +577,14 @@ def join_concept_lookups(
         if col not in schema:
             df = df.with_columns(pl.lit(None, pl.String).alias(out))
             continue
+        value = (
+            pl.concat_str("vocabulary_id", "concept_code", separator="//")
+            if field == "code"
+            else pl.col(field)
+        )
         right = concept_df.select(
             pl.col("concept_id").cast(pl.Int64).alias("_lookup_id"),
-            pl.col(field).cast(pl.String).alias(out),
+            value.cast(pl.String).alias(out),
         )
         df = (
             df.with_columns(
@@ -650,6 +659,67 @@ def provider_specialty_lookup(
         .sort("provider_id", "visit_specialty_concept_id", nulls_last=True)
         .unique("provider_id", keep="first", maintain_order=True)
         .select("provider_id", *SPECIALTY_COLUMNS)
+    )
+
+
+#: The columns of its parent note's pre-MEDS row that `note_nlp_with_parent_note` gives each `note_nlp` row.
+PARENT_NOTE_COLUMNS = {
+    SUBJECT_ID: pl.Int64,
+    "visit_occurrence_id": pl.Int64,
+    "preferred_time": pl.Datetime("us"),
+}
+
+
+def note_nlp_with_parent_note(
+    note_nlp: pl.LazyFrame, note: pl.LazyFrame | None
+) -> pl.LazyFrame:
+    """The `note_nlp` rows of terms that exist, with their parent note's person, visit and resolved time.
+
+    `note_nlp` has no `person_id` and no time of its own that is safe to use: `nlp_date`/`nlp_datetime` is when the NLP
+    system ran, not when the note's information was known. Each row is joined on `note_id` to the note's pre-MEDS
+    row (`note`, projected to `PARENT_NOTE_COLUMNS`) and gets its `preferred_time`, which honours the note's
+    last edit. A row whose note is not there (another person, or no note table: `note` is None) is dropped.
+    Rows with `term_exists = 'N'` are dropped too: the CDM sets it for negated, hypothetical, conditional or
+    ruled-out terms and terms about someone other than the patient, which must not become positive events.
+
+    Examples:
+        >>> from datetime import datetime
+        >>> note = pl.LazyFrame({
+        ...     "note_id": [10, 11], "person_id": [1, 2], "visit_occurrence_id": [5, None],
+        ...     "preferred_time": [datetime(2020, 1, 1, 8, 5), datetime(2020, 1, 2, 23, 59, 59)],
+        ...     "note_text": ["never read", "never read"],
+        ... })
+        >>> nlp = pl.LazyFrame({
+        ...     "note_id": ["10", "10", "11", "12"], "note_nlp_concept_id": [1, 2, 3, 4],
+        ...     "term_exists": ["Y", " n ", None, "Y"], "nlp_datetime": [datetime(2024, 1, 1)] * 4,
+        ... })
+        >>> out = note_nlp_with_parent_note(nlp, note).sort("note_nlp_concept_id").collect()
+        >>> out.select("note_nlp_concept_id", "person_id", "visit_occurrence_id", "preferred_time").rows()
+        [(1, 1, 5, datetime.datetime(2020, 1, 1, 8, 5)), (3, 2, None, datetime.datetime(2020, 1, 2, 23, 59, 59))]
+        >>> "note_text" in out.columns, note_nlp_with_parent_note(nlp, None).collect().height
+        (False, 0)
+    """
+    schema = note_nlp.collect_schema()
+    if "note_id" not in schema:
+        # No row can be linked to its note; `check_configured_columns` warns of the missing CDM column.
+        note_nlp = note_nlp.with_columns(pl.lit(None, pl.Int64).alias("note_id"))
+    if "term_exists" in schema:
+        term_exists = pl.col("term_exists").cast(pl.String).str.strip_chars()
+        note_nlp = note_nlp.filter(term_exists.str.to_uppercase().ne_missing("N"))
+    if note is None:
+        note = pl.LazyFrame(schema={"note_id": pl.Int64, **PARENT_NOTE_COLUMNS})
+    note_schema = note.collect_schema()
+    parent = note.select(
+        pl.col("note_id").cast(pl.Int64),
+        *[
+            (pl.col(c) if c in note_schema else pl.lit(None)).cast(dtype).alias(c)
+            for c, dtype in PARENT_NOTE_COLUMNS.items()
+        ],
+    )
+    return (
+        note_nlp.drop(*PARENT_NOTE_COLUMNS, strict=False)
+        .with_columns(pl.col("note_id").cast(pl.Int64))
+        .join(parent, on="note_id", how="inner")
     )
 
 

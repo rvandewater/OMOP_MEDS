@@ -7,8 +7,9 @@
 #   output_data_cols: columns kept in the pre-MEDS output. A listed column missing from the input is left out,
 #     with a warning; use the CDM 5.3 field names, which tests/test_omop_versions.py checks.
 #   concept_cols: columns kept from the concept join.
-#   concept_lookup_cols: `<x>_concept_id: concept_code | concept_name`; adds that field of the concept as
-#     `<x>_concept_code` or `<x>_concept_name` (null for concept 0 or a concept missing from the vocabulary).
+#   concept_lookup_cols: `<x>_concept_id: concept_code | concept_name | code`; adds that field of the concept as
+#     `<x>_concept_code` or `<x>_concept_name`, or its `vocabulary_id//concept_code` as `<x>_code` (null for concept 0
+#     or a concept missing from the vocabulary).
 #   datetime_resolver: builds `preferred_time` from a primary and an optional later (last-edit) timestamp.
 # Output data cols should never contain case_id or patient_id.
 person:
@@ -242,28 +243,13 @@ dose_era:
   concept_lookup_cols:
     unit_concept_id: concept_code
   concept_cols: ["vocabulary_id", "concept_code"]
-#note_nlp:
-#    reference_cols: ["note_type_concept_id" ] # TODO check if correct join column
-#    output_data_cols:
-#        [
-#          "note_nlp_id",
-#          "note_id",
-#          "note_date",
-#          "note_datetime",
-#          "note_type_concept_id",
-#          "note_text",
-#          "encoding_concept_id",
-#          "language_concept_id",
-#          "provider_id",
-#          "visit_occurrence_id",
-#          "visit_detail_id",
-#          "note_source_value",
-#          "source_concept_id",
-#          "source_concept_name",
-#          "encoding_source_value",
-#          "language_source_value",
-#        ]
-#    concept_cols: []
+# Concepts an NLP system extracted from notes, converted with note_nlp=true (off by default). Every row is timed at
+# its parent note's preferred_time (joined on note_id with the note's person and visit, before this block applies),
+# never at nlp_date/nlp_datetime, which is when the NLP system ran. Rows with term_exists = 'N' are dropped. snippet,
+# offset and lexical_variant are note text and are never kept.
+note_nlp:
+  reference_cols: ["note_nlp_concept_id", "note_nlp_source_concept_id"]
+  output_data_cols: ["note_id", "visit_occurrence_id", "preferred_time"]
 
 condition_occurrence:
   reference_cols: ["condition_concept_id", "condition_source_concept_id"]
@@ -418,8 +404,18 @@ condition_era:
   concept_cols: ["vocabulary_id", "concept_code"]
 #TODO: how to handle source
 # TODO incorporate provider, cost, concept_relationship, vocabulary, attribute_definition, fact_relationship,
-# TODO: location, cohort_attribute, cdm_source, metadata, payer_plan_period
+# TODO: location, cohort_attribute, cdm_source, metadata
 
+# Health plan enrolment periods, converted with payer_plan_period=true (off by default). Enrolment can be recorded
+# retroactively (e.g. backdated Medicaid eligibility): a period may enter the data only after its start date.
+payer_plan_period:
+  reference_cols: ["payer_concept_id", "payer_source_concept_id"]
+  output_data_cols:
+    [
+      "payer_plan_period_start_date",
+      "payer_plan_period_end_date",
+      "payer_source_value",
+    ]
 #provider:
 #  reference_cols: [ "provider_source_concept_id" ]
 #  output_data_cols: [

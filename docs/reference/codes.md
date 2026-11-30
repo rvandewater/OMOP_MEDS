@@ -54,6 +54,13 @@ expression `^(CONDITION_ERA//)?SNOMED//44054006//start$`. A fallback code keeps 
     exposure, so predicates for diagnoses and drug exposures also counted era starts and ends
     ([#88](https://github.com/rvandewater/OMOP_MEDS/issues/88)). The events are the same; only their codes changed.
 
+## Prefixes of the optional tables: `PAYER//`, `NOTE_NLP//`, `EPISODE//`
+
+[Payer periods, NLP terms and episodes](../convert/optional-tables.md), converted only when their option is on, carry
+their table as a prefix: `PAYER//SOP//1//start`, `NOTE_NLP//SNOMED//25064002`, `EPISODE//Episode//32531//start`. An
+NLP-extracted SNOMED finding therefore never counts as a coded `observation` or diagnosis. A payer period without a
+payer concept falls back to its source value, `PAYER//payer_source_value//<text>//start`.
+
 ## Fallbacks: `OMOP_<table>//` and `UNK`
 
 | Situation                                            | Code                                       | Example                                                                                                   |

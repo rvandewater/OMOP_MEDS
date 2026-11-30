@@ -27,6 +27,7 @@ events.group_by("table_name").len().collect()
 | `visit_occurrence_id` | int64    | the OMOP visit the event belongs to                                                                                                                                                                 |
 | `link_id`             | int64    | the OMOP `note_id` of a note event, to join it back to its text                                                                                                                                     |
 | `visit_specialty`     | string   | the provider specialty of a visit or `visit_detail` start event (of every event of a visit with `visit_specialty_on_all_events`); see [provider specialty](../convert/visits.md#provider-specialty) |
+| `episode_object`      | string   | what an [episode](../convert/optional-tables.md#episode-oncology-episodes-cdm-54) is about, as `vocabulary_id//concept_code`; null without `episode=true`                                           |
 | `table_name`          | string   | the OMOP table the event comes from (`person_death` for birth, death and gender)                                                                                                                    |
 | `source_block`        | string   | the event-config block that made the event, e.g. `observation/observation`                                                                                                                          |
 

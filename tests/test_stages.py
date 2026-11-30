@@ -590,7 +590,7 @@ def test_a_spec_without_notes_that_keeps_link_id_fails_before_extracting(
     # MEDS-Extract used to reject it only in finalize_MEDS_metadata, after the whole extraction.
     spec = OmegaConf.load(str(EVENT_CFG))
     spec.etl.dataset_name = "SITE"
-    del spec.note
+    del spec.note, spec.note_nlp
     OmegaConf.save(spec, tmp_path / "site.yaml")
     out = tmp_path / "out"
 

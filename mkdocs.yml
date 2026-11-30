@@ -23,6 +23,7 @@ nav:
       - Standard or source concepts: convert/concepts.md
       - Date-only and midnight times: convert/times.md
       - Notes and leakage-safe note times: convert/notes.md
+      - Payer periods, NLP terms and episodes: convert/optional-tables.md
       - Visits, visit_detail and care sites: convert/visits.md
       - Large datasets: convert/large-datasets.md
       - Athena fallback and suMEDS enrichment: convert/code-metadata.md

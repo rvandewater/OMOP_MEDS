@@ -27,9 +27,11 @@ from omop_schema.scan import scan_table
 from . import dataset_info, premeds_cfg
 from .omop_versions import (
     EXTENSION_COLUMNS,
+    SUPPORTED_OMOP_VERSIONS,
     configured_columns,
     get_schema_loader,
     load_pre_meds_config,
+    load_pre_meds_tables,
     normalize_omop_version,
     pre_meds_config_path,
 )
@@ -40,6 +42,7 @@ from .pre_meds_utils import (
     set_up_metadata,
     extract_nlp_features,
     build_preferred_event_datetime,
+    note_nlp_with_parent_note,
     null_unknown_midnight,
     provider_specialty_lookup,
     SPECIALTY_COLUMNS,
@@ -66,6 +69,22 @@ DATA_FILE_EXTENSIONS = premeds_cfg.raw_data_extensions
 IGNORE_TABLES = []
 #: The tables pre-MEDS writes besides those of its table preprocessors (`set_up_metadata`).
 METADATA_TABLES = ("person_birth_death", "concept", "concept_relationship", "codes")
+#: Tables converted only when the `omop_pre_meds` option of the same name is on (all off by default). The spec reads
+#: them, so a table that is off, or that the input's CDM version lacks (episode before 5.4), is written without rows.
+OPTIONAL_TABLES = ("payer_plan_period", "note_nlp", "episode")
+
+
+def optional_tables_off(options: Mapping, omop_version: str) -> set[str]:
+    """The `OPTIONAL_TABLES` that are not converted: their option is off, or CDM `omop_version` lacks them.
+
+    Examples:
+        >>> sorted(optional_tables_off({"note_nlp": True, "episode": True}, "5.3"))
+        ['episode', 'payer_plan_period']
+        >>> optional_tables_off({t: True for t in OPTIONAL_TABLES}, "5.4")
+        set()
+    """
+    cdm = set(get_schema_loader(omop_version).get_table_names())
+    return {t for t in OPTIONAL_TABLES if not options.get(t, False) or t not in cdm}
 
 
 def get_shard_prefix(root: Path, path: Path) -> str:
@@ -339,6 +358,7 @@ def main(cfg: DictConfig) -> None:
             "times with midnight, as the OMOP CDM's general conventions do, those events leak into the rest of their "
             "day; omop-meds-precheck shows whether it does and recommends a setting."
         )
+    off_tables = optional_tables_off(cfg, omop_version)
     # Per table, the rules of `auto` mode; None nulls every midnight (True), and False keeps them all.
     midnight_rules: dict[str, dict] | None = None
     MEDS_input_dir = Path(cfg.pre_MEDS_dir)
@@ -503,6 +523,28 @@ def main(cfg: DictConfig) -> None:
             )
             functions[table_name] = composed_fn
 
+    def parent_notes() -> pl.LazyFrame | None:
+        """The pre-MEDS note table, written before note_nlp (which follows note in every CDM), if there is one."""
+        if (fp := MEDS_input_dir / "note.parquet").is_file():
+            return pl.scan_parquet(fp)
+        if (MEDS_input_dir / "note").is_dir():
+            return pl.scan_parquet(MEDS_input_dir / "note" / "*.parquet")
+        return None
+
+    def with_parent_note(fn):
+        def wrapped(
+            df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
+        ) -> pl.LazyFrame:
+            return fn(
+                note_nlp_with_parent_note(df, parent_notes()), concept_df, person_df
+            )
+
+        return wrapped
+
+    if "note_nlp" in functions:
+        # Before the table block applies: note_nlp gets its person_id, visit and time from its note.
+        functions["note_nlp"] = with_parent_note(functions["note_nlp"])
+
     if common.get("metadata_cols_to_drop", False):
         metadata_cols_to_drop = common.get(
             "metadata_cols_to_drop", {"columns": [], "patterns": []}
@@ -544,7 +586,8 @@ def main(cfg: DictConfig) -> None:
             [
                 fp
                 for fp in all_fps
-                if get_shard_prefix(OMOP_input_dir, fp) in {*functions, "death"}
+                if get_shard_prefix(OMOP_input_dir, fp)
+                in {*functions, "death"} - off_tables
             ],
             data_loader,
         )
@@ -673,6 +716,12 @@ def main(cfg: DictConfig) -> None:
         # sub-sharded `<table>/*.parquet` layout MEDS-Extract reads (it does not read `<table>.parquet/`).
         out_dir = MEDS_input_dir / tbl_prefix
 
+        if tbl_prefix in off_tables:
+            logger.info(
+                f"Not converting {tbl_prefix}, which is off by default: turn it on with the omop_pre_meds "
+                f"option {tbl_prefix}=true."
+            )
+            continue
         if tbl_prefix in unused_tables:
             logger.warning(
                 f"Skipping {tbl_prefix} as it is not supported in this pipeline."
@@ -805,22 +854,34 @@ def main(cfg: DictConfig) -> None:
             MEDS_input_dir / table
         ).is_dir():
             continue
-        if table not in functions:
+        fn, table_schema = functions.get(table), schema_loader
+        if fn is None and table not in schema_loader.get_table_names():
+            # A table of a later CDM version (episode in 5.3), in that version's pre-MEDS layout: the one spec
+            # that reads it fits every version.
+            later = [
+                v for v in SUPPORTED_OMOP_VERSIONS if table in load_pre_meds_tables(v)
+            ]
+            if later:
+                block = load_pre_meds_tables(later[0])[table]
+                block.pop("datetime_resolver", None)
+                fn = join_concept(table, **block, prefer_source=cfg.prefer_source)
+                table_schema = get_schema_loader(later[0])
+        if fn is None:
             columns = list(required[table]) if isinstance(required, Mapping) else []
             keys = (cfg.get("join_keys") or {}).get(table, [])
             write_through(table, columns, [list(k) for k in keys])
             continue
         # The same steps as for a table with rows, on no rows, give the table its full pre-MEDS schema.
-        empty = pl.LazyFrame(schema=schema_loader.get_polars_schema(table)).select(
+        empty = pl.LazyFrame(schema=table_schema.get_polars_schema(table)).select(
             selector
         )
-        processed_df = functions[table](empty, concept_df, patient_df)
+        processed_df = fn(empty, concept_df, patient_df)
         if table in care_site_tables:
             processed_df = join_visit_context(processed_df)
         processed_df.with_columns(table_name=pl.lit(table)).sink_parquet(
             MEDS_input_dir / f"{table}.parquet"
         )
-        logger.info(f"Wrote {table} without rows, as the input has none.")
+        logger.info(f"Wrote {table} without rows, as the input has none or it is off.")
 
     logger.info(
         f"Done! All dataframes processed and written to {str(MEDS_input_dir.resolve())}"

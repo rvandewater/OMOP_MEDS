@@ -32,11 +32,12 @@ START_OF_DAY = {
     ("visit_detail", "visit_detail_specialty"),
     ("observation_period", "observation_period"),
 }
-#: Times resolved in pre-MEDS: birth, death and the note's last-edit-aware `preferred_time`.
+#: Times resolved in pre-MEDS: birth, death and the note's last-edit-aware `preferred_time`, which NLP terms share.
 PRE_RESOLVED = {
     ("person_birth_death", "age"),
     ("person_birth_death", "death_time"),
     ("note", "note"),
+    ("note_nlp", "note_nlp"),
 }
 
 
@@ -63,6 +64,9 @@ def test_every_unknown_time_falls_back_to_its_date(version):
         else:
             fallback = f"(${stem}_date @ 11:59:59 p.m.)"
         assert time in {fallback, f"${stem}_datetime ?? {fallback}"}, (table, event)
+        if table not in CONFIGS[version]:
+            # A table of a later CDM version (episode is new in 5.4).
+            continue
         assert f"{stem}_date" in CONFIGS[version][table]["output_data_cols"], (
             table,
             event,

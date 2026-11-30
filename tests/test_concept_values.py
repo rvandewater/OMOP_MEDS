@@ -40,7 +40,11 @@ CONCEPTS = pl.DataFrame(
     invalid_reason=pl.lit(None, pl.String),
 )
 # A known concept and the field a lookup gives for it, per field; and a concept missing from the vocabulary.
-KNOWN = {"concept_code": (8840, "mg/dL"), "concept_name": (9191, "Positive")}
+KNOWN = {
+    "concept_code": (8840, "mg/dL"),
+    "concept_name": (9191, "Positive"),
+    "code": (8840, "UCUM//mg/dL"),
+}
 UNKNOWN = 999_999_999
 
 
@@ -63,6 +67,12 @@ def test_concept_lookups_of_each_versions_blocks(version):
         },
         "specimen": {"unit_concept_id": "concept_code"},
         "dose_era": {"unit_concept_id": "concept_code"},
+        # episode is new in CDM 5.4.
+        **(
+            {"episode": {"episode_object_concept_id": "code"}}
+            if version != "5.3"
+            else {}
+        ),
     }
     concept_df = CONCEPTS.lazy().with_columns(pl.col("concept_id").cast(pl.Int64))
     person_df = pl.LazyFrame(
