@@ -86,6 +86,9 @@ theme:
         icon: material/weather-sunny
         name: Switch to system preference
 
+extra_css:
+  - stylesheets/mermaid.css
+
 # docs/gen_ref_pages.py builds the site (it writes the API pages); it is not a page itself.
 exclude_docs: |
   *.py
@@ -115,7 +118,12 @@ markdown_extensions:
   - pymdownx.snippets:
       base_path: [.]
       check_paths: true
-  - pymdownx.superfences
+  # Renders ```mermaid fences (the README's diagrams) as diagrams; Material loads Mermaid itself.
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
   - pymdownx.tabbed:
       alternate_style: true
 

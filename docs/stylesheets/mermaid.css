@@ -1,0 +1,6 @@
+/* Material colours every Mermaid label with one colour, light on the dark (slate) scheme, which overrides the
+   text colour a diagram's classDef gives its nodes (the README's diagrams: dark text on light fills). With
+   currentColor, a node label keeps its classDef colour and any other label (subgraph titles) the page's. */
+.md-typeset .mermaid {
+  --md-mermaid-label-fg-color: currentColor;
+}
