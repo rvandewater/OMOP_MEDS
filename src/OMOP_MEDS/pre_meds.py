@@ -275,8 +275,8 @@ def to_canonical_columns(
         >>> cdm = {"admitting_source_value": pl.String, "visit_end_date": pl.Date}
         >>> renames = {"admitting_source_value": "admitted_from_source_value"}
         >>> columns = ["admitted_from_source_value", "visit_end_date", "xtn_ward"]
-        >>> to_canonical_columns(df, columns, renames, cdm).collect_schema()
-        Schema({'admitted_from_source_value': String, 'visit_end_date': Date})
+        >>> dict(to_canonical_columns(df, columns, renames, cdm).collect_schema())
+        {'admitted_from_source_value': String, 'visit_end_date': Date}
     """
     names = set(df.collect_schema().names())
     df = df.rename(
