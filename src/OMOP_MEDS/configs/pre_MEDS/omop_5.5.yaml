@@ -84,7 +84,7 @@ measurement:
       "measurement_date",
       "measurement_datetime",
       #        "measurement_time",
-      #        "measurement_type_concept_id",
+      "measurement_type_concept_id",
       #        "operator_concept_id",
       "value_as_number",
       #        "value_as_concept_id",
@@ -308,6 +308,11 @@ condition_occurrence:
       "condition_status_source_value",
       "condition_status_concept_id",
     ]
+  # The diagnosis's status (admitting, primary, discharge, ...) as `condition_status_code`, the
+  # `condition_status` of the condition events. A discharge-type status is settled at discharge: see
+  # billing_leak_guard (common.yaml).
+  concept_lookup_cols:
+    condition_status_concept_id: code
   concept_cols:
     [
       "vocabulary_id",

@@ -75,6 +75,9 @@ DEMO_EVENT_COLUMNS = {
     "route",
     "refills",
     "days_supply",
+    # Each event's provenance (its `*_type_concept_id`), and a condition's status.
+    "record_type",
+    "condition_status",
 }
 
 

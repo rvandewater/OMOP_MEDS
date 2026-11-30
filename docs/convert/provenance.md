@@ -27,7 +27,7 @@ never share a version. A build from [your own copy of the spec](../tutorials/cus
 beyond what the OMOP_MEDS version implies:
 
 - the `omop_pre_meds` options but the batching ones (`omop_version`, resolved; `prefer_source`,
-    `midnight_is_unknown_time`, `join_on_visit`, `limit_subjects`), with `tables_to_ignore` as its difference from the default (`tables_to_ignore_added`,
+    `midnight_is_unknown_time`, `record_type`, `billing_leak_guard`, `join_on_visit`, `limit_subjects`), with `tables_to_ignore` as its difference from the default (`tables_to_ignore_added`,
     `tables_to_ignore_removed`);
 - the input's tables by name: `tables_converted` (those with a pre-MEDS config that the spec reads),
     `tables_present_not_converted` (those the spec does not read), `missing_vocabulary_tables`
@@ -43,6 +43,8 @@ beyond what the OMOP_MEDS version implies:
     where a site notes facts about the dataset such as date shifting, as `name`, `value_as_string`, `value_as_number`
     and `metadata_date` (strings, dates as `YYYY-MM-DD`). At most the first 20 rows are recorded, each value cut to
     500 characters, as the table can hold anything; concept IDs are left out;
+- `known_at_visit_end`: with `billing_leak_guard` on, the rules it applied (see
+    [Billing and discharge times](record-type.md#billing-and-discharge-times-billing_leak_guard));
 - `midnight_decisions`: with `midnight_is_unknown_time: auto`, the decision for each `<x>_datetime` column and type
     concept (see [Date-only and midnight times](times.md#midnight-times-midnight_is_unknown_time));
 - `splits`: the split fractions, `seed`, `n_subjects_per_shard` and `external_splits` (whether external splits were
@@ -86,6 +88,8 @@ Empty values, paths and row counts are not recorded. suMEDS adds a `sumeds_enric
         "omop_version": "5.3",
         "prefer_source": false,
         "midnight_is_unknown_time": false,
+        "record_type": true,
+        "billing_leak_guard": false,
         "join_on_visit": false,
         "limit_subjects": 0,
         "tables_converted": [

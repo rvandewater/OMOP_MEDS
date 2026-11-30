@@ -33,6 +33,8 @@ events.group_by("table_name").len().collect()
 | `route`               | string   | a drug exposure's route (start event); see [drug details](../convert/values.md#drug-exposures)                                                                                                      |
 | `refills`             | int64    | a drug exposure's refills (start event)                                                                                                                                                             |
 | `days_supply`         | int64    | a drug exposure's days supply (start event)                                                                                                                                                         |
+| `record_type`         | string   | the type concept of the event's row (its provenance: EHR, EHR billing record, claim, ...); see [record type](../convert/record-type.md)                                                             |
+| `condition_status`    | string   | a condition's status (admitting, primary, discharge diagnosis, ...); see [condition status](../convert/record-type.md#condition-status-condition_status)                                            |
 | `table_name`          | string   | the OMOP table the event comes from (`person_death` for birth, death and gender)                                                                                                                    |
 | `source_block`        | string   | the event-config block that made the event, e.g. `observation/observation`                                                                                                                          |
 

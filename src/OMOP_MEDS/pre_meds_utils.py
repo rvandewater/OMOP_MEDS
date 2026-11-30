@@ -1,4 +1,4 @@
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -375,6 +375,9 @@ def get_patient_link(
             # admission_time.alias("first_admitted_at_time"),
             date_of_death.alias("date_of_death"),
             pl.col("gender"),
+            pl.col("death_type_concept_id").cast(pl.Int64, strict=False)
+            if "death_type_concept_id" in death_df.collect_schema()
+            else pl.lit(None, pl.Int64).alias("death_type_concept_id"),
         )
         .with_columns(table_name=pl.lit("person"))
         .collect()
@@ -699,6 +702,176 @@ def provider_specialty_lookup(
     )
 
 
+#: Tables whose rows are visits (segments) themselves: they get care site and specialty, and are never moved to
+#: their own visit's end.
+VISIT_TABLES = ("visit_occurrence", "visit_detail")
+
+
+def add_record_type(df: pl.LazyFrame, concept_df: pl.LazyFrame | None) -> pl.LazyFrame:
+    """Adds `record_type`: the `code` (`join_concept_lookups`) of the table's `*_type_concept_id`, the provenance
+    of the row (EHR, EHR billing record, claim, lab, ...). Exports keep using deprecated type concepts (e.g. the
+    per-domain Condition Type vocabulary) or lack the Type Concept vocabulary, so a type concept missing from the
+    concept table keeps its id, as `concept_id//<id>`. Null without such a column, or with `concept_df=None` (the
+    `record_type` option off).
+
+    Examples:
+        >>> df = pl.LazyFrame({"i": [1, 2, 3], "drug_type_concept_id": [32838, 0, 7]})
+        >>> concept = pl.LazyFrame({"concept_id": [32838], "vocabulary_id": ["Type Concept"],
+        ...                         "concept_code": ["OMOP4976911"]})
+        >>> add_record_type(df, concept).sort("i").collect().rows()
+        [(1, 32838, 'Type Concept//OMOP4976911'), (2, 0, None), (3, 7, 'concept_id//7')]
+    """
+    from .unknown_times import type_column
+
+    type_col = type_column(df.collect_schema())
+    if concept_df is None or type_col is None:
+        return df.with_columns(pl.lit(None, pl.String).alias("record_type"))
+    # A lookup of `record_type_concept_id` adds `record_type_code` and the helper columns dropped here.
+    df = df.with_columns(pl.col(type_col).alias("record_type_concept_id"))
+    return (
+        join_concept_lookups(df, concept_df, {"record_type_concept_id": "code"})
+        .rename({"record_type_code": "record_type"})
+        .drop(
+            "record_type_concept_id",
+            "record_type_source_value",
+            "record_type_code_concept_id",
+        )
+    )
+
+
+def visit_ends(visit_df: pl.LazyFrame) -> pl.LazyFrame:
+    """Each visit's end time, as the visit-end event has it (`visit_end_datetime`, else the end of
+    `visit_end_date`): `visit_occurrence_id` and `_visit_end`, one row per visit (the latest of a repeated id).
+
+    Examples:
+        >>> from datetime import date, datetime
+        >>> visits = pl.LazyFrame({
+        ...     "visit_occurrence_id": ["1", "2", "3"],
+        ...     "visit_end_datetime": [datetime(2020, 1, 3, 10), None, None],
+        ...     "visit_end_date": [date(2020, 1, 3), date(2020, 1, 5), None],
+        ... })
+        >>> visit_ends(visits).sort("visit_occurrence_id").collect().rows()
+        [(1, datetime.datetime(2020, 1, 3, 10, 0)), (2, datetime.datetime(2020, 1, 5, 23, 59, 59))]
+    """
+    end = build_preferred_event_datetime(
+        visit_df.collect_schema(),
+        primary_datetime_col="visit_end_datetime",
+        primary_date_col="visit_end_date",
+        output_col="_visit_end",
+    )
+    return (
+        visit_df.select(pl.col(ADMISSION_ID).cast(pl.Int64, strict=False), end)
+        .drop_nulls()
+        .group_by(ADMISSION_ID)
+        .agg(pl.col("_visit_end").max())
+    )
+
+
+def known_at_visit_end(
+    schema: Any, rules: Mapping[str, Iterable[int]]
+) -> pl.Expr | None:
+    """Whether a row is known only at its visit's end: its value of a rule's column is one of the rule's concept
+    ids (`known_at_visit_end` in `configs/pre_MEDS/common.yaml`; `type_concept_id` stands for the table's own
+    `*_type_concept_id`). None if the table has none of the rules' columns.
+
+    Examples:
+        >>> df = pl.DataFrame({"condition_type_concept_id": [32821, 32817, None], "condition_status_concept_id": [None, 32896, None]})
+        >>> rules = {"type_concept_id": [32821], "condition_status_concept_id": [32896]}
+        >>> df.select(known_at_visit_end(df.schema, rules))["known"].to_list()
+        [True, True, False]
+        >>> known_at_visit_end({"x": pl.Int64}, rules) is None
+        True
+    """
+    from .unknown_times import type_column
+
+    rule_cols = {
+        (type_column(schema) if col == "type_concept_id" else col): ids
+        for col, ids in rules.items()
+    }
+    conds = [
+        pl.col(col).cast(pl.Int64, strict=False).is_in([int(i) for i in ids])
+        for col, ids in rule_cols.items()
+        if col in schema
+    ]
+    return pl.any_horizontal(conds).fill_null(False).alias("known") if conds else None
+
+
+def move_to_visit_end(
+    df: pl.LazyFrame,
+    ends: pl.LazyFrame,
+    rules: Mapping[str, Iterable[int]],
+    moved_col: str | None = None,
+) -> pl.LazyFrame:
+    """Moves the rows known only at their visit's end (`known_at_visit_end`) to `max(time, visit end)`.
+
+    Every time of such a row (each `<x>_date` with its `<x>_datetime`, and a note's `preferred_time`) before the
+    end of its visit (`visit_ends`) is set to that end: a moved date-only time becomes the visit end's date, which
+    the events time at its end. Rows without a visit, or whose visit has no end, keep their times; so do tables
+    without a visit or without the rules' columns. `moved_col` adds whether a row was moved.
+
+    The FEMR Stanford pipeline's `move_billing_codes` does this for its billing tables, which OMOP marks with the
+    type concept "EHR billing record": billing and claim codes are assigned at or after discharge, but dated at
+    the visit's start.
+
+    Examples:
+        >>> from datetime import date, datetime
+        >>> df = pl.LazyFrame({
+        ...     "i": [1, 2, 3, 4],
+        ...     "visit_occurrence_id": [1, 1, 2, None],
+        ...     "condition_type_concept_id": [32821, 32817, 32821, 32821],
+        ...     "condition_start_date": [date(2020, 1, 1)] * 3 + [None],
+        ...     "condition_start_datetime": [datetime(2020, 1, 1, 9), datetime(2020, 1, 1, 9), None, None],
+        ... })
+        >>> ends = pl.LazyFrame({"visit_occurrence_id": [1, 2], "_visit_end": [datetime(2020, 1, 3, 10)] * 2})
+        >>> out = move_to_visit_end(df, ends, {"type_concept_id": [32821]}, moved_col="moved").sort("i").collect()
+        >>> out.select("condition_start_date", "condition_start_datetime", "moved").rows()  # doctest: +NORMALIZE_WHITESPACE
+        [(datetime.date(2020, 1, 3), datetime.datetime(2020, 1, 3, 10, 0), True),
+         (datetime.date(2020, 1, 1), datetime.datetime(2020, 1, 1, 9, 0), False),
+         (datetime.date(2020, 1, 3), datetime.datetime(2020, 1, 3, 10, 0), True),
+         (None, None, False)]
+    """
+    schema = df.collect_schema()
+    known = known_at_visit_end(schema, rules)
+    if known is None or ADMISSION_ID not in schema:
+        return df.with_columns(pl.lit(False).alias(moved_col)) if moved_col else df
+    end = pl.col("_visit_end")
+    moves, times = [], []
+    for date_col in (c for c in schema if c.endswith("_date")):
+        datetime_col = f"{date_col}time"
+        has_datetime = datetime_col in schema
+        time = build_preferred_event_datetime(
+            schema, datetime_col if has_datetime else None, date_col
+        )
+        move = known & (end > time).fill_null(False)
+        moves.append(move)
+        date = cast_to_datetime(schema, date_col).dt.date()
+        times.append(pl.when(move).then(end.dt.date()).otherwise(date).alias(date_col))
+        if has_datetime:
+            times.append(
+                pl.when(move)
+                .then(end)
+                .otherwise(cast_to_datetime(schema, datetime_col))
+                .alias(datetime_col)
+            )
+    if "preferred_time" in schema:
+        move = known & (end > pl.col("preferred_time")).fill_null(False)
+        moves.append(move)
+        times.append(
+            pl.when(move)
+            .then(end)
+            .otherwise(pl.col("preferred_time"))
+            .alias("preferred_time")
+        )
+    if moved_col:
+        times.append(pl.any_horizontal(moves or [pl.lit(False)]).alias(moved_col))
+    return (
+        df.with_columns(pl.col(ADMISSION_ID).cast(pl.Int64, strict=False))
+        .join(ends, on=ADMISSION_ID, how="left")
+        .with_columns(times)
+        .drop("_visit_end")
+    )
+
+
 def col_selector(
     columns: Optional[list[str]] = None,
     patterns: Optional[list[str]] = None,
@@ -1006,6 +1179,7 @@ def set_up_metadata(
     selector: SelectorType,
     null_midnights: Callable[[pl.LazyFrame], pl.LazyFrame] | None = None,
     prefer_source: bool = False,
+    record_type: bool = True,
 ) -> tuple[pl.LazyFrame, pl.LazyFrame]:
     person_out_fp = MEDS_input_dir / "person_birth_death.parquet"
     concept_out_fp = MEDS_input_dir / "concept.parquet"
@@ -1084,6 +1258,8 @@ def set_up_metadata(
             prefer_source=prefer_source,
         )
         patient_df = patient_df.with_columns(table_name=pl.lit("person_death"))
+        # The death's provenance (`death_type_concept_id`), for the MEDS_DEATH event.
+        patient_df = add_record_type(patient_df, concept_df if record_type else None)
         patient_df.sink_parquet(person_out_fp)
 
     if concept_relationship_out_fp.is_file() and do_overwrite:

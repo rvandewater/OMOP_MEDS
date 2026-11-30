@@ -42,7 +42,7 @@ TABLE_BLOCK_KEYS = frozenset(
 #: The `common.yaml` settings a site config may replace: those read on every run. The others (`subject_id`,
 #: `admission_id`, `raw_data_extensions`) are read once, on import, so a site could not change them.
 SITE_COMMON_KEYS = frozenset(
-    {"metadata_cols_to_drop", "output_data_cols", "nlp_features"}
+    {"metadata_cols_to_drop", "output_data_cols", "nlp_features", "known_at_visit_end"}
 )
 #: The `datetime_resolver` options that name input columns.
 RESOLVER_COLUMN_KEYS = (
