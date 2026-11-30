@@ -87,17 +87,24 @@ MEDS keeps:
 
 <!-- --8<-- [end:body] -->
 
-<!-- docs/omop_timeline.py draws this picture: edit its EVENTS and run it (see its docstring). The columns under each
-     table name come from event_configs.yaml and the pre-MEDS config: re-run it after changing them. The docs site
-     shows it from docs/index.md. -->
+<!-- docs/omop_timeline.py draws this picture and docs/omop_tables.py the one below: edit their lists and run them.
+     The docs site shows both from docs/index.md. -->
 
 <img src="docs/assets/omop_timeline.svg" width="100%" alt="One made-up subject: a lane per OMOP table with its events at their times, and below it all events merged into one time-sorted MEDS stream">
 
 <!-- --8<-- [start:after_timeline] -->
 
 Each circle is one event: a `//start` and `//end` pair is two (e.g. `Visit//ERIP//start`, `Visit//ERIP//end`).
-Under each table name are the OMOP columns each MEDS field is read from (`a | b`: `a`, else `b`).
 `<vocab>//<code>` is the `vocabulary_id` and `concept_code` of the row's concept. Every event also has `table_name`.
+
+Every table of the CDM, grouped as in the [OHDSI CDM diagram](https://ohdsi.github.io/CommonDataModel/), and what
+OMOP_MEDS makes of it:
+
+<!-- --8<-- [end:after_timeline] -->
+
+<img src="docs/assets/omop_tables.svg" width="100%" alt="The OMOP CDM 5.5 tables in their groups, each with an arrow to the MEDS events or metadata it becomes; tables not converted are grey">
+
+<!-- --8<-- [start:after_tables] -->
 
 | OMOP table                              | MEDS code                                                                            | Time; if only a date is known                                 | Other columns                                                                                                                                                                   |
 | --------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -181,4 +188,4 @@ year = {2025}
 
 [MIT](https://github.com/rvandewater/OMOP_MEDS/blob/main/LICENSE)
 
-<!-- --8<-- [end:after_timeline] -->
+<!-- --8<-- [end:after_tables] -->
