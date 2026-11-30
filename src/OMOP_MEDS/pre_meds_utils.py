@@ -399,8 +399,9 @@ def join_concept(
         reference_cols: list of all columns that link to the concept_id
         concept_cols: list of all columns that are included in the concept table and
         should be added to the output
-        concept_lookup_cols: `{<x>_concept_id: concept_code | concept_name}`; adds that field of the concept
-            as the column `<x>_concept_code` or `<x>_concept_name` (see `join_concept_lookups`).
+        concept_lookup_cols: `{<x>_concept_id: concept_code | concept_name | code}`; adds that field of the
+            concept as the column `<x>_concept_code` or `<x>_concept_name`, or its code (see
+            `join_concept_lookups`).
         prefer_source: If True, prefer the source concept over the mapped concept.
     Returns:
         Function that expects the raw data stored in the `table_name` table and the joined output of the
@@ -534,26 +535,37 @@ def join_concept(
 
 
 def concept_lookup_names(lookups: dict[str, str]) -> list[str]:
-    """The columns `join_concept_lookups` adds: `<x>_concept_id: <field>` adds `<x>_<field>`.
+    """The columns `join_concept_lookups` adds: `<x>_concept_id: <field>` adds `<x>_<field>`, and `code` also
+    `<x>_code_concept_id`.
 
     Examples:
         >>> concept_lookup_names({"unit_concept_id": "concept_code", "value_as_concept_id": "concept_name"})
         ['unit_concept_code', 'value_as_concept_name']
+        >>> concept_lookup_names({"cause_concept_id": "code"})
+        ['cause_code', 'cause_code_concept_id']
     """
-    return [
-        f"{col.removesuffix('_concept_id')}_{field}" for col, field in lookups.items()
-    ]
+    names = []
+    for col, field in lookups.items():
+        names.append(f"{col.removesuffix('_concept_id')}_{field}")
+        if field == "code":
+            names.append(f"{names[-1]}_concept_id")
+    return names
 
 
 def join_concept_lookups(
     df: pl.LazyFrame, concept_df: pl.LazyFrame, lookups: dict[str, str]
 ) -> pl.LazyFrame:
-    """Adds the `concept_code` or `concept_name` of each `*_concept_id` column in `lookups`.
+    """Adds the `concept_code` or `concept_name` of each `*_concept_id` column in `lookups`, or its `code`.
 
     A concept ID that is 0, null or not in `concept_df` gives null, and so does a column missing from `df`, so
     that event configs can fall back to the source value `<x>_source_value`. A single input file need not have
     every CDM column, so that fallback is added as null when `df` lacks it. `concept_id` is the concept table's
-    primary key, so each left join keeps the row count; it reads only two columns of `concept_df`.
+    primary key, so each left join keeps the row count; it reads only the columns it adds from `concept_df`.
+
+    `code` builds a code component the way the provider specialty does (`provider_specialty_lookup`):
+    `<x>_code` is the concept's `vocabulary_id//concept_code`, else the trimmed source value as
+    `<x>_source_value//<text>`, else null; `<x>_code_concept_id` is the concept it was built from, which links
+    the code to its concept in `codes.parquet`.
 
     Examples:
         >>> df = pl.LazyFrame({"unit_concept_id": [8840, 0, None, 9]})
@@ -565,25 +577,48 @@ def join_concept_lookups(
         ([None, None, 'mg/dL', None], 4)
         >>> out["unit_source_value"].dtype, out["unit_source_value"].null_count()
         (String, 4)
+
+        Concept 0 is unknown in the CDM, so only a source value gives it a code:
+
+        >>> concept_df = pl.LazyFrame({"concept_id": [8870], "vocabulary_id": ["Visit"], "concept_code": ["ER"]})
+        >>> df = pl.LazyFrame({"visit_occurrence_id": [1, 2, 3, 4], "admitted_from_concept_id": [8870, 0, 0, 0],
+        ...                    "admitted_from_source_value": [None, " Home ", "", None]})
+        >>> join_concept_lookups(df, concept_df, {"admitted_from_concept_id": "code"}).sort(
+        ...     "visit_occurrence_id").select("admitted_from_code", "admitted_from_code_concept_id").collect().rows()
+        [('Visit//ER', 8870), ('admitted_from_source_value//Home', None), (None, None), (None, None)]
     """
     schema = df.collect_schema()
-    for (col, field), out in zip(lookups.items(), concept_lookup_names(lookups)):
+    for col, field in lookups.items():
+        out = concept_lookup_names({col: field})[0]
         if (source := f"{col.removesuffix('_concept_id')}_source_value") not in schema:
             df = df.with_columns(pl.lit(None, pl.String).alias(source))
-        if col not in schema:
-            df = df.with_columns(pl.lit(None, pl.String).alias(out))
-            continue
+        if field == "code":
+            value = pl.concat_str("vocabulary_id", "concept_code", separator="//")
+            extra = [pl.col("concept_id").cast(pl.Int64).alias(f"{out}_concept_id")]
+        else:
+            value, extra = pl.col(field).cast(pl.String), []
         right = concept_df.select(
             pl.col("concept_id").cast(pl.Int64).alias("_lookup_id"),
-            pl.col(field).cast(pl.String).alias(out),
+            value.alias(out),
+            *extra,
+        )
+        lookup_id = (
+            pl.col(col).cast(pl.Int64).replace(0, None)
+            if col in schema
+            else pl.lit(None, pl.Int64)
         )
         df = (
-            df.with_columns(
-                pl.col(col).cast(pl.Int64).replace(0, None).alias("_lookup_id")
-            )
+            df.with_columns(lookup_id.alias("_lookup_id"))
             .join(right, on="_lookup_id", how="left")
             .drop("_lookup_id")
         )
+        if field == "code":
+            text = pl.col(source).cast(pl.String).str.strip_chars()
+            df = df.with_columns(
+                pl.coalesce(
+                    out, pl.when(text != "").then(pl.lit(f"{source}//") + text)
+                ).alias(out)
+            )
     return df
 
 

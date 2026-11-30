@@ -8,8 +8,9 @@
 #     as nulls, any other is left out, with a warning; use the CDM 5.4 field names, which
 #     tests/test_omop_versions.py checks.
 #   concept_cols: columns kept from the concept join.
-#   concept_lookup_cols: `<x>_concept_id: concept_code | concept_name`; adds that field of the concept as
-#     `<x>_concept_code` or `<x>_concept_name` (null for concept 0 or a concept missing from the vocabulary).
+#   concept_lookup_cols: `<x>_concept_id: concept_code | concept_name | code`; adds that field of the concept as
+#     `<x>_concept_code` or `<x>_concept_name` (null for concept 0 or a concept missing from the vocabulary);
+#     `code` adds `<x>_code`, its `vocabulary_id//concept_code`, else `<x>_source_value//<text>`.
 #   datetime_resolver: builds `preferred_time` from a primary and an optional later (last-edit) timestamp.
 # Output data cols should never contain case_id or patient_id.
 person:
@@ -36,6 +37,14 @@ person:
       "ethnicity_source_concept_id",
     ]
 
+# Only the cause of death (DEATH_CAUSE//... events); MEDS_DEATH comes from person_birth_death.
+death:
+  reference_cols: []
+  output_data_cols:
+    ["death_date", "death_datetime", "cause_concept_id", "cause_source_value"]
+  concept_lookup_cols:
+    cause_concept_id: code
+
 observation:
   reference_cols: ["observation_concept_id", "observation_source_concept_id"]
   output_data_cols: [
@@ -49,7 +58,7 @@ observation:
       "value_as_concept_id",
       "qualifier_concept_id",
       "unit_concept_id",
-      #        "provider_id",
+      "provider_id",
       "visit_occurrence_id",
       "visit_detail_id",
       "observation_source_value",
@@ -84,9 +93,9 @@ measurement:
       "unit_concept_id",
       #        "range_low",
       #        "range_high",
-      #        "provider_id",
+      "provider_id",
       "visit_occurrence_id",
-      #        "visit_detail_id",
+      "visit_detail_id",
       #        "measurement_source_value",
       #        "measurement_source_concept_id",
       "unit_source_value",
@@ -125,6 +134,10 @@ visit_occurrence:
       "discharged_to_source_value",
       "preceding_visit_occurrence_id",
     ]
+  # Codes of the admission source and discharge destination events (event_configs.yaml).
+  concept_lookup_cols:
+    admitted_from_concept_id: code
+    discharged_to_concept_id: code
   concept_cols:
     [
       "vocabulary_id",
@@ -337,6 +350,10 @@ visit_detail:
       "parent_visit_detail_id",
       "visit_occurrence_id",
     ]
+  # Codes of the admission source and discharge destination events (event_configs.yaml).
+  concept_lookup_cols:
+    admitted_from_concept_id: code
+    discharged_to_concept_id: code
   concept_cols:
     [
       "vocabulary_id",

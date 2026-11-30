@@ -31,8 +31,14 @@ three parts:
 | [`drug_era`](https://ohdsi.github.io/CommonDataModel/cdm54.html#drug_era)                                                                                     | `DRUG_ERA//...//start`, `//end`           | `drug_exposure_count`        |                                                  |                                             |
 | [`dose_era`](https://ohdsi.github.io/CommonDataModel/cdm54.html#dose_era)                                                                                     | `DOSE_ERA//...//start`, `//end`           | `dose_value`                 |                                                  | unit concept code                           |
 
+Visits and `visit_detail` segments also give their admission source and discharge destination
+(`ADMITTED_FROM//...` at the start, `DISCHARGED_TO//...` at the end, see
+[Visits](../convert/visits.md#admission-source-and-discharge-destination)), `death` its cause (`DEATH_CAUSE//...`),
+and, with `procedure_end`, procedures their end (`...//end`).
+
 Codes are described in [How codes are built](codes.md), times in [Time handling](time-handling.md). Every event
-also carries `table_name`, and the events of tables with a visit carry `visit_occurrence_id`.
+also carries `table_name`, and the events of tables with a visit carry `visit_occurrence_id`; the
+[extension columns](../getting-started/output.md) list the others.
 
 ## The pre-MEDS columns an event can read
 
@@ -43,7 +49,8 @@ The event blocks read the pre-MEDS tables, which have:
     `vocabulary_id`, `concept_code` and `concept_id`;
 - the `concept_cols` of the concept join, and the `concept_lookup_cols` lookups, e.g. `unit_concept_code` and
     `value_as_concept_name`;
-- `preferred_time` for notes, `care_site_name` for visits and visit details, `table_name` for every table.
+- `preferred_time` for notes, `care_site_name` and `visit_specialty` for visits and visit details,
+    `provider_specialty` for the other tables with a `provider_id`, `table_name` for every table.
 
 ## The spec
 

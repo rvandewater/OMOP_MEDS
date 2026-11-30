@@ -66,6 +66,17 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     # `VISIT_SPECIALTY//...` / `VISIT_DETAIL_SPECIALTY//...` event at their start and a `visit_specialty` column on
     # their start event.
     "visit_specialty": True,
+    # Give the events of conditions, drugs, procedures, measurements, observations, devices and notes the specialty
+    # of their own provider (`provider_id`, coded like `visit_specialty`) in a `provider_specialty` column. The
+    # provider is known when the event is recorded, so this does not leak.
+    "provider_specialty": True,
+    # Put each event's `visit_detail_id` (the visit segment, such as an ICU stay) in a `visit_detail_id` column;
+    # off, the column is null. Known when the event is recorded.
+    "visit_detail_id": False,
+    # Give procedures (CDM 5.4+) an end event at `procedure_end_datetime` (else `procedure_end_date` 23:59:59),
+    # coded like the procedure with `//end`. Off, pre-MEDS nulls the procedure end. Timed at the end, so it does
+    # not leak.
+    "procedure_end": False,
     # Keep only persons with at least one visit.
     "join_on_visit": False,
     # Convert only the first N persons (0: all), for debugging.

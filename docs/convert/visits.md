@@ -18,6 +18,9 @@ observations, notes, visit details) carries it in the MEDS `visit_occurrence_id`
 visit. See the Book of OHDSI on [visits](https://ohdsi.github.io/TheBookOfOhdsi/CommonDataModel.html#visitOccurrence)
 and the [THEMIS visit conventions](https://ohdsi.github.io/Themis/visit_occurrence.html).
 
+The start event also carries the person's previous visit, `preceding_visit_occurrence_id`, in the column of that name
+(null when the source does not fill it). The previous visit is known at admission.
+
 ### Persons without visits
 
 By default every person is converted, and the persons without a visit are counted in the log. An input without a
@@ -38,6 +41,37 @@ inpatient admission `Visit//IP//start`. The start event has the care site's `car
 visits do, and both carry the `visit_occurrence_id` of the visit they belong to. A segment without a concept is
 `VISIT_DETAIL//OMOP_visit_detail//UNK//start`.
 
+With `"overrides=['++stage_cfg.visit_detail_id=true']"` (off by default), every event of a table with a
+`visit_detail_id` (conditions, drugs, procedures, devices, measurements, observations, notes and the segments
+themselves) carries it in the `visit_detail_id` column, so events can be grouped by segment. Off, the column is null,
+and so is `visit_detail_id` in the pre-MEDS tables. Many exports leave it empty (Synthea fills it).
+
+## Admission source and discharge destination
+
+Where a person was admitted from and discharged to (`admitted_from_concept_id` / `_source_value` and
+`discharged_to_concept_id` / `_source_value`, named `admitting_source_*` and `discharge_to_*` in CDM 5.3) become
+events of the visit, and of each `visit_detail` segment:
+
+| Event              | Code                                                                 | Time                                            |
+| ------------------ | -------------------------------------------------------------------- | ----------------------------------------------- |
+| admitted from      | `ADMITTED_FROM//<vocabulary_id>//<code>`                             | the visit start (else its date, 23:59:59)       |
+| discharged to      | `DISCHARGED_TO//<vocabulary_id>//<code>`                             | the visit **end** (else its end date, 23:59:59) |
+| segment, from / to | `VISIT_DETAIL_ADMITTED_FROM//...`, `VISIT_DETAIL_DISCHARGED_TO//...` | the segment's start / end                       |
+
+The code is the concept's `vocabulary_id//concept_code`, e.g. `ADMITTED_FROM//CMS Place of Service//23`, else the
+free-text source value as `admitted_from_source_value//<text>` (`discharged_to_source_value//<text>`), else there is no
+event. The concepts are described in `codes.parquet` like other codes. The `VISIT_DETAIL_` prefix keeps a segment's
+transfers apart from the visit's admission and discharge, as `VISIT_DETAIL//` does for the segments themselves.
+
+- **The destination is known only at discharge**, so its event is at the visit's end, never at its start, where it
+    would tell a prediction made during the stay how the stay ends (e.g. discharge to hospice). A visit without an end
+    has no destination event.
+- **Concept 0 gives no event** unless the row has a source value. The CDM fills concept 0 both when the source does
+    not say and, by its conventions, when the person came from or went home, so concept 0 alone cannot be told apart
+    from a missing value.
+- The source is known at admission, but it is not an anchor like the visit start: with only a start date it is timed at
+    the end of that date, as other events are (see [Date-only and midnight times](times.md#unknown-times)).
+
 ## Provider specialty
 
 OMOP keeps specialty only on the provider
@@ -56,6 +90,12 @@ concept, as `specialty_source_value//<free text>`. It becomes:
 A visit without a provider, or whose provider has no specialty, has neither: there is no `UNK` specialty. A
 duplicated provider row cannot multiply visits (the lookup keeps one row per provider), and a missing `provider`
 table gives a warning and no specialty. Turn it off with `"overrides=['++stage_cfg.visit_specialty=false']"`.
+
+The events of conditions, drugs, procedures, measurements, observations, devices and notes name their own provider
+too, often another one than the visit's. With `provider_specialty` (on by default), they carry its specialty, coded
+the same way, in a `provider_specialty` [extension column](../getting-started/output.md); there is no event of it. The
+provider is known when the event is recorded, so the column does not leak. Turn it off with
+`"overrides=['++stage_cfg.provider_specialty=false']"`.
 
 To give **every event of a visit** its specialty, not only the start event, add
 `"overrides=['++stage_cfg.visit_specialty_on_all_events=true']"` (off by default). After extraction, each data shard

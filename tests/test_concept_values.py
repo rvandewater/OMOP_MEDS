@@ -40,7 +40,11 @@ CONCEPTS = pl.DataFrame(
     invalid_reason=pl.lit(None, pl.String),
 )
 # A known concept and the field a lookup gives for it, per field; and a concept missing from the vocabulary.
-KNOWN = {"concept_code": (8840, "mg/dL"), "concept_name": (9191, "Positive")}
+KNOWN = {
+    "concept_code": (8840, "mg/dL"),
+    "concept_name": (9191, "Positive"),
+    "code": (8840, "UCUM//mg/dL"),
+}
 UNKNOWN = 999_999_999
 
 
@@ -63,6 +67,15 @@ def test_concept_lookups_of_each_versions_blocks(version):
         },
         "specimen": {"unit_concept_id": "concept_code"},
         "dose_era": {"unit_concept_id": "concept_code"},
+        "death": {"cause_concept_id": "code"},
+        "visit_occurrence": {
+            "admitted_from_concept_id": "code",
+            "discharged_to_concept_id": "code",
+        },
+        "visit_detail": {
+            "admitted_from_concept_id": "code",
+            "discharged_to_concept_id": "code",
+        },
     }
     concept_df = CONCEPTS.lazy().with_columns(pl.col("concept_id").cast(pl.Int64))
     person_df = pl.LazyFrame(
@@ -70,7 +83,8 @@ def test_concept_lookups_of_each_versions_blocks(version):
     )
 
     for table, table_lookups in lookups.items():
-        block = CONFIGS[version][table]
+        block = dict(CONFIGS[version][table])
+        block.pop("column_renames", None)
         # Concept known, 0 (no concept), null and missing from the vocabulary.
         df = pl.LazyFrame(
             # One person per row, to restore the row order after the joins.

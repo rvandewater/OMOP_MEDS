@@ -142,10 +142,16 @@ def test_event_config_has_no_legacy_syntax():
     assert "time_format" not in text
 
 
-#: Events that exist only when their component does: a visit without a provider specialty has no specialty event.
+#: Events that exist only when their component does: a visit without a provider specialty, admission source or
+#: discharge destination has no such event, and a death without a cause no cause event.
 OPTIONAL_EVENTS = {
     ("visit_occurrence", "visit_specialty"),
+    ("visit_occurrence", "admitted_from"),
+    ("visit_occurrence", "discharged_to"),
     ("visit_detail", "visit_detail_specialty"),
+    ("visit_detail", "visit_detail_admitted_from"),
+    ("visit_detail", "visit_detail_discharged_to"),
+    ("death", "death_cause"),
 }
 
 

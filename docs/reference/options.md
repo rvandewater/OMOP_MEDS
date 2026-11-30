@@ -30,6 +30,9 @@ stops the stage with `Unknown pre-MEDS option(s)`.
 | `prefer_source`            | `false`   | use the source concept rather than the standard concept of tables that have both. See [Standard or source concepts](../convert/concepts.md)                                                                                                                                 |
 | `join_on_visit`            | `false`   | keep only persons with at least one visit; needs a `visit_occurrence` table                                                                                                                                                                                                 |
 | `visit_specialty`          | `true`    | give each visit and `visit_detail` segment its provider's specialty: a `VISIT_SPECIALTY//...` (`VISIT_DETAIL_SPECIALTY//...`) event and the `visit_specialty` column at its start. See [Provider specialty](../convert/visits.md#provider-specialty)                        |
+| `provider_specialty`       | `true`    | give the events of conditions, drugs, procedures, measurements, observations, devices and notes the specialty of their own provider in the `provider_specialty` column. See [Provider specialty](../convert/visits.md#provider-specialty)                                   |
+| `visit_detail_id`          | `false`   | put each event's `visit_detail_id` (its visit segment) in the `visit_detail_id` column; off, it is null. See [visit_detail](../convert/visits.md#visit_detail-icu-stays-and-transfers)                                                                                      |
+| `procedure_end`            | `false`   | give each procedure with an end (CDM 5.4+) a `<code>//end` event at its end. See [Procedure end](codes.md#procedure-end)                                                                                                                                                    |
 | `midnight_is_unknown_time` | `false`   | whether a `<x>_datetime` of exactly 00:00:00 is an unknown time: `false`, `true` or `auto` (decided per column and type concept, recorded in `dataset.json`). New in 0.7.0. See [Date-only and midnight times](../convert/times.md#midnight-times-midnight_is_unknown_time) |
 | `limit_subjects`           | `0`       | convert only the first N persons (0: all), for debugging                                                                                                                                                                                                                    |
 | `pre_meds_config`          | `null`    | a site pre-MEDS config (a YAML path) layered over the packaged one: each table block or shared setting it has replaces the packaged one. New in 0.7.0. See [Change the pre-MEDS table configs](../tutorials/custom-config.md#change-the-pre-meds-table-configs)             |
@@ -106,6 +109,11 @@ The input observation table lacks columns that omop_5.3.yaml configures for OMOP
 incomplete. ['value_as_numbr'] are not CDM 5.3 fields of observation and are left out of its pre-MEDS table: they
 may be misspelled.
 ```
+
+`concept_lookup_cols` also takes `code`: `<x>_code` is then the concept's `vocabulary_id//concept_code`, else the
+source value as `<x>_source_value//<text>`, and `<x>_code_concept_id` the concept, which links the code to it in
+`codes.parquet`. The admission source, discharge destination and cause of death codes are built this way (see
+[Visits](../convert/visits.md#admission-source-and-discharge-destination)).
 
 The extension columns that only some exports have (`OMOP_MEDS.omop_versions.EXTENSION_COLUMNS`, such as the notes'
 last-edit times) are left out without a warning. An input table with none of a block's `reference_cols`, or none of its

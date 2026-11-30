@@ -19,7 +19,8 @@ An event's code is `<vocabulary_id>//<concept_code>` of its concept, from the
     [`prefer_source`](../convert/concepts.md).
 - Tables of intervals give two events, `//start` and `//end`: `visit_occurrence`, `visit_detail`,
     `condition_occurrence`, `drug_exposure`, `device_exposure`, `observation_period` and the three eras. Point
-    events (`measurement`, `observation`, `procedure_occurrence`, `specimen`, `note`) have no suffix.
+    events (`measurement`, `observation`, `procedure_occurrence`, `specimen`, `note`) have no suffix; a procedure's
+    end can be added as `//end` (see [Procedure end](#procedure-end)).
 - Codes end in the `concept_code`, never in the `concept_id`, so they can be matched against the vocabulary itself
     (e.g. by suMEDS). Up to 0.6, drug exposures and eras ended in the `concept_id`.
 - Notes are coded by their note class (`note_class_concept_id`), else their note type.
@@ -29,6 +30,23 @@ An event's code is `<vocabulary_id>//<concept_code>` of its concept, from the
 [`visit_detail`](https://ohdsi.github.io/CommonDataModel/cdm54.html#visit_detail) uses the same Visit concepts as
 `visit_occurrence`, so its codes carry a prefix: a transfer to an inpatient unit is `VISIT_DETAIL//Visit//IP//start`,
 an inpatient admission `Visit//IP//start`. See [Visits](../convert/visits.md#visit_detail-icu-stays-and-transfers).
+
+## Procedure end
+
+CDM 5.4 added `procedure_end_date` and `procedure_end_datetime`. With
+`"overrides=['++stage_cfg.procedure_end=true']"` (off by default), a procedure with an end also gets an end event: its
+code with `//end` (e.g. `SNOMED//80146002//end`), at `procedure_end_datetime`, else at the end of
+`procedure_end_date`. The procedure itself keeps its code without a `//start` suffix, as before, so existing
+predicates still match it; match both with `^SNOMED//80146002(//end)?$`. A CDM 5.3 export has no procedure ends.
+
+## Admission, discharge and death cause prefixes
+
+The admission source and discharge destination of visits (`ADMITTED_FROM//`, `DISCHARGED_TO//`) and of
+`visit_detail` segments (`VISIT_DETAIL_ADMITTED_FROM//`, `VISIT_DETAIL_DISCHARGED_TO//`, see
+[Visits](../convert/visits.md#admission-source-and-discharge-destination)), and the cause of death (`DEATH_CAUSE//`)
+are coded by a concept that is not the row's own: its `vocabulary_id//concept_code` after the prefix, e.g.
+`DEATH_CAUSE//SNOMED//233604007`. Without a concept (0 or null), the source value is the code, as
+`<column>//<text>`, e.g. `DEATH_CAUSE//cause_source_value//I21.9`; without either there is no event, not an `UNK` one.
 
 ## Era prefixes: `CONDITION_ERA//`, `DRUG_ERA//`, `DOSE_ERA//`
 
@@ -78,6 +96,7 @@ Every part of a code is coalesced with `?? 'UNK'` in the [event config](event-co
 an event whose code has a null part, so without the fallback such events would disappear.
 The exception is the provider specialty (`VISIT_SPECIALTY//<specialty>`, `VISIT_DETAIL_SPECIALTY//<specialty>`): a
 visit without one gets no specialty event at all (see [Provider specialty](../convert/visits.md#provider-specialty)).
+So do the [admission, discharge and death cause codes](#admission-discharge-and-death-cause-prefixes).
 
 ## Person codes
 
@@ -85,6 +104,7 @@ visit without one gets no specialty event at all (see [Provider specialty](../co
 | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `MEDS_BIRTH`                                     | `birth_datetime`, else `year_of_birth`, `month_of_birth`, `day_of_birth` ([MEDS canonical code](https://github.com/Medical-Event-Data-Standard/meds#canonical-codes)) |
 | `MEDS_DEATH`                                     | the [`death`](https://ohdsi.github.io/CommonDataModel/cdm54.html#death) table                                                                                         |
+| `DEATH_CAUSE//<vocabulary_id>//<concept_code>`   | `death.cause_concept_id`, else `cause_source_value//<text>`, at the death time; none without either                                                                   |
 | `GENDER//Male`, `GENDER//Female`, `GENDER//<id>` | `gender_concept_id` (8507 and 8532 named), per person falling back to `gender_source_concept_id`; static (no time)                                                    |
 | `RACE//<race_concept_id>`                        | `person.race_concept_id`; static                                                                                                                                      |
 | `ETHNICITY//<ethnicity_concept_id>`              | `person.ethnicity_concept_id`; static                                                                                                                                 |

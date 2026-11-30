@@ -457,8 +457,9 @@ def test_omop_5_3_columns_cdm_5_4_renamed_come_out_under_their_5_4_names(
 
     pre_meds_main(_cfg(raw, tmp_path))
 
+    # By start date: visit_detail_id is null unless visit_detail_id is on.
     out = pl.read_parquet(tmp_path / "pre_MEDS" / "visit_detail.parquet").sort(
-        "visit_detail_id"
+        "visit_detail_start_date"
     )
     assert not set(renamed) & set(out.columns)
     assert out["admitted_from_source_value"].to_list() == ["ER", None]

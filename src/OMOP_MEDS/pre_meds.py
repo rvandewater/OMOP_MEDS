@@ -66,6 +66,22 @@ DATA_FILE_EXTENSIONS = premeds_cfg.raw_data_extensions
 IGNORE_TABLES = []
 #: The tables pre-MEDS writes besides those of its table preprocessors (`set_up_metadata`).
 METADATA_TABLES = ("person_birth_death", "concept", "concept_relationship", "codes")
+#: Event tables whose events carry the specialty of their own provider (`provider_specialty`), besides the
+#: visit's (`visit_specialty`): the provider is known when the event is recorded.
+PROVIDER_TABLES = (
+    "condition_occurrence",
+    "drug_exposure",
+    "procedure_occurrence",
+    "measurement",
+    "observation",
+    "device_exposure",
+    "note",
+)
+#: The procedure end (CDM 5.4+), read only with the `procedure_end` option.
+PROCEDURE_END_COLUMNS = {
+    "procedure_end_date": pl.Date,
+    "procedure_end_datetime": pl.Datetime("us"),
+}
 
 
 def get_shard_prefix(root: Path, path: Path) -> str:
@@ -651,36 +667,76 @@ def main(cfg: DictConfig) -> None:
 
         return table_df.join(care_site_lookup, on="care_site_id", how="left")
 
-    # The provider specialty lookup, built once; False when it is off or the provider table is unavailable.
-    specialty_lookup: pl.LazyFrame | bool | None = (
-        None if cfg.get("visit_specialty", True) else False
-    )
+    # The provider specialty lookup, built once; False when the provider table is unavailable.
+    specialty_lookup: pl.LazyFrame | bool | None = None
 
-    def maybe_join_specialty(table_df: pl.LazyFrame) -> pl.LazyFrame:
-        """Adds the visit's provider specialty (`provider_specialty_lookup`); the columns are null when
-        `visit_specialty` is off, or without a provider table or `provider_id`."""
+    def maybe_join_specialty(
+        table_df: pl.LazyFrame, columns: Mapping[str, str], on: bool
+    ) -> pl.LazyFrame:
+        """Adds the specialty of the table's `provider_id` (`provider_specialty_lookup`), its `SPECIALTY_COLUMNS`
+        renamed by `columns`; they are null when `on` is false, or without a provider table or `provider_id`."""
         nonlocal specialty_lookup
-        if specialty_lookup is None:
+        if on and specialty_lookup is None:
             provider_fp = get_table_path(OMOP_input_dir, "provider")
             provider_df = data_loader.load_table(provider_fp) if provider_fp else None
             if provider_df is None:
                 logger.warning(
-                    "No provider table found in the input directory: visits get no specialty."
+                    "No provider table found in the input directory: no event gets a provider specialty."
                 )
                 specialty_lookup = False
             else:
-                specialty_lookup = provider_specialty_lookup(provider_df, concept_df)
-        if specialty_lookup is False or "provider_id" not in table_df.collect_schema():
+                # One row per provider, joined to every batch of the large event tables: read it once.
+                specialty_lookup = (
+                    provider_specialty_lookup(provider_df, concept_df).collect().lazy()
+                )
+        if (
+            not on
+            or specialty_lookup is False
+            or "provider_id" not in table_df.collect_schema()
+        ):
             return table_df.with_columns(
-                pl.lit(None, dtype).alias(c) for c, dtype in SPECIALTY_COLUMNS.items()
+                pl.lit(None, SPECIALTY_COLUMNS[c]).alias(new)
+                for c, new in columns.items()
             )
         return table_df.with_columns(pl.col("provider_id").cast(pl.Int64)).join(
-            specialty_lookup, on="provider_id", how="left"
+            specialty_lookup.select(
+                "provider_id", *(pl.col(c).alias(new) for c, new in columns.items())
+            ),
+            on="provider_id",
+            how="left",
         )
 
-    def join_visit_context(table_df: pl.LazyFrame) -> pl.LazyFrame:
-        """The care site's name and the provider's specialty of a visit or visit_detail table."""
-        return maybe_join_specialty(maybe_join_care_site(table_df))
+    def join_event_context(table: str, table_df: pl.LazyFrame) -> pl.LazyFrame:
+        """Context the spec reads beyond the table's own columns. A visit or visit_detail table gets its care
+        site's name and its provider's specialty (`visit_specialty`), the other `PROVIDER_TABLES` the specialty
+        of the event's own provider (`provider_specialty`). `visit_detail_id` and the procedure end are null
+        unless the options `visit_detail_id` and `procedure_end` are on; a CDM 5.3 procedure has no end."""
+        if table in care_site_tables:
+            table_df = maybe_join_specialty(
+                maybe_join_care_site(table_df),
+                {c: c for c in SPECIALTY_COLUMNS},
+                cfg.get("visit_specialty", True),
+            )
+        elif table in PROVIDER_TABLES:
+            table_df = maybe_join_specialty(
+                table_df,
+                {"visit_specialty": "provider_specialty"},
+                cfg.get("provider_specialty", True),
+            )
+        schema = table_df.collect_schema()
+        if "visit_detail_id" in schema:
+            table_df = table_df.with_columns(
+                pl.col("visit_detail_id").cast(pl.Int64)
+                if cfg.get("visit_detail_id", False)
+                else pl.lit(None, pl.Int64).alias("visit_detail_id")
+            )
+        if table == "procedure_occurrence":
+            table_df = table_df.with_columns(
+                pl.lit(None, dtype).alias(c)
+                for c, dtype in PROCEDURE_END_COLUMNS.items()
+                if c not in schema or not cfg.get("procedure_end", False)
+            )
+        return table_df
 
     def write_through(table: str, columns: list[str], keys: list[list[str]]) -> None:
         """Write a table the spec reads but no preprocessor produces, typically a join target (provider,
@@ -788,8 +844,7 @@ def main(cfg: DictConfig) -> None:
                 start=1,
             ):
                 processed_df = fn(df, concept_df, patient_df)
-                if tbl_prefix in care_site_tables:
-                    processed_df = join_visit_context(processed_df)
+                processed_df = join_event_context(tbl_prefix, processed_df)
 
                 processed_df = processed_df.with_columns(table_name=pl.lit(tbl_prefix))
                 part_fp = temp_out_dir / f"part_{batch_idx:05d}.parquet"
@@ -834,8 +889,7 @@ def main(cfg: DictConfig) -> None:
                     f"Skipping {tbl_prefix} as it is empty after preprocessing (potentially due to filtering subjects)."
                 )
                 continue
-            if tbl_prefix in care_site_tables:
-                processed_df = join_visit_context(processed_df)
+            processed_df = join_event_context(tbl_prefix, processed_df)
 
             processed_df = processed_df.with_columns(table_name=pl.lit(tbl_prefix))
             if processed_df.limit(1).collect().is_empty():
@@ -869,8 +923,7 @@ def main(cfg: DictConfig) -> None:
             selector
         )
         processed_df = functions[table](empty, concept_df, patient_df)
-        if table in care_site_tables:
-            processed_df = join_visit_context(processed_df)
+        processed_df = join_event_context(table, processed_df)
         processed_df.with_columns(table_name=pl.lit(table)).sink_parquet(
             MEDS_input_dir / f"{table}.parquet"
         )

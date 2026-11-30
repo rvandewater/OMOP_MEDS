@@ -32,6 +32,8 @@ START_OF_DAY = {
     ("visit_detail", "visit_detail_specialty"),
     ("observation_period", "observation_period"),
 }
+#: Events of columns CDM 5.4 added, so a 5.3 config does not keep their date.
+ADDED_IN_5_4 = {("procedure_occurrence", "procedure_end")}
 #: Times resolved in pre-MEDS: birth, death and the note's last-edit-aware `preferred_time`.
 PRE_RESOLVED = {
     ("person_birth_death", "age"),
@@ -63,6 +65,8 @@ def test_every_unknown_time_falls_back_to_its_date(version):
         else:
             fallback = f"(${stem}_date @ 11:59:59 p.m.)"
         assert time in {fallback, f"${stem}_datetime ?? {fallback}"}, (table, event)
+        if version == "5.3" and (table, event) in ADDED_IN_5_4:
+            continue
         assert f"{stem}_date" in CONFIGS[version][table]["output_data_cols"], (
             table,
             event,
