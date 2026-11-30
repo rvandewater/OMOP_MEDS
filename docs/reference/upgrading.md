@@ -58,6 +58,27 @@ The OMOP 5.4 `visit_occurrence` and `visit_detail` blocks asked for `admitted_so
 pre-MEDS output from OMOP 5.4 data lacked them. They are now kept; no event reads them, so the MEDS events are
 unchanged.
 
+## OMOP 5.3 visit columns under their CDM 5.4 names
+
+The pre-MEDS `visit_occurrence` and `visit_detail` tables of an OMOP 5.3 export now name the fields CDM 5.4 renamed
+by their 5.4 names, like those of 5.4 and 5.5 exports, so the event config reads the same columns from every version
+(see [OMOP CDM versions](../convert/omop-versions.md#the-same-columns-from-every-version)):
+
+| Table                                 | CDM 5.3 name (input)          | Pre-MEDS column (CDM 5.4 name) |
+| ------------------------------------- | ----------------------------- | ------------------------------ |
+| `visit_occurrence` and `visit_detail` | `admitting_source_concept_id` | `admitted_from_concept_id`     |
+| `visit_occurrence` and `visit_detail` | `admitting_source_value`      | `admitted_from_source_value`   |
+| `visit_occurrence` and `visit_detail` | `discharge_to_concept_id`     | `discharged_to_concept_id`     |
+| `visit_occurrence` and `visit_detail` | `discharge_to_source_value`   | `discharged_to_source_value`   |
+| `visit_detail`                        | `visit_detail_parent_id`      | `parent_visit_detail_id`       |
+
+The input files keep their CDM 5.3 names: `column_renames` in `omop_5.3.yaml` renames them when they are read. A
+[site pre-MEDS config](../tutorials/custom-config.md#change-the-pre-meds-table-configs) or a copy of the spec that
+names one of the old 5.3 columns of these tables (in `output_data_cols`, `concept_lookup_cols`, or an event's
+`$column`) must switch to the 5.4 name; the old name is no longer a pre-MEDS column. The 5.3 `visit_occurrence`
+block now also keeps `visit_concept_id` and `visit_source_concept_id`, as the 5.4 and 5.5 blocks do. No packaged
+event read the renamed columns, so the MEDS events are unchanged.
+
 ## From MEDS-Extract 0.6
 
 MEDS-Extract 0.7 changed the pipeline and event (MESSY) config formats. The configs shipped here are already ported,

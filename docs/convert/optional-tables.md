@@ -70,9 +70,10 @@ Each episode gives `EPISODE//<vocabulary_id>//<concept_code>//start` at its star
 disease), else `episode_source_concept_id`. Both events carry:
 
 - `episode_object`, an [extension column](../getting-started/output.md): what the episode is about, the
-    `vocabulary_id//concept_code` of `episode_object_concept_id` (e.g. a HemOnc regimen or the cancer condition); null
-    for a concept 0 or one missing from the `concept` table. It is a column rather than part of the code, so that the
-    code stays one of the few episode kinds.
+    `vocabulary_id//concept_code` of `episode_object_concept_id` (e.g. a HemOnc regimen or the cancer condition), a
+    [`code` lookup](../reference/options.md#pre-meds-table-configs): `concept_id//<id>` for a concept missing from the
+    `concept` table, null for concept 0. It is a column rather than part of the code, so that the code stays one of the
+    few episode kinds.
 - the start event: `numeric_value`, the `episode_number` (e.g. the line of therapy).
 
 !!! warning "Episodes are abstracted after the fact"
