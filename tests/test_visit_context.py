@@ -1,7 +1,7 @@
 """Visit context: admission source and discharge destination, the previous visit, the event's own provider's
 specialty, `visit_detail_id`, the procedure end and the cause of death."""
 
-from datetime import datetime
+from datetime import date, datetime, time
 from pathlib import Path
 
 import polars as pl
@@ -131,11 +131,28 @@ def _stage_context(version: str, raw: Path) -> dict:
     }
 
 
+# The tables whose times place the visit context events: their visit, segment, procedure end and death.
+CONTEXT_TABLES = ("visit_occurrence", "visit_detail", "procedure_occurrence", "death")
+
+
+def _midnights(raw: Path) -> None:
+    """Every time of the context tables at 00:00:00 of its date, as an export fills unknown times."""
+    for table in CONTEXT_TABLES:
+        df = pl.read_csv(raw / f"{table}.csv", infer_schema=False)
+        df.with_columns(
+            (pl.col(c).str.slice(0, 10) + " 00:00:00").alias(c)
+            for c in df.columns
+            if c.endswith("_datetime")
+        ).write_csv(raw / f"{table}.csv")
+
+
 def _run(
-    tmp: Path, version: str, *overrides: str
+    tmp: Path, version: str, *overrides: str, midnights: bool = False
 ) -> tuple[pl.DataFrame, pl.DataFrame, dict]:
     raw = tmp / "raw"
     staged = _stage_context(version, raw)
+    if midnights:
+        _midnights(raw)
     args = ["skip_stages=[sumeds_enrich]"]
     if overrides:
         args.append(f"overrides=[{','.join(repr(o) for o in overrides)}]")
@@ -160,6 +177,17 @@ def no_specialty_5_4(tmp_path_factory):
         tmp_path_factory.mktemp("context_5_4"),
         "5.4",
         "++stage_cfg.provider_specialty=false",
+    )
+
+
+@pytest.fixture(scope="module")
+def unknown_midnights_5_4(tmp_path_factory):
+    """CDM 5.4 with every visit, segment, procedure and death time at midnight, all of them unknown times."""
+    return _run(
+        tmp_path_factory.mktemp("context_midnight_5_4"),
+        "5.4",
+        "++stage_cfg.midnight_is_unknown_time=true",
+        midnights=True,
     )
 
 
@@ -320,3 +348,67 @@ def test_a_procedure_end_at_its_end_time(default_5_3, no_specialty_5_4):
         .sort(pl.all())
         .equals(_context_codes(default).select(columns).sort(pl.all()))
     )
+
+
+def test_unknown_times_never_place_context_before_it_is_known(unknown_midnights_5_4):
+    """With only dates known, the context lands at the end of its date, never before what it describes.
+
+    The visit and segment starts fall back to 00:00 (anchors), but their admission source to 23:59:59; the
+    discharge destination stays with the visit (segment) end, the procedure end and the cause of death at the end
+    of their dates, the cause at the death itself.
+    """
+    events, *_ = unknown_midnights_5_4
+    end_of_day = pl.col("time").dt.time() == time(23, 59, 59)
+    context = _context_codes(events)
+    procedure_ends = events.filter(
+        (pl.col("table_name") == "procedure_occurrence")
+        & pl.col("code").str.ends_with("//end")
+    )
+    deaths = events.filter(pl.col("code") == "MEDS_DEATH")
+    # The staged context, at least one event of each kind.
+    assert context["code"].str.extract(r"^([A-Z_]+)//").unique().sort().to_list() == [
+        "ADMITTED_FROM",
+        "DEATH_CAUSE",
+        "DISCHARGED_TO",
+        "VISIT_DETAIL_ADMITTED_FROM",
+        "VISIT_DETAIL_DISCHARGED_TO",
+    ]
+    assert procedure_ends.height == 2
+    for kind in (context, procedure_ends, deaths):
+        assert kind.filter(~end_of_day).height == 0
+
+    def anchors(table: str, suffix: str) -> pl.DataFrame:
+        key = "visit_detail_id" if table == "visit_detail" else "visit_occurrence_id"
+        return events.filter(
+            (pl.col("table_name") == table) & pl.col("code").str.ends_with(suffix)
+        ).select(key, anchor="time")
+
+    for table, prefix in (("visit_occurrence", ""), ("visit_detail", "VISIT_DETAIL_")):
+        key = "visit_detail_id" if table == "visit_detail" else "visit_occurrence_id"
+        admitted = context.filter(
+            pl.col("code").str.starts_with(f"{prefix}ADMITTED_FROM//")
+        )
+        discharged = context.filter(
+            pl.col("code").str.starts_with(f"{prefix}DISCHARGED_TO//")
+        )
+        starts = admitted.join(anchors(table, "//start"), on=key)
+        ends = discharged.join(anchors(table, "//end"), on=key)
+        assert starts.height == admitted.height > 0
+        assert ends.height == discharged.height > 0
+        # The start anchor at 00:00, its admission source at the end of the same date.
+        assert (starts["anchor"].dt.time() == time(0)).all()
+        assert (starts["time"].dt.date() == starts["anchor"].dt.date()).all()
+        # The discharge destination exactly at the end, never earlier.
+        assert (ends["time"] == ends["anchor"]).all()
+
+    assert (
+        context.filter(pl.col("code").str.starts_with("DEATH_CAUSE//"))
+        .select("subject_id", "time")
+        .join(deaths.select("subject_id", "time"), on=["subject_id", "time"])
+        .height
+        == 2
+    )
+    assert procedure_ends["time"].dt.date().sort().to_list() == [
+        date(2150, 1, 2),
+        date(2150, 1, 3),
+    ]

@@ -19,7 +19,9 @@ visit. See the Book of OHDSI on [visits](https://ohdsi.github.io/TheBookOfOhdsi/
 and the [THEMIS visit conventions](https://ohdsi.github.io/Themis/visit_occurrence.html).
 
 The start event also carries the person's previous visit, `preceding_visit_occurrence_id`, in the column of that name
-(null when the source does not fill it). The previous visit is known at admission.
+(null when the source does not fill it). Which visit came before is known at admission, but the previous visit need
+not be over: in exports with overlapping visits it can end after this one starts (see
+[Joining events on their visit](#joining-events-on-their-visit)).
 
 ### Persons without visits
 
@@ -73,6 +75,16 @@ transfers apart from the visit's admission and discharge, as `VISIT_DETAIL//` do
 - The source is known at admission, but it is not an anchor like the visit start: with only a start date it is timed at
     the end of that date, as other events are (see [Date-only and midnight times](times.md#unknown-times)).
 
+### Joining events on their visit
+
+`visit_occurrence_id`, `visit_detail_id` and `preceding_visit_occurrence_id` are OMOP row IDs, not events, and an
+event carries them from its first moment: a diagnosis made on the first morning of a stay has the stay's
+`visit_occurrence_id`, and, through it, the stay's end and discharge destination, which happen later. Each event is
+timed when it is known, but a join on these IDs is not. Nor do the IDs bound an event in time: exports link
+events dated before their visit's start or after its end, often days after for notes. When building features or labels, join an event only to the
+events of its visit (or segment) at or before the prediction time, not to the whole visit; in ACES, use predicates on
+the events and their times rather than on the IDs.
+
 ## Provider specialty
 
 OMOP keeps specialty only on the provider
@@ -95,7 +107,8 @@ table gives a warning and no specialty. Turn it off with `"overrides=['++stage_c
 The events of conditions, drugs, procedures, measurements, observations, devices and notes name their own provider
 too, often another one than the visit's. With `provider_specialty` (on by default), they carry its specialty, coded
 the same way, in a `provider_specialty` [extension column](../getting-started/output.md); there is no event of it. The
-provider is known when the event is recorded, so the column does not leak. Turn it off with
+provider is known when the event is recorded. The `provider` table, though, holds one specialty per provider, usually
+the current one at the export, which can differ from the specialty at the time of an older event. Turn it off with
 `"overrides=['++stage_cfg.provider_specialty=false']"`.
 
 To give **every event of a visit** its specialty, not only the start event, add
