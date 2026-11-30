@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 
 import polars as pl
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from meds import CodeMetadataSchema
@@ -138,7 +139,9 @@ def test_local_e2e_demo_resources(local_demo_cohort: Path):
         "tables_to_ignore_removed",
         "custom_config",
         "cdm_release_date",
+        "source_release_date",
         "vocabulary_version",
+        "cdm_metadata",
     ):
         assert absent not in settings, absent
     # The configs used are hashed on every run; an editable or source install is named, as it is unverifiable.
@@ -212,6 +215,10 @@ def test_local_e2e_demo_codes_metadata_is_valid_and_described(local_demo_cohort:
     # table holds the MIMIC-IV local concepts, which must be described.
     observation = codes.filter(pl.col("tables").list.contains("observation"))
     assert observation["description"].is_not_null().sum() > 0
+    # So do the concept's domain and class, as strings.
+    assert observation["domain_id"].is_not_null().sum() > 0
+    assert observation["concept_class_id"].is_not_null().sum() > 0
+    assert codes_table.schema.field("domain_id").type == pa.string()
 
 
 # Downloads from PhysioNet, which is slow and flaky from CI runners: runs on pushes to main, on a schedule

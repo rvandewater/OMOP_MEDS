@@ -44,6 +44,8 @@ Every code in the data, once, with its OMOP concept:
 | `parent_codes`                  | the `vocabulary_id//concept_code` of every concept it "Maps to", then suMEDS's vocabulary ancestors |
 | `concept_id`                    | the OMOP concept the code was built from                                                            |
 | `vocabulary_id`, `concept_code` | the concept's vocabulary and code                                                                   |
+| `domain_id`, `concept_class_id` | the concept's domain (e.g. `Condition`) and class (e.g. `Clinical Finding`)                         |
+| `standard_concept`              | `S` for a standard concept, `C` for a classification concept, else null                             |
 | `occurrence_count`              | how many events have the code                                                                       |
 | `tables`                        | the OMOP tables it comes from                                                                       |
 

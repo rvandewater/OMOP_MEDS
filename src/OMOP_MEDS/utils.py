@@ -10,6 +10,8 @@ from meds import CodeMetadataSchema
 from omegaconf import OmegaConf
 from sumeds import EnrichmentConfig, enrich_metadata
 
+from .pre_meds_utils import CONCEPT_ATTRIBUTES
+
 logger = logging.getLogger(__name__)
 
 # polars writes strings as Arrow `large_string`, which `meds.CodeMetadataSchema` rejects for `code`,
@@ -28,6 +30,7 @@ CODES_METADATA_COLUMNS = [
     "vocabulary_id",
     "concept_id",
     "concept_code",
+    *CONCEPT_ATTRIBUTES,
     "description",
     "parent_codes",
 ]
@@ -263,14 +266,17 @@ def _concept_column(
 def _concept_metadata(codes_source: Path) -> pl.DataFrame:
     """One row per concept_id from the pre-MEDS `codes.parquet` (older runs wrote one row per "Maps to")."""
     df = pl.scan_parquet(codes_source)
-    if "concept_code" not in df.collect_schema().names():
-        df = df.with_columns(pl.lit(None, dtype=pl.String).alias("concept_code"))
+    columns = df.collect_schema().names()
+    df = df.with_columns(
+        pl.lit(None, dtype=pl.String).alias(c)
+        for c in ("concept_code", *CONCEPT_ATTRIBUTES)
+        if c not in columns
+    )
     return (
         df.explode("parent_codes")
         .group_by("concept_id")
         .agg(
-            pl.col("vocabulary_id").first(),
-            pl.col("concept_code").first(),
+            pl.col("vocabulary_id", "concept_code", *CONCEPT_ATTRIBUTES).first(),
             pl.col("description").first(),
             pl.col("parent_codes").drop_nulls().unique().sort(),
         )
@@ -327,7 +333,8 @@ def enrich_codes_metadata_with_athena(
       rather than the code itself;
     * null parent codes get the `vocabulary_id//concept_code` of the concepts it "Maps to": the source
       relationships, else Athena's, with target codes from the source `concept` table, else Athena's;
-    * a null `vocabulary_id` / `concept_code` is taken from Athena.
+    * a null `vocabulary_id` / `concept_code` is taken from Athena, as are the `CONCEPT_ATTRIBUTES` of a
+      concept missing from the source `concept` table.
     """
     athena_csv_dir = Path(athena_csv_dir)
     codes = pl.from_arrow(pq.read_table(codes_fp))
@@ -379,14 +386,14 @@ def enrich_codes_metadata_with_athena(
     )
     athena_keys = (
         _scan_athena_csv(athena_csv_dir / "CONCEPT.csv", ["concept_id"])
-        .select("concept_id", "vocabulary_id", "concept_code")
+        .select("concept_id", "vocabulary_id", "concept_code", *CONCEPT_ATTRIBUTES)
         .filter(
             pl.col("concept_id").is_in(key_ids)
             & ~pl.col("concept_id").is_in(source_keys["concept_id"].implode())
         )
         .collect(engine="streaming")
     )
-    keys = pl.concat([source_keys, athena_keys]).with_columns(
+    keys = pl.concat([source_keys, athena_keys], how="diagonal").with_columns(
         key=pl.concat_str("vocabulary_id", "concept_code", separator="//")
     )
 
@@ -403,6 +410,7 @@ def enrich_codes_metadata_with_athena(
         "_description",
         _vocabulary_id=pl.col("vocabulary_id"),
         _concept_code=pl.col("concept_code"),
+        **{f"_{c}": pl.col(c) for c in CONCEPT_ATTRIBUTES},
     )
     parents = (
         maps_to.join(keys.select(target_id="concept_id", key="key"), on="target_id")
@@ -418,6 +426,7 @@ def enrich_codes_metadata_with_athena(
                 "description",
                 "vocabulary_id",
                 "concept_code",
+                *CONCEPT_ATTRIBUTES,
                 "parent_codes",
             )
         )
