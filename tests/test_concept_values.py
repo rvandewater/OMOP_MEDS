@@ -69,6 +69,7 @@ def test_concept_lookups_of_each_versions_blocks(version):
             "operator_concept_id": "code",
         },
         "drug_exposure": {"route_concept_id": "code"},
+        "condition_occurrence": {"condition_status_concept_id": "code"},
         "specimen": {"unit_concept_id": "concept_code"},
         "dose_era": {"unit_concept_id": "concept_code"},
         "death": {"cause_concept_id": "code"},
@@ -80,6 +81,12 @@ def test_concept_lookups_of_each_versions_blocks(version):
             "admitted_from_concept_id": "code",
             "discharged_to_concept_id": "code",
         },
+        # episode is new in CDM 5.4.
+        **(
+            {"episode": {"episode_object_concept_id": "code"}}
+            if version != "5.3"
+            else {}
+        ),
     }
     concept_df = CONCEPTS.lazy().with_columns(pl.col("concept_id").cast(pl.Int64))
     person_df = pl.LazyFrame(

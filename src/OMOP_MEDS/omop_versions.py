@@ -42,7 +42,7 @@ TABLE_BLOCK_KEYS = frozenset(
 #: The `common.yaml` settings a site config may replace: those read on every run. The others (`subject_id`,
 #: `admission_id`, `raw_data_extensions`) are read once, on import, so a site could not change them.
 SITE_COMMON_KEYS = frozenset(
-    {"metadata_cols_to_drop", "output_data_cols", "nlp_features"}
+    {"metadata_cols_to_drop", "output_data_cols", "nlp_features", "known_at_visit_end"}
 )
 #: The `datetime_resolver` options that name input columns.
 RESOLVER_COLUMN_KEYS = (
@@ -51,7 +51,8 @@ RESOLVER_COLUMN_KEYS = (
     "override_datetime_col",
     "override_date_col",
 )
-#: Configured columns that are in no CDM version: extensions that some exports add, so an input may lack them.
+#: Configured columns that are in no CDM version: extensions that some exports add, so an input may lack them, and
+#: the columns note_nlp gets from its parent note before its block applies (`note_nlp_with_parent_note`).
 EXTENSION_COLUMNS = {
     "note": {
         # Last-edit times that keep notes from leaking into earlier predictions.
@@ -63,6 +64,7 @@ EXTENSION_COLUMNS = {
         "language_source_value",
     },
     "condition_era": {"condition_occurrence_duration", "condition_occurrence_length"},
+    "note_nlp": {"visit_occurrence_id", "preferred_time"},
 }
 
 

@@ -87,7 +87,7 @@ measurement:
       "measurement_date",
       "measurement_datetime",
       #        "measurement_time",
-      #        "measurement_type_concept_id",
+      "measurement_type_concept_id",
       #        "operator_concept_id",
       "value_as_number",
       #        "value_as_concept_id",
@@ -269,28 +269,13 @@ dose_era:
   concept_lookup_cols:
     unit_concept_id: concept_code
   concept_cols: ["vocabulary_id", "concept_code"]
-#note_nlp:
-#    reference_cols: ["note_type_concept_id" ] # TODO check if correct join column
-#    output_data_cols:
-#        [
-#          "note_nlp_id",
-#          "note_id",
-#          "note_date",
-#          "note_datetime",
-#          "note_type_concept_id",
-#          "note_text",
-#          "encoding_concept_id",
-#          "language_concept_id",
-#          "provider_id",
-#          "visit_occurrence_id",
-#          "visit_detail_id",
-#          "note_source_value",
-#          "source_concept_id",
-#          "source_concept_name",
-#          "encoding_source_value",
-#          "language_source_value",
-#        ]
-#    concept_cols: []
+# Concepts an NLP system extracted from notes, converted with note_nlp=true (off by default). Every row is timed at
+# its parent note's preferred_time (joined on note_id with the note's person and visit, before this block applies),
+# never at nlp_date/nlp_datetime, which is when the NLP system ran. Rows with term_exists = 'N' are dropped. snippet,
+# offset and lexical_variant are note text and are never kept.
+note_nlp:
+  reference_cols: ["note_nlp_concept_id", "note_nlp_source_concept_id"]
+  output_data_cols: ["note_id", "visit_occurrence_id", "preferred_time"]
 
 condition_occurrence:
   reference_cols: ["condition_concept_id", "condition_source_concept_id"]
@@ -312,6 +297,11 @@ condition_occurrence:
       "condition_status_source_value",
       "condition_status_concept_id",
     ]
+  # The diagnosis's status (admitting, primary, discharge, ...) as `condition_status_code`, the
+  # `condition_status` of the condition events. A discharge-type status is settled at discharge: see
+  # billing_leak_guard (common.yaml).
+  concept_lookup_cols:
+    condition_status_concept_id: code
   concept_cols:
     [
       "vocabulary_id",
@@ -453,10 +443,34 @@ condition_era:
   concept_cols: ["vocabulary_id", "concept_code"]
 #TODO: how to handle source
 # TODO incorporate provider, cost, concept_relationship, vocabulary, fact_relationship,
-# TODO: location, cohort_attribute, cdm_source, metadata, payer_plan_period
+# TODO: location, cohort_attribute, cdm_source, metadata
 
-# TODO add episode, episode_event (not in the MIMIC demo)
+# Health plan enrolment periods, converted with payer_plan_period=true (off by default). Enrolment can be recorded
+# retroactively (e.g. backdated Medicaid eligibility): a period may enter the data only after its start date.
+payer_plan_period:
+  reference_cols: ["payer_concept_id", "payer_source_concept_id"]
+  output_data_cols:
+    [
+      "payer_plan_period_start_date",
+      "payer_plan_period_end_date",
+      "payer_source_value",
+    ]
 
+# Disease and treatment episodes (oncology), CDM 5.4+, converted with episode=true (off by default). Episodes are
+# abstracted after the fact: their boundaries, numbers and existence can depend on later data. episode_event is not
+# converted.
+episode:
+  reference_cols: ["episode_concept_id", "episode_source_concept_id"]
+  output_data_cols:
+    [
+      "episode_start_date",
+      "episode_start_datetime",
+      "episode_end_date",
+      "episode_end_datetime",
+      "episode_number",
+    ]
+  concept_lookup_cols:
+    episode_object_concept_id: code
 #provider:
 #  reference_cols: [ "provider_source_concept_id" ]
 #  output_data_cols: [

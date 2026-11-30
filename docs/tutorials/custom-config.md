@@ -222,12 +222,10 @@ etl:
   pre_stages:
     - omop_pre_meds:
         tables_to_ignore: # the default list ...
-          - note_nlp
           - fact_relationship
           - location
           - care_site
           - provider
-          - payer_plan_period
           - cost
           - metadata
           - cdm_source
@@ -241,7 +239,7 @@ etl:
           - concept_metadata
           - concept_relationship_metadata
           # ... and yours
-          - episode
+          - cohort
           - episode_event
 ```
 

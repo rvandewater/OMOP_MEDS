@@ -17,3 +17,39 @@ metadata_cols_to_drop: # optional, removes metadata columns when scanning (lazil
 #  output_data_cols:
 #    - note_date
 #    - note_type_concept_id
+# Rows known only at their visit's end, which `billing_leak_guard: true` (off by default) moves to
+# max(event time, visit end) when their visit_occurrence_id names a visit with an end. Billing and claim records,
+# and diagnoses settled at discharge, are coded at or after discharge but often dated at the visit's start: left
+# there, they leak into every prediction made during the stay (see docs/convert/record-type.md). Each key is a
+# column, each value the concept ids that mark a row; a row matching any rule is moved. `type_concept_id` stands
+# for each table's own `*_type_concept_id`. A site config may replace this list (`pre_meds_config`).
+known_at_visit_end:
+  # OMOP Type Concept vocabulary (2020, Vocabulary-v5.0 working/manual_changes/2020/2020-08-20.sql). Exports
+  # that still use the deprecated per-domain type concepts (Condition Type, Procedure Type, ...) need theirs added.
+  type_concept_id:
+    - 32821 # EHR billing record
+    - 32823 # EHR discharge record
+    - 32824 # EHR discharge summary
+    - 32810 # Claim
+    - 32812 # Claim discharge record
+    - 32816 # Dental claim
+    - 32844 # Facility claim
+    - 32845 # Facility claim detail
+    - 32846 # Facility claim header
+    - 32853 # Inpatient claim
+    - 32854 # Inpatient claim detail
+    - 32855 # Inpatient claim header
+    - 32859 # Outpatient claim
+    - 32860 # Outpatient claim detail
+    - 32861 # Outpatient claim header
+    - 32869 # Pharmacy claim
+    - 32871 # Professional claim
+    - 32872 # Professional claim detail
+    - 32873 # Professional claim header
+    - 32886 # Vision claim
+  # OMOP Condition Status vocabulary (same file): diagnoses settled at discharge.
+  condition_status_concept_id:
+    - 32896 # Discharge diagnosis
+    - 32903 # Primary discharge diagnosis
+    - 32909 # Secondary discharge diagnosis
+    - 32902 # Primary diagnosis

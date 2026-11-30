@@ -76,6 +76,11 @@ DEMO_EVENT_COLUMNS = {
     "route",
     "refills",
     "days_supply",
+    # Each event's provenance (its `*_type_concept_id`), and a condition's status.
+    "record_type",
+    "condition_status",
+    # What an episode is about; null without episode=true (the demo has no episode table).
+    "episode_object",
     # The event's own provider's specialty and its visit_detail_id (both null in the demo) and, on visit
     # starts, the previous visit.
     "provider_specialty",
