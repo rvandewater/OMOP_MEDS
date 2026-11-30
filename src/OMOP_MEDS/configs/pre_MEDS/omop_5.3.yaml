@@ -9,8 +9,9 @@
 #     field in column_renames, which tests/test_omop_versions.py checks.
 #   concept_cols: columns kept from the concept join.
 #   concept_lookup_cols: `<x>_concept_id: concept_code | concept_name | code`; adds that field of the concept as
-#     `<x>_concept_code` or `<x>_concept_name` (null for concept 0 or a concept missing from the vocabulary);
-#     `code` adds `<x>_code`, its `vocabulary_id//concept_code`, else `<x>_source_value//<text>`.
+#     `<x>_concept_code` or `<x>_concept_name` (null for concept 0 or a concept missing from the vocabulary).
+#     `code` adds `<x>_code`: `vocabulary_id//concept_code`, else `<x>_source_value//<text>`, else
+#     `concept_id//<id>` for a concept missing from the vocabulary; and `<x>_code_concept_id`, its concept.
 #   datetime_resolver: builds `preferred_time` from a primary and an optional later (last-edit) timestamp.
 #   column_renames: `<CDM 5.3 name>: <CDM 5.4 name>` of the fields CDM 5.4 renamed
 #     (https://ohdsi.github.io/CommonDataModel/cdm54Changes.html). Input columns are renamed first, so the
@@ -121,6 +122,7 @@ visit_occurrence:
   output_data_cols:
     [
       "visit_occurrence_id",
+      "visit_concept_id",
       "visit_start_date",
       "visit_start_datetime",
       "visit_end_date",
@@ -129,6 +131,7 @@ visit_occurrence:
       "provider_id",
       "care_site_id",
       "visit_source_value",
+      "visit_source_concept_id",
       "admitted_from_concept_id",
       "admitted_from_source_value",
       "discharged_to_concept_id",

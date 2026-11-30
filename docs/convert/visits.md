@@ -59,8 +59,8 @@ events of the visit, and of each `visit_detail` segment:
 | segment, from / to | `VISIT_DETAIL_ADMITTED_FROM//...`, `VISIT_DETAIL_DISCHARGED_TO//...` | the segment's start / end                       |
 
 The code is the concept's `vocabulary_id//concept_code`, e.g. `ADMITTED_FROM//CMS Place of Service//23`, else the
-free-text source value as `admitted_from_source_value//<text>` (`discharged_to_source_value//<text>`), else there is no
-event. The concepts are described in `codes.parquet` like other codes. The `VISIT_DETAIL_` prefix keeps a segment's
+free-text source value as `admitted_from_source_value//<text>` (`discharged_to_source_value//<text>`), else, for a
+concept missing from the dataset's `concept` table, `concept_id//<id>`, else there is no event. The concepts are described in `codes.parquet` like other codes. The `VISIT_DETAIL_` prefix keeps a segment's
 transfers apart from the visit's admission and discharge, as `VISIT_DETAIL//` does for the segments themselves.
 
 - **The destination is known only at discharge**, so its event is at the visit's end, never at its start, where it

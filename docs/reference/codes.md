@@ -46,7 +46,9 @@ The admission source and discharge destination of visits (`ADMITTED_FROM//`, `DI
 [Visits](../convert/visits.md#admission-source-and-discharge-destination)), and the cause of death (`DEATH_CAUSE//`)
 are coded by a concept that is not the row's own: its `vocabulary_id//concept_code` after the prefix, e.g.
 `DEATH_CAUSE//SNOMED//233604007`. Without a concept (0 or null), the source value is the code, as
-`<column>//<text>`, e.g. `DEATH_CAUSE//cause_source_value//I21.9`; without either there is no event, not an `UNK` one.
+`<column>//<text>`, e.g. `DEATH_CAUSE//cause_source_value//I21.9`; a concept missing from the dataset's `concept`
+table without a source value keeps its id, as `concept_id//<id>`; without either there is no event, not an `UNK`
+one.
 
 ## Era prefixes: `CONDITION_ERA//`, `DRUG_ERA//`, `DOSE_ERA//`
 
