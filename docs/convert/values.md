@@ -18,9 +18,10 @@ input leaves empty gives a null.
     lost. A result with a number keeps no text (its `value_source_value` is usually the same number).
 - **Operators.** A censored result such as `<0.01` is stored by OMOP as `value_as_number` 0.01 with the operator
     concept 4171756 (`<`); without `value_operator` it reads as exactly 0.01. The operator concepts are those of the
-    `Meas Value Operator` domain (`<`, `<=`, `=`, `>=`, `>`), written like `visit_specialty`: their
-    `vocabulary_id//concept_code` from the input's own concept table, null for concept 0 or a concept missing from
-    it. `=` means the same as no operator. `numeric_value` keeps the bound.
+    `Meas Value Operator` domain (`<`, `<=`, `=`, `>=`, `>`), written as a
+    [`code` lookup](../reference/options.md#pre-meds-table-configs): their `vocabulary_id//concept_code` from the
+    input's own concept table, `concept_id//<id>` for a concept missing from it, null for concept 0. `=` means the same
+    as no operator. `numeric_value` keeps the bound.
 - **Reference ranges** are the site's normal range for the test, for abnormal flags or cross-site normalisation.
 
 ## Drug exposures
@@ -33,7 +34,8 @@ input leaves empty gives a null.
 | `text_value`          | `//end`   | `stop_reason`                                 | off     |
 
 - **Route** is the route concept as `<vocabulary_id>//<concept_code>` (e.g. `SNOMED//26643006`, oral), or, without
-    one, `route_source_value//<text>`, the form of the [provider specialty](visits.md#provider-specialty). IV and oral
+    one, `route_source_value//<text>`, the form of the [provider specialty](visits.md#provider-specialty) (a
+    [`code` lookup](../reference/options.md#pre-meds-table-configs)). IV and oral
     forms of a drug often map to the same ingredient concept; the route tells them apart.
 - **`drug_exposure_details`** (off by default) keeps `refills`, `days_supply` and `stop_reason`, which are mostly empty
     in real exports. Turn it on with `"overrides=['++stage_cfg.drug_exposure_details=true']"`; it is recorded in

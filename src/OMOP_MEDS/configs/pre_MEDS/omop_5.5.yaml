@@ -6,12 +6,14 @@
 # Each block names an OMOP table and how its rows are prepared for event conversion (event_configs.yaml):
 #   reference_cols: concept ID columns joined to the concept table to build the event code. List the mapped
 #     `*_concept_id` before its `*_source_concept_id`: the first is preferred, unless prefer_source=True.
-#   output_data_cols: columns kept in the pre-MEDS output. A listed column missing from the input is left out,
-#     with a warning; use the CDM 5.5 field names, which tests/test_omop_versions.py checks.
+#   output_data_cols: columns kept in the pre-MEDS output. A listed CDM column missing from the input is added
+#     as nulls, any other is left out, with a warning; use the CDM 5.5 field names, which
+#     tests/test_omop_versions.py checks.
 #   concept_cols: columns kept from the concept join.
-#   concept_lookup_cols: `<x>_concept_id: concept_code | concept_name | code`; adds that field of the concept
-#     as `<x>_concept_code` or `<x>_concept_name`, or `vocabulary_id//concept_code` as `<x>_code` (null for
-#     concept 0 or a concept missing from the vocabulary).
+#   concept_lookup_cols: `<x>_concept_id: concept_code | concept_name | code`; adds that field of the concept as
+#     `<x>_concept_code` or `<x>_concept_name` (null for concept 0 or a concept missing from the vocabulary).
+#     `code` adds `<x>_code`: `vocabulary_id//concept_code`, else `<x>_source_value//<text>`, else
+#     `concept_id//<id>` for a concept missing from the vocabulary; and `<x>_code_concept_id`, its concept.
 #   datetime_resolver: builds `preferred_time` from a primary and an optional later (last-edit) timestamp.
 # Output data cols should never contain case_id or patient_id.
 person:

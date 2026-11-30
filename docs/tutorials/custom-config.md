@@ -388,8 +388,9 @@ repository if the spec names site tables or columns; it holds no data.
         has no released hashes to compare with, so `dataset.json` records `install: editable` (or `source`)
         instead; `config_sha256` still identifies the configs used. Record your fork's commit with the dataset
         yourself.
-    - **A misspelled column in a pre-MEDS config drops its data.** A listed column missing from the input is left
-        out, with a [warning](../reference/options.md#pre-meds-table-configs) that names it; the run goes on.
+    - **A misspelled column in a pre-MEDS config drops its data.** A listed column that is no CDM field and is missing
+        from the input is left out, with a [warning](../reference/options.md#pre-meds-table-configs) that names it;
+        the run goes on.
         `tests/test_omop_versions.py` catches names that are not CDM fields. (A misspelled column in the *spec*
         fails the run, see [above](#change-an-event), and so does an `etl.raw_source_id_columns` column no event
         emits, see [above](#drop-the-note-events).)

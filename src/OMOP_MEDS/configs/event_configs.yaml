@@ -150,7 +150,7 @@ drug_exposure:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
     time: $drug_exposure_start_datetime ?? ($drug_exposure_start_date @ 11:59:59 p.m.)
     numeric_value: $quantity
-    route: $route_code ?? f"route_source_value//{$route_source_value}"
+    route: $route_code
     refills: $refills
     days_supply: $days_supply
     visit_occurrence_id: $visit_occurrence_id
