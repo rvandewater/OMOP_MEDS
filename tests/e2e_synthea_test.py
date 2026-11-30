@@ -238,6 +238,12 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
     CodeMetadataSchema.validate(codes_table)
     codes = pl.from_arrow(codes_table)
     assert set(codes["code"]) == set(events["code"])
+    # Every code described by its concept also has the concept's domain and class.
+    described = codes.filter(pl.col("description").is_not_null())
+    assert described.select("domain_id", "concept_class_id").null_count().row(0) == (
+        0,
+        0,
+    )
     undescribed = codes.filter(
         pl.col("description").is_null()
         & ~pl.col("code").str.contains("SPECIALTY//specialty_source_value//")

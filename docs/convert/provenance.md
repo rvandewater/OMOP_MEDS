@@ -31,9 +31,18 @@ beyond what the OMOP_MEDS version implies:
     `tables_to_ignore_removed`);
 - the input's tables by name: `tables_converted` (those with a pre-MEDS config that the spec reads),
     `tables_present_not_converted` (those the spec does not read), `missing_vocabulary_tables`
-    (without `concept_relationship`, codes have no "Maps to" parents), and `cdm_source_name`,
-    `cdm_source_abbreviation`, `cdm_release_date`, `cdm_version` and `vocabulary_version` from `cdm_source` (the
-    vocabulary version, else, from the `vocabulary` table; of several `cdm_source` rows, the first);
+    (without `concept_relationship`, codes have no "Maps to" parents);
+- the source release, from [`cdm_source`](https://ohdsi.github.io/CommonDataModel/cdm54.html#cdm_source):
+    `cdm_source_name`, `cdm_source_abbreviation`, `cdm_holder`, `source_release_date`, `cdm_release_date`,
+    `cdm_version`, `cdm_release_identifier` (CDM 5.5) and `vocabulary_version` (else from the `vocabulary` table).
+    `source_release_date` is the source's data cut-off: an event after it cannot be in the data, so a subject
+    without an outcome by then is censored, not outcome-free. Of several `cdm_source` rows, the first is recorded;
+    the free text (`source_description`) and references (`source_documentation_reference`, `cdm_etl_reference`,
+    often site-internal URLs) are not;
+- `cdm_metadata`: the rows of the [`metadata`](https://ohdsi.github.io/CommonDataModel/cdm54.html#metadata) table,
+    where a site notes facts about the dataset such as date shifting, as `name`, `value_as_string`, `value_as_number`
+    and `metadata_date` (strings, dates as `YYYY-MM-DD`). At most the first 20 rows are recorded, each value cut to
+    500 characters, as the table can hold anything; concept IDs are left out;
 - `known_at_visit_end`: with `billing_leak_guard` on, the rules it applied (see
     [Billing and discharge times](record-type.md#billing-and-discharge-times-billing_leak_guard));
 - `midnight_decisions`: with `midnight_is_unknown_time: auto`, the decision for each `<x>_datetime` column and type
