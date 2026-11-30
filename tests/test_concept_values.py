@@ -66,7 +66,9 @@ def test_concept_lookups_of_each_versions_blocks(version):
         "measurement": {
             "unit_concept_id": "concept_code",
             "value_as_concept_id": "concept_name",
+            "operator_concept_id": "code",
         },
+        "drug_exposure": {"route_concept_id": "code"},
         "specimen": {"unit_concept_id": "concept_code"},
         "dose_era": {"unit_concept_id": "concept_code"},
         # episode is new in CDM 5.4.

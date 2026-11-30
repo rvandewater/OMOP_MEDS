@@ -36,8 +36,10 @@ E2E_TIMEOUT_S = 10 * 60
 N_SUBJECTS = 28
 N_DEATHS = 3
 # Identical under MEDS-Extract 0.6.2 and 0.8.0 before visit_detail events (27_056), and 30_638 before the
-# provider specialty of every visit and segment (2 x 1_791).
-N_EVENTS = 34_220
+# provider specialty of every visit and segment (2 x 1_791), and 34_220 before text lab results (two pairs of
+# measurements of one code and time differ only in their verbatim result, so are no longer one row), and 34_222
+# before drug refills and days supply (ten drug starts differ from another of one code and time only in those).
+N_EVENTS = 34_232
 # Visits by type, from `visit_concept_id` (9201 Inpatient, 9202 Outpatient, 9203 Emergency Room). Their
 # `visit_source_concept_id` is 0, so a source-only concept lookup would code every visit as
 # `OMOP_visit_occurrence//UNK`.
@@ -238,6 +240,12 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
     CodeMetadataSchema.validate(codes_table)
     codes = pl.from_arrow(codes_table)
     assert set(codes["code"]) == set(events["code"])
+    # Every code described by its concept also has the concept's domain and class.
+    described = codes.filter(pl.col("description").is_not_null())
+    assert described.select("domain_id", "concept_class_id").null_count().row(0) == (
+        0,
+        0,
+    )
     undescribed = codes.filter(
         pl.col("description").is_null()
         & ~pl.col("code").str.contains("SPECIALTY//specialty_source_value//")

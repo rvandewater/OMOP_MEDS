@@ -22,11 +22,17 @@ events.group_by("table_name").len().collect()
 | `time`                | datetime | when the event happened; null for static facts (gender, race, ethnicity); see [time handling](../reference/time-handling.md)                                                                        |
 | `code`                | string   | e.g. `LOINC//718-7`, `Visit//IP//start`; see [how codes are built](../reference/codes.md)                                                                                                           |
 | `numeric_value`       | float32  | `value_as_number`, a drug `quantity`, ...                                                                                                                                                           |
-| `text_value`          | string   | a text or concept-name value, a note title, a visit's care site                                                                                                                                     |
+| `text_value`          | string   | a text, concept-name or verbatim value, a note title, a visit's care site, a drug's stop reason                                                                                                     |
 | `unit`                | string   | the unit's concept code, else its source value                                                                                                                                                      |
 | `visit_occurrence_id` | int64    | the OMOP visit the event belongs to                                                                                                                                                                 |
 | `link_id`             | int64    | the OMOP `note_id` of a note event, to join it back to its text                                                                                                                                     |
 | `visit_specialty`     | string   | the provider specialty of a visit or `visit_detail` start event (of every event of a visit with `visit_specialty_on_all_events`); see [provider specialty](../convert/visits.md#provider-specialty) |
+| `value_operator`      | string   | a measurement's operator concept (`<`, `>`, ...) as `vocabulary_id//concept_code`; see [lab results](../convert/values.md)                                                                          |
+| `range_low`           | float32  | a measurement's reference range, low end                                                                                                                                                            |
+| `range_high`          | float32  | a measurement's reference range, high end                                                                                                                                                           |
+| `route`               | string   | a drug exposure's route (start event); see [drug details](../convert/values.md#drug-exposures)                                                                                                      |
+| `refills`             | int64    | a drug exposure's refills (start event)                                                                                                                                                             |
+| `days_supply`         | int64    | a drug exposure's days supply (start event)                                                                                                                                                         |
 | `episode_object`      | string   | what an [episode](../convert/optional-tables.md#episode-oncology-episodes-cdm-54) is about, as `vocabulary_id//concept_code`; null without `episode=true`                                           |
 | `table_name`          | string   | the OMOP table the event comes from (`person_death` for birth, death and gender)                                                                                                                    |
 | `source_block`        | string   | the event-config block that made the event, e.g. `observation/observation`                                                                                                                          |
@@ -45,6 +51,8 @@ Every code in the data, once, with its OMOP concept:
 | `parent_codes`                  | the `vocabulary_id//concept_code` of every concept it "Maps to", then suMEDS's vocabulary ancestors |
 | `concept_id`                    | the OMOP concept the code was built from                                                            |
 | `vocabulary_id`, `concept_code` | the concept's vocabulary and code                                                                   |
+| `domain_id`, `concept_class_id` | the concept's domain (e.g. `Condition`) and class (e.g. `Clinical Finding`)                         |
+| `standard_concept`              | `S` for a standard concept, `C` for a classification concept, else null                             |
 | `occurrence_count`              | how many events have the code                                                                       |
 | `tables`                        | the OMOP tables it comes from                                                                       |
 

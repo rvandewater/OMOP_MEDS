@@ -38,14 +38,26 @@ CODES_METADATA_STAGE = "omop_codes_metadata"
 SETTINGS_FILE = "omop_meds_settings.json"
 #: The vocabulary tables the ETL reads: without `concept_relationship`, codes have no "Maps to" parents.
 VOCABULARY_TABLES = ("concept", "concept_relationship")
-#: The `cdm_source` fields recorded in `metadata/dataset.json`.
+#: The `cdm_source` fields recorded in `metadata/dataset.json`: names, versions and dates of the source and its
+#: CDM. `source_release_date` is the source's data cut-off, which tells censoring from the absence of an outcome.
+#: The free text (`source_description`) and references (`source_documentation_reference`, `cdm_etl_reference`,
+#: often site-internal URLs) are left out.
 CDM_SOURCE_FIELDS = (
     "cdm_source_name",
     "cdm_source_abbreviation",
+    "cdm_holder",
+    "source_release_date",
     "cdm_release_date",
     "cdm_version",
+    "cdm_release_identifier",
     "vocabulary_version",
 )
+#: The `metadata` table columns recorded in `metadata/dataset.json` (as `cdm_metadata`), of at most
+#: `CDM_METADATA_MAX_ROWS` rows, each value cut to `CDM_METADATA_MAX_CHARS` characters: the table is a site's free
+#: name/value notes about the dataset (e.g. date shifting), of unbounded size. Concept IDs are left out.
+CDM_METADATA_FIELDS = ("name", "value_as_string", "value_as_number", "metadata_date")
+CDM_METADATA_MAX_ROWS = 20
+CDM_METADATA_MAX_CHARS = 500
 SPLIT_STAGE = "split_and_shard_subjects"
 
 #: Options of `omop_pre_meds`. Set them in the spec (`- omop_pre_meds: {prefer_source: true}`) or for one run
@@ -355,7 +367,10 @@ def _input_provenance(
     if not source.get("vocabulary_version"):
         vocabulary = _first_row(present.get("vocabulary"), schema, "vocabulary", "None")
         source["vocabulary_version"] = vocabulary.get("vocabulary_version")
-    return info | {k: source[k] for k in CDM_SOURCE_FIELDS if source.get(k)}
+    info |= {k: source[k] for k in CDM_SOURCE_FIELDS if source.get(k)}
+    if metadata := _cdm_metadata(present.get("metadata"), schema):
+        info["cdm_metadata"] = metadata
+    return info
 
 
 def _first_row(
@@ -382,6 +397,39 @@ def _first_row(
         if rows.height
         else {}
     )
+
+
+def _cdm_metadata(fp: Path | None, schema: Any) -> list[dict[str, str]]:
+    """The first `CDM_METADATA_MAX_ROWS` rows of the `metadata` table, of its `CDM_METADATA_FIELDS` as strings
+    (cut to `CDM_METADATA_MAX_CHARS`); [] without one."""
+    import polars as pl
+    from omop_schema.scan import scan_table
+
+    if fp is None:
+        return []
+    try:
+        df = scan_table(fp, schema, "metadata", strict=False)
+        fields = [c for c in CDM_METADATA_FIELDS if c in df.collect_schema().names()]
+        rows = (
+            df.select(
+                pl.col(fields).cast(pl.String).str.slice(0, CDM_METADATA_MAX_CHARS)
+            )
+            .head(CDM_METADATA_MAX_ROWS + 1)
+            .collect()
+        )
+    except (pl.exceptions.PolarsError, OSError) as e:
+        logger.warning(f"Could not read the metadata table, so it is not recorded: {e}")
+        return []
+    if rows.height > CDM_METADATA_MAX_ROWS:
+        logger.warning(
+            f"The metadata table has more than {CDM_METADATA_MAX_ROWS} rows; recording the first "
+            f"{CDM_METADATA_MAX_ROWS}."
+        )
+    records = (
+        {k: v for k, v in row.items() if v}
+        for row in rows.head(CDM_METADATA_MAX_ROWS).iter_rows(named=True)
+    )
+    return [r for r in records if r]
 
 
 def _custom_config(

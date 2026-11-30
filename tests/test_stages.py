@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 from base64 import urlsafe_b64encode
+from datetime import date
 from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
@@ -29,10 +30,13 @@ from OMOP_MEDS import EVENT_CFG, PRE_MEDS_COMMON_CFG, __version__
 from OMOP_MEDS.omop_versions import load_pre_meds_tables
 from OMOP_MEDS.pre_meds import main as pre_meds_main
 from OMOP_MEDS.stages import (
+    CDM_METADATA_MAX_CHARS,
+    CDM_METADATA_MAX_ROWS,
     CDM_SOURCE_FIELDS,
     PRE_MEDS_DEFAULTS,
     PRE_MEDS_STAGE,
     SETTINGS_FILE,
+    _input_provenance,
     _pre_meds,
     pre_meds_config,
     record_provenance,
@@ -349,6 +353,70 @@ def test_the_vocabulary_version_falls_back_to_the_vocabulary_table(
     settings = _settings(tmp_path, monkeypatch, tables)
 
     assert {k: v for k, v in settings.items() if k in CDM_SOURCE_FIELDS} == expected
+
+
+def test_the_source_release_and_cdm_metadata_are_recorded_but_not_free_text(
+    tmp_path: Path, monkeypatch, caplog
+):
+    monkeypatch.setenv("OMOP_VERSION", "5.5")
+    cdm_source = (
+        "cdm_source_name,cdm_holder,source_description,source_documentation_reference,"
+        "cdm_etl_reference,source_release_date,cdm_release_date,cdm_version,cdm_release_identifier\n"
+        "Synthetic,Holder,Free text,http://intranet/doc,http://intranet/etl,2023-12-31,2024-01-31,v5.5,r1\n"
+    )
+    metadata = "name,value_as_string,value_as_number,metadata_date\n" + "".join(
+        f"note {i},{'x' * 600 if i == 0 else ''},{i},2024-01-0{1 + i % 9}\n"
+        for i in range(25)
+    )
+
+    settings = _settings(
+        tmp_path, monkeypatch, {"cdm_source": cdm_source, "metadata": metadata}
+    )
+
+    assert {k: settings.get(k) for k in CDM_SOURCE_FIELDS} == {
+        "cdm_source_name": "Synthetic",
+        "cdm_source_abbreviation": None,
+        "cdm_holder": "Holder",
+        "source_release_date": "2023-12-31",
+        "cdm_release_date": "2024-01-31",
+        "cdm_version": "v5.5",
+        "cdm_release_identifier": "r1",
+        "vocabulary_version": None,
+    }
+    assert "intranet" not in json.dumps(settings)
+    assert "Free text" not in json.dumps(settings)
+    rows = settings["cdm_metadata"]
+    assert len(rows) == CDM_METADATA_MAX_ROWS
+    assert "more than 20 rows" in caplog.text
+    # Values are strings (dates ISO), cut to CDM_METADATA_MAX_CHARS; empty values are left out.
+    assert rows[0]["value_as_string"] == "x" * CDM_METADATA_MAX_CHARS
+    assert rows[1] == {
+        "name": "note 1",
+        "value_as_number": "1.0",
+        "metadata_date": "2024-01-02",
+    }
+
+
+def test_parquet_cdm_source_dates_are_iso_and_5_3_lacks_5_5_fields(tmp_path: Path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    pl.DataFrame({"person_id": [1]}).write_parquet(raw / "person.parquet")
+    pl.DataFrame(
+        {
+            "cdm_source_name": ["Synthetic"],
+            "source_release_date": [date(2023, 12, 31)],
+            "cdm_release_date": [date(2024, 1, 31)],
+        }
+    ).write_parquet(raw / "cdm_source.parquet")
+
+    info = _input_provenance(raw, tmp_path / "out", "5.3", ["person_birth_death"])
+
+    assert {k: v for k, v in info.items() if k in CDM_SOURCE_FIELDS} == {
+        "cdm_source_name": "Synthetic",
+        "source_release_date": "2023-12-31",
+        "cdm_release_date": "2024-01-31",
+    }
+    assert "cdm_metadata" not in info
 
 
 def test_only_a_custom_spec_is_flagged_and_every_spec_hashed(

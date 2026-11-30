@@ -4,12 +4,14 @@ import subprocess
 from pathlib import Path
 
 import polars as pl
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from meds import CodeMetadataSchema
 from omop_run import run_omop
 
 from OMOP_MEDS import __version__
+from OMOP_MEDS.stages import CODES_METADATA_DEFAULTS, PRE_MEDS_DEFAULTS
 
 DEMO_RESOURCES_DIR = Path(__file__).resolve().parent / "demo_resources"
 
@@ -66,6 +68,13 @@ DEMO_EVENT_COLUMNS = {
     "source_block",
     # The visit's provider specialty, on visit start events (null in the demo, which has no providers).
     "visit_specialty",
+    # A measurement's operator and reference range, a drug's route, refills and days supply.
+    "value_operator",
+    "range_low",
+    "range_high",
+    "route",
+    "refills",
+    "days_supply",
     # What an episode is about; null without episode=true (the demo has no episode table).
     "episode_object",
 }
@@ -117,6 +126,18 @@ def test_local_e2e_demo_resources(local_demo_cohort: Path):
     assert settings["athena_fallback"] is False
     assert settings["meds_transforms_version"]
     assert not any(k.startswith("pre_meds_") for k in settings)
+    # Every option is recorded, so a build can be traced to its settings; only batching and paths are not
+    # (`pre_meds_*`, `athena_csv_dir`, recorded as `athena_fallback`), and `tables_to_ignore` only as its
+    # difference from the default. A new option that is not recorded fails here.
+    options = {
+        k
+        for k in PRE_MEDS_DEFAULTS.keys() | CODES_METADATA_DEFAULTS.keys()
+        if not k.startswith("pre_meds_")
+        and k not in ("tables_to_ignore", "athena_csv_dir")
+    }
+    assert not options - settings.keys(), (
+        f"options not in dataset.json: {options - settings.keys()}"
+    )
     # The demo input: no cdm_source or vocabulary table (so no release to name the build), the packaged spec
     # and default split settings; the fixture adds a concept_relationship table.
     assert dataset["dataset_version"] == f"unknown:{__version__}"
@@ -140,7 +161,9 @@ def test_local_e2e_demo_resources(local_demo_cohort: Path):
         "tables_to_ignore_removed",
         "custom_config",
         "cdm_release_date",
+        "source_release_date",
         "vocabulary_version",
+        "cdm_metadata",
     ):
         assert absent not in settings, absent
     # The configs used are hashed on every run; an editable or source install is named, as it is unverifiable.
@@ -214,6 +237,10 @@ def test_local_e2e_demo_codes_metadata_is_valid_and_described(local_demo_cohort:
     # table holds the MIMIC-IV local concepts, which must be described.
     observation = codes.filter(pl.col("tables").list.contains("observation"))
     assert observation["description"].is_not_null().sum() > 0
+    # So do the concept's domain and class, as strings.
+    assert observation["domain_id"].is_not_null().sum() > 0
+    assert observation["concept_class_id"].is_not_null().sum() > 0
+    assert codes_table.schema.field("domain_id").type == pa.string()
 
 
 # Downloads from PhysioNet, which is slow and flaky from CI runners: runs on pushes to main, on a schedule
