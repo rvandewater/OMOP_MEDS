@@ -89,6 +89,34 @@ A note whose `note_datetime` is a midnight judged unknown has an unknown time: i
     columns and type concepts look date-only. `true` fits an export whose every midnight is filled in; `false`
     reproduces a build made before 0.7.0.
 
+## Ends before their starts
+
+Some exports record a visit end before the visit's start, nearly always on the start's date with an end at
+00:00:00: a placeholder for an unknown discharge time on a visit whose start is timed. Kept as is, such a visit's
+`//end` event would come before its `//start`, and so reveal at admission that the stay is short: a temporal leak, for
+any task that predicts from the admission on. A midnight end before a timed start remains even with
+`midnight_is_unknown_time: false`, and an end at another time before the start remains with every setting.
+
+So, by default and with every `midnight_is_unknown_time`, the ends of
+[`visit_occurrence`](https://ohdsi.github.io/CommonDataModel/cdm54.html#visit_occurrence) and
+[`visit_detail`](https://ohdsi.github.io/CommonDataModel/cdm54.html#visit_detail) rows are compared with their start
+as its event is timed (`<x>_start_datetime`, else `<x>_start_date` at 00:00, after the midnight rules):
+
+| End                                              | Becomes                                                                                                            |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| `<x>_end_datetime` before the start              | an unknown end time: the end of `<x>_end_date` (**23:59:59**), as an empty `<x>_end_datetime`                      |
+| `<x>_end_date` before the start date (an error)  | **the start**: a zero-length visit, rather than a made-up length (`<x>_end_datetime` and `<x>_end_date` both move) |
+| on or after the start, or without `<x>_end_date` | unchanged                                                                                                          |
+
+The run's log counts the rows changed, per table. Every event timed at the visit end moves with it. The OHDSI
+[Data Quality Dashboard](https://ohdsi.github.io/DataQualityDashboard/) flags such rows with its
+`plausibleStartBeforeEnd` check.
+
+!!! warning "Upgrading"
+
+    These ends were kept before 0.7.0, so a build of such an export now has later visit ends: tasks that end or
+    trigger at a discharge (e.g. an ACES `hospital_discharge` predicate on `//end`) can change.
+
 ## Related
 
 - [Notes and leakage-safe note times](notes.md): last-edit timestamps.
