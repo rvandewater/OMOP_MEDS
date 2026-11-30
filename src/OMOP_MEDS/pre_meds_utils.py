@@ -724,13 +724,19 @@ def col_selector(
     return selector
 
 
+#: The concept attributes each code gets in `codes.parquet`, for filtering codes by domain, class or
+#: standardness (`S` standard, `C` classification, null non-standard).
+CONCEPT_ATTRIBUTES = ("domain_id", "concept_class_id", "standard_concept")
+
+
 def extract_codes_metadata(
     concept_df: pl.LazyFrame, concept_relationship_df: pl.LazyFrame
 ) -> pl.LazyFrame:
     """
     Extracts metadata from the OMOP `concept` and `concept_relationship` tables.
     This function generates a metadata table with one row per concept: its concept ID, vocabulary ID,
-    concept code, `concept_name` as description, and as parent codes the `vocabulary_id//concept_code`
+    concept code, `concept_name` as description, its `CONCEPT_ATTRIBUTES` (null where the `concept` table
+    lacks the column), and as parent codes the `vocabulary_id//concept_code`
     of every concept it "Maps to" that is in the `concept` table. Custom concepts (concept IDs above
     2000000000) are included like any other concept. `finish_codes_metadata` joins this on the concept
     behind each MEDS code.
@@ -748,16 +754,21 @@ def extract_codes_metadata(
         ...     "relationship_id": ["Maps to", "Maps to", "Maps to", "Maps to"],
         ... })
         >>> extract_codes_metadata(concept_df, concept_relationship_df).collect().sort("concept_id").rows()
-        [('SRC//1', 'SRC', 1, 'a', 'Source a', ['STD//x', 'STD//y']), ('STD//2', 'STD', 2, 'x', 'Standard x', ['STD//x']), ('STD//3', 'STD', 3, 'y', 'Standard y', None)]
+        [('SRC//1', 'SRC', 1, 'a', 'Source a', None, None, None, ['STD//x', 'STD//y']), ('STD//2', 'STD', 2, 'x', 'Standard x', None, None, None, ['STD//x']), ('STD//3', 'STD', 3, 'y', 'Standard y', None, None, None, None)]
     """
     logger.info(
         "Generating codes metadata from OMOP `concept` table and `concept_relationship` table"
     )
+    columns = concept_df.collect_schema().names()
     concept = concept_df.select(
         pl.col("concept_id").cast(pl.Int64),
         "vocabulary_id",
         "concept_code",
         description=pl.col("concept_name"),
+        **{
+            c: pl.col(c).cast(pl.String) if c in columns else pl.lit(None, pl.String)
+            for c in CONCEPT_ATTRIBUTES
+        },
     )
     # Take the parents of the concepts: one list per concept, over all of its "Maps to" targets
     parent_codes = (
@@ -787,6 +798,7 @@ def extract_codes_metadata(
         concept_id="concept_id",
         concept_code="concept_code",
         description="description",
+        **{c: c for c in CONCEPT_ATTRIBUTES},
         parent_codes="parent_codes",
     )
 
