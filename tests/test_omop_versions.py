@@ -111,19 +111,24 @@ def test_column_renames_are_fields_cdm_5_4_renamed(version):
     assert {t: len(r) for t, r in renames.items()} == expected
 
 
+def _renamed(version: str, table: str) -> tuple[dict, dict]:
+    """A table's CDM fields under the names its block's `column_renames` gives them, and its block without them."""
+    block = dict(CONFIGS[version][table])
+    renames = block.pop("column_renames", {})
+    return {renames.get(c, c): t for c, t in CDM[version][table].items()}, block
+
+
 @pytest.mark.parametrize(("older", "newer"), CONSECUTIVE_VERSIONS)
 def test_tables_the_cdm_left_unchanged_are_configured_alike(older, newer):
-    # A fix made in one version's file must be made in the others too.
-    unchanged = [
-        table
-        for table in set(CONFIGS[older]) & set(CONFIGS[newer])
-        if CDM[older][table] == CDM[newer][table]
-    ]
+    # A fix made in one version's file must be made in the others too. Tables whose fields CDM 5.4 only renamed
+    # (visit_occurrence, visit_detail) count as unchanged once the older block's column_renames are applied.
+    common = set(CONFIGS[older]) & set(CONFIGS[newer])
+    old = {t: _renamed(older, t) for t in common}
+    new = {t: _renamed(newer, t) for t in common}
+    unchanged = [t for t in common if old[t][0] == new[t][0]]
 
-    assert unchanged, f"no table is unchanged between OMOP {older} and {newer}"
-    assert {t: CONFIGS[newer][t] for t in unchanged} == {
-        t: CONFIGS[older][t] for t in unchanged
-    }
+    assert {"visit_occurrence", "visit_detail"} <= set(unchanged)
+    assert {t: new[t][1] for t in unchanged} == {t: old[t][1] for t in unchanged}
 
 
 def test_omop_5_5_config_is_the_5_4_config_plus_fields_new_in_5_5():

@@ -1,7 +1,8 @@
 """Categorical results (`value_as_concept_id`) and units (`unit_concept_id`) reach MEDS as strings.
 
 `concept_lookup_cols` adds a concept's `concept_name` or `concept_code`; the event configs use the name of a
-categorical result as `text_value` and the UCUM code of a unit, else its source value, as `unit`.
+categorical result as `text_value` and the UCUM code of a unit, else its source value, as `unit`. Its `code` field
+builds a code component from a concept that is not the row's own (`join_concept_lookups`).
 """
 
 from pathlib import Path
@@ -13,6 +14,7 @@ from test_omop_versions import CDM, CONFIGS, _stage_demo_as
 
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS
 from OMOP_MEDS.pre_meds_utils import join_concept
+from OMOP_MEDS.utils import code_concept_links
 
 # Synthetic concepts, in the column layout of the demo's concept.csv.
 CONCEPTS = pl.DataFrame(
@@ -40,7 +42,11 @@ CONCEPTS = pl.DataFrame(
     invalid_reason=pl.lit(None, pl.String),
 )
 # A known concept and the field a lookup gives for it, per field; and a concept missing from the vocabulary.
-KNOWN = {"concept_code": (8840, "mg/dL"), "concept_name": (9191, "Positive")}
+KNOWN = {
+    "concept_code": (8840, "mg/dL"),
+    "concept_name": (9191, "Positive"),
+    "code": (8840, "UCUM//mg/dL"),
+}
 UNKNOWN = 999_999_999
 
 
@@ -92,8 +98,10 @@ def test_concept_lookups_of_each_versions_blocks(version):
 
         for col, field in table_lookups.items():
             name = f"{col.removesuffix('_concept_id')}_{field}"
+            # A `code` keeps the ID of a concept missing from the vocabulary.
+            unknown = f"concept_id//{UNKNOWN}" if field == "code" else None
             assert out.schema[name] == pl.String
-            assert out[name].to_list() == [KNOWN[field][1], None, None, None], name
+            assert out[name].to_list() == [KNOWN[field][1], None, None, unknown], name
 
         # A lookup column missing from the input gives a null output column.
         missing = next(iter(table_lookups))
@@ -102,6 +110,76 @@ def test_concept_lookups_of_each_versions_blocks(version):
         ).collect()
         name = f"{missing.removesuffix('_concept_id')}_{table_lookups[missing]}"
         assert out[name].null_count() == out.height == 4
+
+
+def test_code_lookup_resolves_concept_source_value_and_id(tmp_path: Path):
+    # `code` builds every code component and extension column from a concept that is not the row's own concept
+    # (`join_concept_lookups`): no packaged block uses it yet, so a synthetic one does.
+    block = {
+        "output_data_cols": ["death_date", "cause_concept_id", "cause_source_value"],
+        "concept_lookup_cols": {"cause_concept_id": "code"},
+    }
+    concept_df = CONCEPTS.lazy().with_columns(pl.col("concept_id").cast(pl.Int64))
+    df = pl.LazyFrame(
+        {
+            "person_id": [1, 2, 3, 4, 5],
+            # Known; 0 with a source value; missing from the vocabulary, with and without a source value; 0.
+            "cause_concept_id": ["9191", "0", str(UNKNOWN), str(UNKNOWN), "0"],
+            "cause_source_value": [" I21.9 ", " I21.9 ", "R99", " ", None],
+            "death_date": ["2020-01-01"] * 5,
+        }
+    )
+    persons = pl.LazyFrame(
+        {"person_id": [1, 2, 3, 4, 5]}, schema={"person_id": pl.Int64}
+    )
+
+    out = (
+        join_concept("death", **block)(df, concept_df, persons)
+        .collect()
+        .sort("person_id")
+    )
+
+    assert out.schema["cause_code"] == pl.String
+    assert out.schema["cause_code_concept_id"] == pl.Int64
+    assert out.select("cause_code", "cause_code_concept_id").rows() == [
+        ("SNOMED//10828004", 9191),
+        ("cause_source_value//I21.9", None),
+        ("cause_source_value//R99", None),
+        (f"concept_id//{UNKNOWN}", None),
+        (None, None),
+    ]
+    # Without the concept ID or the source value column, the other fallbacks still apply.
+    no_ids = join_concept("death", **block)(
+        df.drop("cause_concept_id"), concept_df, persons
+    )
+    assert (
+        no_ids.collect().sort("person_id")["cause_code"].to_list()[:2]
+        == ["cause_source_value//I21.9"] * 2
+    )
+    no_text = join_concept("death", **block)(
+        df.drop("cause_source_value"), concept_df, persons
+    )
+    assert no_text.collect().sort("person_id")["cause_code"].to_list() == [
+        "SNOMED//10828004",
+        None,
+        f"concept_id//{UNKNOWN}",
+        f"concept_id//{UNKNOWN}",
+        None,
+    ]
+
+    # A code built only from `<x>_code` is linked to the concept in codes.parquet, through `<x>_code_concept_id`.
+    out.write_parquet(tmp_path / "death.parquet")
+    spec = {
+        "death": {
+            "death_cause": {
+                "code": 'f"DEATH_CAUSE//{$cause_code}"',
+                "time": "$death_date",
+            }
+        }
+    }
+    assert code_concept_links(tmp_path, spec).rows() == [
+        ("DEATH_CAUSE//SNOMED//10828004", 9191)
+    ]
 
 
 def _stage_categorical_values_and_units(raw: Path) -> None:
