@@ -87,8 +87,9 @@ MEDS keeps:
 
 <!-- --8<-- [end:body] -->
 
-<!-- docs/omop_timeline.py draws this picture and docs/omop_tables.py the one below: edit their lists and run them.
-     The docs site shows both from docs/index.md. -->
+<!-- docs/omop_timeline.py draws this picture (a made-up subject: edit its EVENTS) and docs/omop_tables.py the one
+     below (from event_configs.yaml and the CDM table list). Re-run them after a change: tests/test_docs_pictures.py
+     fails when a picture is out of date. The docs site shows both from docs/index.md. -->
 
 <img src="docs/assets/omop_timeline.svg" width="100%" alt="One made-up subject: a lane per OMOP table with its events at their times, and below it all events merged into one time-sorted MEDS stream">
 
