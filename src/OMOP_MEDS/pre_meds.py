@@ -210,9 +210,10 @@ def check_configured_columns(
     config_name: str,
 ) -> None:
     """Warn of the columns the table block `block` of the pre-MEDS config `config_name` reads that the input
-    `table` lacks: they are left out of its pre-MEDS table. A CDM column may be missing from an export of
-    another CDM version, or an incomplete one; any other column may be misspelled. Extension columns some exports
-    add (`EXTENSION_COLUMNS`) may be missing.
+    `table` lacks: CDM columns are added to its pre-MEDS table as nulls (`to_canonical_columns`), any other
+    column is left out. A CDM column may be missing from an export of another CDM version, or an incomplete one;
+    any other column may be misspelled. Extension columns some exports add (`EXTENSION_COLUMNS`) may be missing.
+    Input columns are first renamed by the block's `column_renames`.
 
     Raises:
         ValueError: If the input has none of the `reference_cols` or none of the `datetime_resolver` columns:
@@ -226,6 +227,8 @@ def check_configured_columns(
             ...
         ValueError: The input note table has none of the reference_cols ['note_type_concept_id'] that omop_5.3.yaml configures for OMOP 5.3, so no note event would get its concept. ...
     """
+    renames = block.get("column_renames") or {}
+    input_columns = {renames.get(c, c) for c in input_columns}
     groups = configured_columns(block)
     missing = [c for cols in groups.values() for c in cols if c not in input_columns]
     for key, what in (("reference_cols", "concept"), ("datetime_resolver", "time")):
@@ -235,20 +238,57 @@ def check_configured_columns(
                 f"for OMOP {omop_version}, so no {table} event would get its {what}. Check the column names, "
                 "and that omop_version (OMOP_VERSION) is the export's CDM version."
             )
-    cdm = get_schema_loader(omop_version).get_polars_schema(table)
+    cdm = {
+        renames.get(c, c)
+        for c in get_schema_loader(omop_version).get_polars_schema(table)
+    }
     in_cdm = sorted({c for c in missing if c in cdm})
-    unknown = sorted(set(missing) - set(cdm) - EXTENSION_COLUMNS.get(table, set()))
+    unknown = sorted(set(missing) - cdm - EXTENSION_COLUMNS.get(table, set()))
     if not (in_cdm or unknown):
         return
-    message = (
-        f"The input {table} table lacks columns that {config_name} configures for OMOP {omop_version}; "
-        "they are left out of its pre-MEDS table."
-    )
+    message = f"The input {table} table lacks columns that {config_name} configures for OMOP {omop_version}."
     if in_cdm:
-        message += f" CDM {omop_version} column(s) {in_cdm}: the export may be of another CDM version, or incomplete."
+        message += (
+            f" CDM {omop_version} column(s) {in_cdm} are added to its pre-MEDS table as nulls: the export may be "
+            "of another CDM version, or incomplete."
+        )
     if unknown:
-        message += f" {unknown} are not CDM {omop_version} fields of {table}: they may be misspelled."
+        message += (
+            f" {unknown} are not CDM {omop_version} fields of {table} and are left out of its pre-MEDS table: "
+            "they may be misspelled."
+        )
     logger.warning(message)
+
+
+def to_canonical_columns(
+    df: pl.LazyFrame,
+    columns: Collection[str],
+    renames: Mapping[str, str],
+    cdm_schema: Mapping[str, pl.DataType],
+) -> pl.LazyFrame:
+    """Rename the columns of `df` by `renames` (an older CDM version's names to the CDM 5.4 ones) and add each of
+    the configured `columns` that `df` lacks but the CDM table `cdm_schema` has as a null of its CDM type, so
+    that every CDM version gives the event config the same columns. Other missing columns stay missing.
+
+    Examples:
+        >>> df = pl.LazyFrame({"admitting_source_value": ["ER"]})
+        >>> cdm = {"admitting_source_value": pl.String, "visit_end_date": pl.Date}
+        >>> renames = {"admitting_source_value": "admitted_from_source_value"}
+        >>> columns = ["admitted_from_source_value", "visit_end_date", "xtn_ward"]
+        >>> to_canonical_columns(df, columns, renames, cdm).collect_schema()
+        Schema({'admitted_from_source_value': String, 'visit_end_date': Date})
+    """
+    names = set(df.collect_schema().names())
+    df = df.rename(
+        {old: new for old, new in renames.items() if old in names and new not in names}
+    )
+    names = set(df.collect_schema().names())
+    cdm = {renames.get(c, c): dtype for c, dtype in cdm_schema.items()}
+    return df.with_columns(
+        pl.lit(None, cdm[c]).alias(c)
+        for c in dict.fromkeys(columns)
+        if c not in names and c in cdm
+    )
 
 
 def decide_unknown_midnights(
@@ -385,6 +425,10 @@ def main(cfg: DictConfig) -> None:
         preprocessor_cfg,
     ):
         logger.info(f"  Adding preprocessor for {table_name}:\n{preprocessor_cfg}")
+        renames = dict(preprocessor_cfg.pop("column_renames", None) or {})
+        columns = [
+            c for group in configured_columns(preprocessor_cfg).values() for c in group
+        ]
         datetime_resolver_cfg = preprocessor_cfg.pop("datetime_resolver", None)
         functions[table_name] = join_concept(
             table_name=table_name,
@@ -401,6 +445,16 @@ def main(cfg: DictConfig) -> None:
             functions[table_name] = wrap_with_datetime_resolver(
                 functions[table_name], datetime_resolver_cfg
             )
+        base_fn = functions[table_name]
+        cdm_schema = schema_loader.get_polars_schema(table_name)
+
+        def canonical_fn(
+            df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
+        ) -> pl.LazyFrame:
+            df = to_canonical_columns(df, columns, renames, cdm_schema)
+            return base_fn(df, concept_df, person_df)
+
+        functions[table_name] = canonical_fn
 
     def null_midnights(df: pl.LazyFrame, table_name: str) -> pl.LazyFrame:
         if midnight_is_unknown_time is False:

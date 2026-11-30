@@ -4,12 +4,16 @@
 # Each block names an OMOP table and how its rows are prepared for event conversion (event_configs.yaml):
 #   reference_cols: concept ID columns joined to the concept table to build the event code. List the mapped
 #     `*_concept_id` before its `*_source_concept_id`: the first is preferred, unless prefer_source=True.
-#   output_data_cols: columns kept in the pre-MEDS output. A listed column missing from the input is left out,
-#     with a warning; use the CDM 5.3 field names, which tests/test_omop_versions.py checks.
+#   output_data_cols: columns kept in the pre-MEDS output. A listed CDM column missing from the input is added
+#     as nulls, any other is left out, with a warning; use the CDM 5.3 field names, or the CDM 5.4 name of a
+#     field in column_renames, which tests/test_omop_versions.py checks.
 #   concept_cols: columns kept from the concept join.
 #   concept_lookup_cols: `<x>_concept_id: concept_code | concept_name`; adds that field of the concept as
 #     `<x>_concept_code` or `<x>_concept_name` (null for concept 0 or a concept missing from the vocabulary).
 #   datetime_resolver: builds `preferred_time` from a primary and an optional later (last-edit) timestamp.
+#   column_renames: `<CDM 5.3 name>: <CDM 5.4 name>` of the fields CDM 5.4 renamed
+#     (https://ohdsi.github.io/CommonDataModel/cdm54Changes.html). Input columns are renamed first, so the
+#     pre-MEDS output, and the event config shared by all versions, use the 5.4 names.
 # Output data cols should never contain case_id or patient_id.
 person:
   # No pseudotime in OMOP
@@ -116,12 +120,17 @@ visit_occurrence:
       "provider_id",
       "care_site_id",
       "visit_source_value",
-      "admitting_source_concept_id",
-      "admitting_source_value",
-      "discharge_to_concept_id",
-      "discharge_to_source_value",
+      "admitted_from_concept_id",
+      "admitted_from_source_value",
+      "discharged_to_concept_id",
+      "discharged_to_source_value",
       "preceding_visit_occurrence_id",
     ]
+  column_renames:
+    admitting_source_concept_id: admitted_from_concept_id
+    admitting_source_value: admitted_from_source_value
+    discharge_to_concept_id: discharged_to_concept_id
+    discharge_to_source_value: discharged_to_source_value
   concept_cols:
     [
       "vocabulary_id",
@@ -320,16 +329,22 @@ visit_detail:
       "visit_detail_type_concept_id",
       "provider_id",
       "care_site_id",
-      "admitting_source_concept_id",
-      "discharge_to_concept_id",
+      "admitted_from_concept_id",
+      "discharged_to_concept_id",
       "preceding_visit_detail_id",
       "visit_detail_source_value",
       "visit_detail_source_concept_id",
-      "admitting_source_value",
-      "discharge_to_source_value",
-      "visit_detail_parent_id",
+      "admitted_from_source_value",
+      "discharged_to_source_value",
+      "parent_visit_detail_id",
       "visit_occurrence_id",
     ]
+  column_renames:
+    admitting_source_concept_id: admitted_from_concept_id
+    admitting_source_value: admitted_from_source_value
+    discharge_to_concept_id: discharged_to_concept_id
+    discharge_to_source_value: discharged_to_source_value
+    visit_detail_parent_id: parent_visit_detail_id
   concept_cols:
     [
       "vocabulary_id",
