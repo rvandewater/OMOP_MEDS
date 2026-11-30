@@ -55,6 +55,12 @@ sources:
 # instead, so an admission stays before that day's events: an early anchor gives a prediction less information,
 # never more, and an observation period holds every event of its first and last day. MEDS_BIRTH is unchanged:
 # THEMIS sets an unknown birth time to midnight. The pre-MEDS configs keep each of these date columns.
+#
+# `record_type` is the row's provenance, the `vocabulary_id//concept_code` of its `*_type_concept_id` (EHR, EHR
+# billing record, claim, lab, ...), and `condition_status` a diagnosis's status (admitting, primary, discharge,
+# ...); see docs/convert/record-type.md. Both are known when the row is: but billing and claim rows and
+# discharge-type diagnoses are coded at or after discharge, and often dated at the visit's start. Their times
+# leak, and with them these columns, unless `billing_leak_guard` moves them to the visit's end (off by default).
 _defaults:
   subject_id: $person_id
 
@@ -62,6 +68,7 @@ person_birth_death:
   death_time:
     code: MEDS_DEATH
     time: $date_of_death
+    record_type: $record_type
     table_name: $table_name
   age:
     code: MEDS_BIRTH
@@ -90,6 +97,7 @@ observation:
     unit: $unit_concept_code ?? $unit_source_value
     text_value: $value_as_string ?? $value_as_concept_name
     visit_occurrence_id: $visit_occurrence_id
+    record_type: $record_type
     table_name: $table_name
 
 # A result with neither a number nor a value concept keeps its verbatim value, `value_source_value`, as text_value
@@ -108,6 +116,7 @@ measurement:
     range_low: $range_low::float32
     range_high: $range_high::float32
     visit_occurrence_id: $visit_occurrence_id
+    record_type: $record_type
     table_name: $table_name
 
 # The visit's provider specialty (`visit_specialty`, see the README) is an extension column of the start event
@@ -119,6 +128,7 @@ visit_occurrence:
     visit_occurrence_id: $visit_occurrence_id
     text_value: $care_site_name
     visit_specialty: $visit_specialty
+    record_type: $record_type
     table_name: $table_name
   visit_specialty:
     code: f"VISIT_SPECIALTY//{$visit_specialty}"
@@ -129,6 +139,7 @@ visit_occurrence:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
     time: $visit_end_datetime ?? ($visit_end_date @ 11:59:59 p.m.)
     visit_occurrence_id: $visit_occurrence_id
+    record_type: $record_type
     table_name: $table_name
 
 observation_period:
@@ -154,12 +165,14 @@ drug_exposure:
     refills: $refills
     days_supply: $days_supply
     visit_occurrence_id: $visit_occurrence_id
+    record_type: $record_type
     table_name: $table_name
   drug_exposure_end:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
     time: $drug_exposure_end_datetime ?? ($drug_exposure_end_date @ 11:59:59 p.m.)
     text_value: $stop_reason
     visit_occurrence_id: $visit_occurrence_id
+    record_type: $record_type
     table_name: $table_name
 
 specimen:
@@ -168,6 +181,7 @@ specimen:
     time: $specimen_datetime ?? ($specimen_date @ 11:59:59 p.m.)
     numeric_value: $quantity
     unit: $unit_concept_code ?? $unit_source_value
+    record_type: $record_type
     table_name: $table_name
 
 device_exposure:
@@ -176,12 +190,14 @@ device_exposure:
     time: $device_exposure_start_datetime ?? ($device_exposure_start_date @ 11:59:59 p.m.)
     numeric_value: $quantity
     visit_occurrence_id: $visit_occurrence_id
+    record_type: $record_type
     table_name: $table_name
   device_exposure_end:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
     time: $device_exposure_end_datetime ?? ($device_exposure_end_date @ 11:59:59 p.m.)
     numeric_value: $quantity
     visit_occurrence_id: $visit_occurrence_id
+    record_type: $record_type
     table_name: $table_name
 
 # Eras (dose_era, drug_era, condition_era) are spans the CDM derives by collapsing the drug exposures or condition
@@ -207,11 +223,15 @@ condition_occurrence:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
     time: $condition_start_datetime ?? ($condition_start_date @ 11:59:59 p.m.)
     visit_occurrence_id: $visit_occurrence_id
+    record_type: $record_type
+    condition_status: $condition_status_code
     table_name: $table_name
   condition_end:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
     time: $condition_end_datetime ?? ($condition_end_date @ 11:59:59 p.m.)
     visit_occurrence_id: $visit_occurrence_id
+    record_type: $record_type
+    condition_status: $condition_status_code
     table_name: $table_name
 
 # DRUG_ERA prefix: see dose_era.
@@ -233,6 +253,7 @@ procedure_occurrence:
     time: $procedure_datetime ?? ($procedure_date @ 11:59:59 p.m.)
     numeric_value: $quantity
     visit_occurrence_id: $visit_occurrence_id
+    record_type: $record_type
     table_name: $table_name
 
 # CONDITION_ERA prefix: see dose_era.
@@ -254,6 +275,7 @@ note:
     time: $preferred_time
     text_value: $note_title
     visit_occurrence_id: $visit_occurrence_id
+    record_type: $record_type
     table_name: $table_name
     link_id: $note_id
 
@@ -267,6 +289,7 @@ visit_detail:
     visit_occurrence_id: $visit_occurrence_id
     text_value: $care_site_name
     visit_specialty: $visit_specialty
+    record_type: $record_type
     table_name: $table_name
   visit_detail_specialty:
     code: f"VISIT_DETAIL_SPECIALTY//{$visit_specialty}"
@@ -277,6 +300,7 @@ visit_detail:
     code: f"VISIT_DETAIL//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
     time: $visit_detail_end_datetime ?? ($visit_detail_end_date @ 11:59:59 p.m.)
     visit_occurrence_id: $visit_occurrence_id
+    record_type: $record_type
     table_name: $table_name
 
 # The tables below are converted only when their omop_pre_meds option is on (payer_plan_period, note_nlp, episode;

@@ -31,12 +31,20 @@ from pyarrow import parquet as pq
 from .omop_versions import (
     SUPPORTED_OMOP_VERSIONS,
     get_schema_loader,
+    load_pre_meds_config,
     load_pre_meds_tables,
     normalize_omop_version,
 )
 from .pre_meds import decide_unknown_midnights, find_omop_root, unprefixed_view
 from .pre_meds_data_loader import ShardedTableDataLoader, load_raw_file
-from .pre_meds_utils import get_table_path
+from .pre_meds_utils import (
+    ADMISSION_ID,
+    VISIT_TABLES,
+    get_table_path,
+    known_at_visit_end,
+    move_to_visit_end,
+    visit_ends,
+)
 from .stages import PRE_MEDS_DEFAULTS, VOCABULARY_TABLES, _first_row
 from .unknown_times import describe, read_decisions
 
@@ -307,6 +315,40 @@ def midnight_decisions(
     return read_decisions(tmp) or []
 
 
+def visit_end_moves(
+    root: Path, schema: Any, tables: list[str], rules: dict
+) -> dict[str, dict[str, Any]]:
+    """Per table with rows known only at their visit's end (the `known_at_visit_end` rules), how many
+    `billing_leak_guard` would move to that end (`moved`: dated before it) and how many it would leave (dated at or
+    after it, or without a visit end), as suppressed counts and shares of the table's rows. One streaming
+    aggregate per table, with the code a run uses (`move_to_visit_end`); midnights are taken as they are."""
+    visit_fp = get_table_path(root, "visit_occurrence")
+    if not rules or visit_fp is None:
+        return {}
+    ends = visit_ends(load_raw_file(visit_fp, schema))
+    moves = {}
+    for t in tables:
+        fp = get_table_path(root, t)
+        if t in VISIT_TABLES or fp is None:
+            continue
+        lf = load_raw_file(fp, schema)
+        names = lf.collect_schema()
+        known = known_at_visit_end(names, rules)
+        if known is None or ADMISSION_ID not in names:
+            continue
+        rows, n_known, n_moved = (
+            move_to_visit_end(lf.with_columns(known), ends, rules, moved_col="_moved")
+            .select(pl.len(), pl.col("known").sum(), pl.col("_moved").sum())
+            .collect(engine="streaming")
+            .row(0)
+        )
+        if n_known:
+            moves[t] = {"rows": rows} | _counted(
+                {"moved": n_moved, "not_moved": n_known - n_moved}, rows
+            )
+    return moves
+
+
 def recommend_midnights(decisions: list[dict]) -> dict[str, Any]:
     """`midnight_is_unknown_time` for the data, from the `auto` decisions of the columns and type concepts that
     have midnights: `true` when all of them fill unknown times with midnight, `false` when none does, and
@@ -456,6 +498,14 @@ def precheck(
                     f"{t} could not be read ({type(e).__name__}); a run would fail on it too."
                 )
         decisions = midnight_decisions(root, schema, converted, Path(tmp))
+        rules = load_pre_meds_config(chosen)[1].get("known_at_visit_end") or {}
+        moves = visit_end_moves(root, schema, converted, dict(rules))
+        if any(m["moved"] for m in moves.values()):
+            warnings.append(
+                "Rows known only at their visit's end (billing and claim records, discharge diagnoses) are dated "
+                f"before it in {sorted(t for t, m in moves.items() if m['moved'])}: they leak into predictions "
+                "during the stay unless ++stage_cfg.billing_leak_guard=true moves them (see visit_end_moves)."
+            )
         missing_vocab = [t for t in VOCABULARY_TABLES if t not in tables]
         if missing_vocab:
             warnings.append(
@@ -477,6 +527,7 @@ def precheck(
             },
             "midnight_decisions": decisions,
             "midnights": recommend_midnights(decisions),
+            "visit_end_moves": moves,
             "intermediate_bytes_estimate": (
                 int(sum(rows) * BYTES_PER_ROW) if None not in rows else None
             ),

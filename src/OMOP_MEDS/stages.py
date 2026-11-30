@@ -78,6 +78,14 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     # `VISIT_SPECIALTY//...` / `VISIT_DETAIL_SPECIALTY//...` event at their start and a `visit_specialty` column on
     # their start event.
     "visit_specialty": True,
+    # Give every event its row's provenance, the concept of its `*_type_concept_id` (EHR, EHR billing record,
+    # claim, lab, ...), in the `record_type` column. It reveals, e.g., that a bill exists for a diagnosis.
+    "record_type": True,
+    # Move the rows known only at their visit's end (billing and claim records, diagnoses settled at discharge;
+    # `known_at_visit_end` in configs/pre_MEDS/common.yaml) to max(event time, visit end): they are coded at or
+    # after discharge but often dated at the visit's start, a leak into every prediction during the stay. Off by
+    # default; `omop-meds-precheck` counts the rows it would move.
+    "billing_leak_guard": False,
     # Keep only persons with at least one visit.
     "join_on_visit": False,
     # Convert only the first N persons (0: all), for debugging.
@@ -261,7 +269,11 @@ def _write_settings(
     Empty values are left out, and no paths are recorded.
     """
     from . import __version__, dataset_info
-    from .omop_versions import load_pre_meds_tables, normalize_omop_version
+    from .omop_versions import (
+        load_pre_meds_config,
+        load_pre_meds_tables,
+        normalize_omop_version,
+    )
     from .pre_meds import METADATA_TABLES, optional_tables_off
     from .unknown_times import read_decisions
 
@@ -290,6 +302,15 @@ def _write_settings(
         ),
         "splits": _split_settings(cfg),
         "midnight_decisions": read_decisions(out_dir) or [],
+        # The rules the guard applied, which a site config may change.
+        "known_at_visit_end": OmegaConf.to_container(
+            load_pre_meds_config(omop_version, options["pre_meds_config"])[1].get(
+                "known_at_visit_end"
+            )
+            or {}
+        )
+        if options["billing_leak_guard"]
+        else {},
     }
     settings = {
         k: v

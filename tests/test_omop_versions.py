@@ -212,7 +212,7 @@ def test_a_site_config_replaces_its_tables_and_settings_and_inherits_the_rest(
         ),
         pytest.param(
             {"subject_id": "pid"},
-            r"site.yaml: `subject_id` is neither .* nor a shared setting \['metadata_cols_to_drop'",
+            r"site.yaml: `subject_id` is neither .* nor a shared setting \['known_at_visit_end', 'metadata_cols_to_drop'",
             id="setting_read_on_import",
         ),
         pytest.param(
