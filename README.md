@@ -82,93 +82,19 @@ By default only `data/` and `metadata/` are kept. See
 ## From OMOP tables to one timeline per subject
 
 Every clinical OMOP table becomes events on one time-sorted timeline per person (`person_id`) in `data/`. A made-up
-subject with an emergency admission and a follow-up visit, one lane per table:
+subject with an emergency admission and a follow-up visit, one lane per table, and below them the one stream
+MEDS keeps:
 
-```mermaid
----
-config:
-  # Fixed light colours on a white background, so the chart reads the same in light and dark mode.
-  theme: base
-  themeVariables:
-    fontSize: 13px
-    sectionBkgColor: "#a5b4fc"
-    altSectionBkgColor: "#e2e8f0"
-    taskBkgColor: "#bfdbfe"
-    taskBorderColor: "#1d4ed8"
-    taskTextColor: "#111827"
-    taskTextOutsideColor: "#111827"
-    taskTextDarkColor: "#111827"
-    activeTaskBkgColor: "#bbf7d0"
-    activeTaskBorderColor: "#15803d"
-    doneTaskBkgColor: "#e5e7eb"
-    doneTaskBorderColor: "#6b7280"
-    critBkgColor: "#fecdd3"
-    critBorderColor: "#be123c"
-    titleColor: "#111827"
-    gridColor: "#cbd5e1"
-    textColor: "#4b5563"
-  # themeCSS paints the white background (the time axis line, filled and widened) and light day lines.
-  themeCSS: "g.grid path.domain { fill: #fff; stroke: #fff; stroke-width: 1600px; stroke-linecap: square; } g.grid .tick line { stroke: #cbd5e1; }"
-  gantt:
-    useWidth: 760
-    leftPadding: 160
-    barHeight: 20
-    barGap: 6
-    fontSize: 12
-    sectionFontSize: 13
-    numberSectionStyles: 2
----
-gantt
-  %% One made-up subject on its MEDS timeline. A row is one event (diamond) or a //start and //end pair (bar).
-  %% Add an event:  label : [tag,] id, start, end   in the section of its table, e.g.
-  %%   LOINC//718-7 · 7.9 g/dL : milestone, m3, 2023-03-03 07:00:00, 0m
-  %%   RxNorm//197361          : d2, 2023-03-03 08:00:00, 2023-03-04 08:00:00
-  %% Tags colour a row: active (green) = visits and periods, done (grey) = eras, crit (red) = birth and death.
-  %% Add a lane: a "section <table>" line with its events below it.
-  %% Labels cannot contain ":", ";" or "#"; write a colon as #58; (e.g. 23#58;59#58;59).
-  dateFormat YYYY-MM-DD HH:mm:ss
-  axisFormat %a %d %b
-  tickInterval 1day
-  todayMarker off
+<!-- --8<-- [end:body] -->
 
-  section person
-    MEDS_BIRTH ◀ 1958-04-12, off the chart                 : crit, milestone, birth, 2023-03-02 00:00:00, 0m
-  section visit_occurrence
-    Visit//ERIP · ER, then inpatient                       : active, v1, 2023-03-02 08:10:00, 2023-03-06 14:30:00
-    Visit//OP · date only, 00#58;00 to 23#58;59#58;59      : active, v2, 2023-03-07 00:00:00, 2023-03-07 23:59:59
-  section visit_detail
-    VISIT_DETAIL//Visit//ER                                : active, vd1, 2023-03-02 08:10:00, 2023-03-02 13:00:00
-    VISIT_DETAIL//Visit//OMOP4822460 · ICU                 : active, vd2, 2023-03-02 13:00:00, 2023-03-04 10:00:00
-    VISIT_DETAIL//Visit//IP · ward                         : active, vd3, 2023-03-04 10:00:00, 2023-03-06 14:30:00
-  section condition_occurrence
-    SNOMED//233604007 · at 23#58;59#58;59                  : c1, 2023-03-02 23:59:59, 2023-03-06 23:59:59
-  section procedure_occurrence
-    SNOMED//399208008                                      : milestone, p1, 2023-03-02 09:30:00, 0m
-  section measurement
-    LOINC//1988-5 · 08#58;45, 182 mg/L                     : milestone, m1, 2023-03-02 08:45:00, 0m
-    LOINC//1988-5 · 40 mg/L                                : milestone, m2, 2023-03-05 06:00:00, 0m
-  section drug_exposure
-    RxNorm//1665021                                        : d1, 2023-03-02 10:15:00, 2023-03-05 10:15:00
-  section device_exposure
-    HCPCS//A4615                                           : dv1, 2023-03-02 13:00:00, 2023-03-04 10:00:00
-  section observation
-    LOINC//72166-2 · Never smoker                          : milestone, o1, 2023-03-02 09:00:00, 0m
-  section specimen
-    SNOMED//119297000                                      : milestone, s1, 2023-03-02 08:40:00, 0m
-  section note
-    LOINC//18842-5 · at its last edit                      : milestone, n1, 2023-03-06 18:20:00, 0m
-  section condition_era, drug_era
-    CONDITION_ERA//SNOMED//233604007                       : done, ce1, 2023-03-02 23:59:59, 2023-03-06 23:59:59
-    DRUG_ERA//RxNorm//2193                                 : done, de1, 2023-03-02 23:59:59, 2023-03-05 23:59:59
-  section observation_period
-    Type Concept//OMOP4976890                              : active, op1, 2023-03-02 00:00:00, 2023-03-08 23:59:59
-  section death
-    MEDS_DEATH · date only                                 : crit, milestone, death, 2023-03-08 23:59:59, 0m
-```
+<!-- docs/omop_timeline.py draws this picture: edit its EVENTS and run it. The docs site shows it from docs/index.md. -->
 
-A diamond is one event. A bar is two: `<code>//start` at its left end and `<code>//end` at its right end (e.g.
-`Visit//ERIP//start`, `Visit//ERIP//end`). `<vocab>//<code>` is the `vocabulary_id` and `concept_code` of the row's
-concept. Every event also has `table_name`.
+<img src="docs/assets/omop_timeline.svg" width="100%" alt="One made-up subject: a lane per OMOP table with its events at their times, and below it all events merged into one time-sorted MEDS stream">
+
+<!-- --8<-- [start:after_timeline] -->
+
+Each circle is one event: a `//start` and `//end` pair is two (e.g. `Visit//ERIP//start`, `Visit//ERIP//end`).
+`<vocab>//<code>` is the `vocabulary_id` and `concept_code` of the row's concept. Every event also has `table_name`.
 
 | OMOP table                              | MEDS code                                                                            | Time; if only a date is known                                 | Other columns                                                                                           |
 | --------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
@@ -252,4 +178,4 @@ year = {2025}
 
 [MIT](https://github.com/rvandewater/OMOP_MEDS/blob/main/LICENSE)
 
-<!-- --8<-- [end:body] -->
+<!-- --8<-- [end:after_timeline] -->

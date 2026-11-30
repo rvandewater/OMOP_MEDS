@@ -1,8 +1,0 @@
-/* The README's timeline (a Mermaid gantt) brings its own light colours and white background, so it reads the same
-   on the light and the dark (slate) scheme; on slate it is a white card. Round the card's corners and drop the
-   line-height gap Material leaves below a diagram, which shows as a dark strip under the card. */
-.md-typeset .mermaid {
-  border-radius: 0.2rem;
-  line-height: 0;
-  overflow: hidden;
-}
