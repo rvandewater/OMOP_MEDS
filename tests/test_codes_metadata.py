@@ -6,12 +6,17 @@ All vocabularies, codes and names below are synthetic.
 from pathlib import Path
 
 import polars as pl
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from meds import CodeMetadataSchema
 
 from OMOP_MEDS import EVENT_CFG
-from OMOP_MEDS.pre_meds_utils import extract_codes_metadata, join_concept
+from OMOP_MEDS.pre_meds_utils import (
+    CONCEPT_ATTRIBUTES,
+    extract_codes_metadata,
+    join_concept,
+)
 from OMOP_MEDS.utils import enrich_codes_metadata_with_athena, finish_codes_metadata
 
 # Concept 10's concept_code is "20", and concept 20 exists in the same vocabulary: a code keyed by
@@ -29,6 +34,9 @@ CONCEPT = pl.DataFrame(
         ],
         "vocabulary_id": ["VOC", "VOC", "STD", "VOC", "LOCAL"],
         "concept_code": ["20", "D20", "S30", "D40", "L1"],
+        "domain_id": ["Measurement", "Drug", "Condition", "Drug", "Measurement"],
+        "concept_class_id": ["Lab", "Ingredient", "Finding", "Clinical Drug", "Lab"],
+        "standard_concept": [None, "S", "S", "S", None],
     }
 )
 # Targets 31 and 50 are not in the source concept table; standard concepts 30 and 40 map to themselves.
@@ -136,6 +144,13 @@ def test_codes_are_described_by_the_concept_they_were_built_from(tmp_path):
     # concept_code-keyed code: concept 10, not concept 20 whose concept_id equals the code component.
     lab = rows["VOC//20"]
     assert (lab["concept_id"], lab["description"]) == (10, "Lab ten")
+    # The concept's attributes, as strings; a non-standard concept's standard_concept is null.
+    assert (lab["domain_id"], lab["concept_class_id"], lab["standard_concept"]) == (
+        "Measurement",
+        "Lab",
+        None,
+    )
+    assert table.schema.field("standard_concept").type == pa.string()
     # A code two tables emit is one row, counted over both tables.
     assert (lab["tables"], lab["occurrence_count"]) == (
         ["measurement", "observation"],
@@ -158,6 +173,7 @@ def test_codes_are_described_by_the_concept_they_were_built_from(tmp_path):
             1,
         )
         assert (row["vocabulary_id"], row["concept_code"]) == ("VOC", "D40")
+        assert (row["domain_id"], row["standard_concept"]) == ("Drug", "S")
     assert (exposure["base_code"], era["base_code"]) == (
         "VOC//D40",
         "DRUG_ERA//VOC//D40",
@@ -170,6 +186,9 @@ def test_codes_are_described_by_the_concept_they_were_built_from(tmp_path):
     fallback = rows["OMOP_measurement//measurement_concept_id:60,61"]
     assert (fallback["concept_id"], fallback["description"]) == (60, None)
     assert rows["MEDS_BIRTH"]["concept_id"] is None
+    # A code without a linked concept, or whose concept is not in the table, has null attributes.
+    for code in ("MEDS_BIRTH", "OMOP_measurement//measurement_concept_id:60,61"):
+        assert {rows[code][c] for c in CONCEPT_ATTRIBUTES} == {None}, code
     assert rows["MEDS_DEATH"]["tables"] is None
 
 
@@ -297,7 +316,13 @@ def test_athena_fallback_only_fills_gaps(tmp_path):
     after = _rows(pl.from_arrow(table))
     assert after.keys() == before.keys()
     for key, row in before.items():
-        for column in ("description", "parent_codes", "vocabulary_id", "concept_code"):
+        for column in (
+            "description",
+            "parent_codes",
+            "vocabulary_id",
+            "concept_code",
+            *CONCEPT_ATTRIBUTES,
+        ):
             if row[column] is not None:
                 assert after[key][column] == row[column], (key, column)
     # The source "Maps to" target missing from the source concept table is resolved through Athena.
@@ -310,5 +335,20 @@ def test_athena_fallback_only_fills_gaps(tmp_path):
     assert fallback["description"] == "Athena lab sixty"
     assert fallback["parent_codes"] == ["STD//S60"]
     assert (fallback["vocabulary_id"], fallback["concept_code"]) == ("STD", "S60")
+    assert [fallback[c] for c in CONCEPT_ATTRIBUTES] == ["Measurement", "Lab Test", "S"]
     # Literal codes stay as they are.
     assert after["MEDS_BIRTH"]["description"] is None
+
+
+def test_code_metadata_of_an_older_pre_meds_run_has_null_concept_attributes(tmp_path):
+    pre_MEDS_dir, MEDS_cohort_dir = _write_dataset(tmp_path)
+    # A pre-MEDS codes.parquet written before the attributes were kept (reused without do_overwrite).
+    codes_source = pre_MEDS_dir / "codes.parquet"
+    pl.read_parquet(codes_source).drop(CONCEPT_ATTRIBUTES).write_parquet(codes_source)
+
+    codes = pl.read_parquet(
+        finish_codes_metadata(MEDS_cohort_dir, pre_MEDS_dir, EVENT_CFG)
+    )
+
+    assert codes.select(CONCEPT_ATTRIBUTES).null_count().row(0) == (codes.height,) * 3
+    assert _rows(codes)["VOC//20"]["description"] == "Lab ten"

@@ -3,10 +3,10 @@
 `metadata/codes.parquet` describes every code from the source's own vocabulary tables (see
 [How codes are built](../reference/codes.md#code-metadata)). Two optional steps fill what those tables lack:
 
-| Step                                    | Fills                                                                 | Needs                           | On by default |
-| --------------------------------------- | --------------------------------------------------------------------- | ------------------------------- | ------------- |
-| [Athena fallback](#athena-fallback)     | descriptions and "Maps to" parents of concepts missing from `concept` | a local Athena download         | no            |
-| [suMEDS enrichment](#sumeds-enrichment) | official titles and vocabulary ancestors (ICD, LOINC)                 | internet once, or a cached pack | yes           |
+| Step                                    | Fills                                                                                                  | Needs                           | On by default |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------- | ------------- |
+| [Athena fallback](#athena-fallback)     | descriptions, "Maps to" parents and domain, class and standard flag of concepts missing from `concept` | a local Athena download         | no            |
+| [suMEDS enrichment](#sumeds-enrichment) | official titles and vocabulary ancestors (ICD, LOINC)                                                  | internet once, or a cached pack | yes           |
 
 ## Athena fallback
 
