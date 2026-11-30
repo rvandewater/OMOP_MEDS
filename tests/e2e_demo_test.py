@@ -67,8 +67,8 @@ DEMO_EVENT_COLUMNS = {
     "source_block",
     # The visit's provider specialty, on visit start events (null in the demo, which has no providers).
     "visit_specialty",
-    # The event's own provider's specialty (null in the demo), its visit_detail_id (null unless the
-    # visit_detail_id option is on) and, on visit starts, the previous visit.
+    # The event's own provider's specialty and its visit_detail_id (both null in the demo) and, on visit
+    # starts, the previous visit.
     "provider_specialty",
     "visit_detail_id",
     "preceding_visit_occurrence_id",

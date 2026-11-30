@@ -19,8 +19,8 @@ An event's code is `<vocabulary_id>//<concept_code>` of its concept, from the
     [`prefer_source`](../convert/concepts.md).
 - Tables of intervals give two events, `//start` and `//end`: `visit_occurrence`, `visit_detail`,
     `condition_occurrence`, `drug_exposure`, `device_exposure`, `observation_period` and the three eras. Point
-    events (`measurement`, `observation`, `procedure_occurrence`, `specimen`, `note`) have no suffix; a procedure's
-    end can be added as `//end` (see [Procedure end](#procedure-end)).
+    events (`measurement`, `observation`, `procedure_occurrence`, `specimen`, `note`) have no suffix; a procedure
+    with an end also gets a `//end` event (see [Procedure end](#procedure-end)).
 - Codes end in the `concept_code`, never in the `concept_id`, so they can be matched against the vocabulary itself
     (e.g. by suMEDS). Up to 0.6, drug exposures and eras ended in the `concept_id`.
 - Notes are coded by their note class (`note_class_concept_id`), else their note type.
@@ -33,11 +33,13 @@ an inpatient admission `Visit//IP//start`. See [Visits](../convert/visits.md#vis
 
 ## Procedure end
 
-CDM 5.4 added `procedure_end_date` and `procedure_end_datetime`. With
-`"overrides=['++stage_cfg.procedure_end=true']"` (off by default), a procedure with an end also gets an end event: its
+CDM 5.4 added `procedure_end_date` and `procedure_end_datetime`. A procedure with an end also gets an end event: its
 code with `//end` (e.g. `SNOMED//80146002//end`), at `procedure_end_datetime`, else at the end of
-`procedure_end_date`. The procedure itself keeps its code without a `//start` suffix, as before, so existing
-predicates still match it; match both with `^SNOMED//80146002(//end)?$`. A CDM 5.3 export has no procedure ends.
+`procedure_end_date` (23:59:59). The procedure itself keeps its code without a `//start` suffix, as before, so
+existing predicates still match it; match both with `^SNOMED//80146002(//end)?$`. A CDM 5.3 export, or one that
+leaves the end empty, has no procedure ends. A site that does not want them removes the `procedure_end` block of
+`procedure_occurrence` from its own copy of the spec (see
+[Change an event](../tutorials/custom-config.md#change-an-event)).
 
 ## Admission, discharge and death cause prefixes
 

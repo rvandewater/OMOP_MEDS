@@ -77,7 +77,7 @@ PROVIDER_TABLES = (
     "device_exposure",
     "note",
 )
-#: The procedure end (CDM 5.4+), read only with the `procedure_end` option.
+#: The procedure end, which CDM 5.3 lacks: null there, so the shared event config gives no end event.
 PROCEDURE_END_COLUMNS = {
     "procedure_end_date": pl.Date,
     "procedure_end_datetime": pl.Datetime("us"),
@@ -709,8 +709,7 @@ def main(cfg: DictConfig) -> None:
     def join_event_context(table: str, table_df: pl.LazyFrame) -> pl.LazyFrame:
         """Context the spec reads beyond the table's own columns. A visit or visit_detail table gets its care
         site's name and its provider's specialty (`visit_specialty`), the other `PROVIDER_TABLES` the specialty
-        of the event's own provider (`provider_specialty`). `visit_detail_id` and the procedure end are null
-        unless the options `visit_detail_id` and `procedure_end` are on; a CDM 5.3 procedure has no end."""
+        of the event's own provider (`provider_specialty`). A CDM 5.3 procedure has a null end."""
         if table in care_site_tables:
             table_df = maybe_join_specialty(
                 maybe_join_care_site(table_df),
@@ -725,16 +724,12 @@ def main(cfg: DictConfig) -> None:
             )
         schema = table_df.collect_schema()
         if "visit_detail_id" in schema:
-            table_df = table_df.with_columns(
-                pl.col("visit_detail_id").cast(pl.Int64)
-                if cfg.get("visit_detail_id", False)
-                else pl.lit(None, pl.Int64).alias("visit_detail_id")
-            )
+            table_df = table_df.with_columns(pl.col("visit_detail_id").cast(pl.Int64))
         if table == "procedure_occurrence":
             table_df = table_df.with_columns(
                 pl.lit(None, dtype).alias(c)
                 for c, dtype in PROCEDURE_END_COLUMNS.items()
-                if c not in schema or not cfg.get("procedure_end", False)
+                if c not in schema
             )
         return table_df
 

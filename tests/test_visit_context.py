@@ -154,13 +154,11 @@ def default_5_3(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def flags_5_4(tmp_path_factory):
-    """CDM 5.4, with the procedure end and visit_detail_id on, the event provider's specialty off."""
+def no_specialty_5_4(tmp_path_factory):
+    """CDM 5.4, which has the procedure end, with the event provider's specialty off."""
     return _run(
         tmp_path_factory.mktemp("context_5_4"),
         "5.4",
-        "++stage_cfg.procedure_end=true",
-        "++stage_cfg.visit_detail_id=true",
         "++stage_cfg.provider_specialty=false",
     )
 
@@ -275,15 +273,29 @@ def test_events_carry_their_own_providers_specialty(default_5_3):
     assert events["visit_specialty"].null_count() == events.height
 
 
-def test_by_default_no_visit_detail_id_and_no_procedure_end(default_5_3):
+def test_a_5_3_procedure_has_no_end(default_5_3):
     events, *_ = default_5_3
-    assert events["visit_detail_id"].null_count() == events.height
     procedures = events.filter(pl.col("table_name") == "procedure_occurrence")
     assert procedures["code"].to_list() == ["SNOMED//80146002"] * len(PROCEDURE_END)
 
 
-def test_procedure_end_and_visit_detail_id_behind_their_options(default_5_3, flags_5_4):
-    events, codes, staged = flags_5_4
+@pytest.mark.parametrize("run", ["default_5_3", "no_specialty_5_4"])
+def test_events_carry_their_visit_detail_id(run, request):
+    events, _, staged = request.getfixturevalue(run)
+    assert events.schema["visit_detail_id"] == pl.Int64
+    procedures = events.filter(pl.col("table_name") == "procedure_occurrence")
+    assert set(procedures["visit_detail_id"]) == set(
+        staged["procedures"]["visit_detail_id"]
+    )
+    details = events.filter(pl.col("table_name") == "visit_detail")
+    assert details["visit_detail_id"].null_count() == 0
+    assert set(details["visit_detail_id"]) == set(
+        staged["segments"]["visit_detail_id"].cast(pl.Int64)
+    )
+
+
+def test_a_procedure_end_at_its_end_time(default_5_3, no_specialty_5_4):
+    events, codes, _ = no_specialty_5_4
     procedures = events.filter(pl.col("table_name") == "procedure_occurrence")
     ends = procedures.filter(pl.col("code") == "SNOMED//80146002//end").sort("time")
     assert procedures.filter(pl.col("code") == "SNOMED//80146002").height == len(
@@ -297,16 +309,6 @@ def test_procedure_end_and_visit_detail_id_behind_their_options(default_5_3, fla
         dict(codes.select("code", "description").iter_rows())["SNOMED//80146002//end"]
         == "Appendectomy"
     )
-
-    assert set(procedures["visit_detail_id"]) == set(
-        staged["procedures"]["visit_detail_id"]
-    )
-    details = events.filter(pl.col("table_name") == "visit_detail")
-    assert details["visit_detail_id"].null_count() == 0
-    assert set(details["visit_detail_id"]) == set(
-        staged["segments"]["visit_detail_id"].cast(pl.Int64)
-    )
-    assert events.schema["visit_detail_id"] == pl.Int64
     assert events["provider_specialty"].null_count() == events.height
 
     # The renamed 5.3 columns give the same admission, discharge and death cause events as 5.4.

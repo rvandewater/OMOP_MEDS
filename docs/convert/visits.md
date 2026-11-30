@@ -41,10 +41,11 @@ inpatient admission `Visit//IP//start`. The start event has the care site's `car
 visits do, and both carry the `visit_occurrence_id` of the visit they belong to. A segment without a concept is
 `VISIT_DETAIL//OMOP_visit_detail//UNK//start`.
 
-With `"overrides=['++stage_cfg.visit_detail_id=true']"` (off by default), every event of a table with a
-`visit_detail_id` (conditions, drugs, procedures, devices, measurements, observations, notes and the segments
-themselves) carries it in the `visit_detail_id` column, so events can be grouped by segment. Off, the column is null,
-and so is `visit_detail_id` in the pre-MEDS tables. Many exports leave it empty (Synthea fills it).
+Every event of a table with a `visit_detail_id` (conditions, drugs, procedures, devices, measurements,
+observations, notes and the segments themselves) carries it in the `visit_detail_id` column, so events can be grouped
+by segment. It is null where the export leaves it empty, as many do (Synthea fills it). A site that does not want it
+removes the `visit_detail_id` fields from its own copy of the spec (see
+[Change an event](../tutorials/custom-config.md#change-an-event)).
 
 ## Admission source and discharge destination
 

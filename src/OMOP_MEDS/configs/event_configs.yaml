@@ -13,8 +13,8 @@ etl:
   # Keep only the MEDS cohort (data/, metadata/): each stage's working output, the pre-MEDS tables among them, is
   # deleted once the run has succeeded. Keep it with "overrides=['cleanup_intermediates=false']".
   cleanup_intermediates: true
-  # visit_occurrence_id and note_id (as link_id) join events back to their OMOP rows; visit_detail_id (null unless
-  # omop_pre_meds' visit_detail_id option is on) and preceding_visit_occurrence_id are OMOP row IDs too.
+  # visit_occurrence_id and note_id (as link_id) join events back to their OMOP rows; visit_detail_id and
+  # preceding_visit_occurrence_id are OMOP row IDs too.
   raw_source_id_columns:
     [
       visit_occurrence_id,
@@ -98,8 +98,8 @@ person:
     table_name: $table_name
 
 # Events of the tables with their own provider_id carry its specialty in provider_specialty (coded like
-# visit_specialty; known when the event is recorded), and their visit segment in visit_detail_id (null unless
-# omop_pre_meds' visit_detail_id option is on).
+# visit_specialty; known when the event is recorded), and their visit segment in visit_detail_id (null where the
+# export leaves it empty).
 observation:
   observation:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}"
@@ -264,8 +264,8 @@ drug_era:
     numeric_value: $drug_exposure_count
     table_name: $table_name
 
-# A procedure is a point event without a //start suffix, kept for compatibility. Its end (CDM 5.4+, with
-# omop_pre_meds' procedure_end on; null otherwise, which drops the event) is the same code with //end, at the end.
+# A procedure is a point event without a //start suffix, kept for compatibility. Its end (CDM 5.4+; null in 5.3
+# or where the export leaves it empty, which drops the event) is the same code with //end, timed at the end.
 procedure_occurrence:
   procedure_occurrence:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}"

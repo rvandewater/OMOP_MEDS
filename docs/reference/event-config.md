@@ -34,7 +34,7 @@ three parts:
 Visits and `visit_detail` segments also give their admission source and discharge destination
 (`ADMITTED_FROM//...` at the start, `DISCHARGED_TO//...` at the end, see
 [Visits](../convert/visits.md#admission-source-and-discharge-destination)), `death` its cause (`DEATH_CAUSE//...`),
-and, with `procedure_end`, procedures their end (`...//end`).
+and procedures with an end (CDM 5.4+) their end (`...//end`, see [Procedure end](codes.md#procedure-end)).
 
 Codes are described in [How codes are built](codes.md), times in [Time handling](time-handling.md). Every event
 also carries `table_name`, and the events of tables with a visit carry `visit_occurrence_id`; the
