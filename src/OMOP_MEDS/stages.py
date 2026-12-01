@@ -121,7 +121,8 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     # retroactively, so a period may enter the data after its start.
     "payer_plan_period": False,
     # NLP-extracted note concepts as `NOTE_NLP//...` events, timed at their note's leakage-safe `preferred_time`
-    # (never at nlp_date, when the NLP ran); terms with term_exists = 'N' are dropped.
+    # (never at nlp_date, when the NLP ran); terms with term_exists = 'N' are dropped. Off because the terms depend
+    # on the site's NLP system, repeat coded data and keep past history (term_temporal) at the note's time.
     "note_nlp": False,
     # Oncology episodes (CDM 5.4+) as `EPISODE//...//start|end` events. Abstracted after the fact: boundaries and
     # numbers can depend on later data.

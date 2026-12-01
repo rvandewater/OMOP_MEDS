@@ -1,7 +1,10 @@
 # Payer periods, NLP terms and episodes
 
-Three CDM tables are converted only when you turn them on, one `omop_pre_meds` option each. All are off by default:
-each carries a temporal-leakage risk, described below, that you should weigh for your task.
+Three CDM tables are converted only when you turn them on, one `omop_pre_meds` option each. All are off by default,
+each for its own reason, given in its section: payer periods and episodes can be recorded after the dates they carry
+(a temporal-leakage risk), and NLP terms depend on the NLP system that produced them and repeat what the coded tables
+already hold. Weigh these for your task before turning a table on. With all three off, these tables give no events,
+as in builds before 0.7.0.
 
 | Option              | Table                                                                                       | CDM           | MEDS events                                                   |
 | ------------------- | ------------------------------------------------------------------------------------------- | ------------- | ------------------------------------------------------------- |
@@ -61,6 +64,20 @@ A term whose note is not in the data (another person's, or no `note` table) give
 
 `note_nlp` can be very large; it is batched like `note` (`pre_meds_chunked_tables`, see
 [Large datasets](large-datasets.md#batching-large-tables)).
+
+!!! note "Why it is off by default"
+
+    Its times are safe: a term is never earlier than its note's last edit. It is off for what the terms are:
+
+    - **They come from a site's NLP system, not from the record.** Which terms exist, and how many are wrong, depends
+        on the system, its version and its settings, so the same notes give different events at different sites, or
+        after the NLP is rerun. A model can learn the NLP system rather than the patient.
+    - **They repeat the coded data.** A diagnosis in a note is often also a `condition_occurrence` row, so turning
+        `note_nlp` on can count it twice, under a `NOTE_NLP//` code next to the coded one.
+    - **Past history looks current.** `term_temporal` is not converted, so "history of stroke" in today's note
+        becomes a `NOTE_NLP//...` stroke event at today's time. Only negated and not-about-the-patient terms are
+        dropped (`term_exists = 'N'`).
+    - **Size.** It can be larger than `note`.
 
 ## `episode`: oncology episodes (CDM 5.4+)
 
