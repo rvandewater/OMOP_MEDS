@@ -44,10 +44,11 @@ every prediction made during the stay, unless the leak guard below moves it to t
 
 Billing and claim codes, and diagnoses settled at discharge, are assigned at or after discharge but many ETLs date
 them at the visit's start. FEMR's Stanford pipeline moves its billing codes to the visit's end for this reason
-(`move_billing_codes`). `billing_leak_guard` (off by default) does the same from OMOP's own fields:
+(`move_billing_codes`). `billing_leak_guard` (on by default) does the same from OMOP's own fields. To keep the
+source's times instead, e.g. to reproduce a build made before 0.7.0:
 
 ```bash
-meds-extract-run spec=OMOP ... "overrides=['++stage_cfg.billing_leak_guard=true']"
+meds-extract-run spec=OMOP ... "overrides=['++stage_cfg.billing_leak_guard=false']"
 ```
 
 A row is **known only at its visit's end** when its `*_type_concept_id` or its `condition_status_concept_id` is one
@@ -74,10 +75,11 @@ already at or after the visit's end is kept, so the move is to `max(time, visit 
 setting, and with it on, the rules applied, are recorded in `metadata/dataset.json` (`omop_meds.billing_leak_guard`,
 `omop_meds.known_at_visit_end`).
 
-The guard is off by default because it changes event times, and so the content of every task built on them.
-[`omop-meds-precheck`](precheck.md) counts, per table, the rows it would move (`visit_end_moves`) and warns when
-there are any, so you can decide. In the public MIMIC-IV OMOP demo, diagnoses from `diagnoses_icd` are EHR billing
-records (32821).
+The guard is on by default: a model that sees a billing code or a discharge diagnosis during the stay it belongs
+to is evaluated on information it would not have had. Turning it off changes event times, and with them the content
+of tasks built on them, so record it with your results (`dataset.json` does). [`omop-meds-precheck`](precheck.md)
+counts, per table, the rows it moves (`visit_end_moves`). In the public MIMIC-IV OMOP demo, diagnoses from
+`diagnoses_icd` are EHR billing records (32821), so all of them move to their visit's end.
 
 !!! warning "What the guard cannot fix"
 

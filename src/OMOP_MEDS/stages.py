@@ -83,9 +83,9 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     "record_type": True,
     # Move the rows known only at their visit's end (billing and claim records, diagnoses settled at discharge;
     # `known_at_visit_end` in configs/pre_MEDS/common.yaml) to max(event time, visit end): they are coded at or
-    # after discharge but often dated at the visit's start, a leak into every prediction during the stay. Off by
-    # default; `omop-meds-precheck` counts the rows it would move.
-    "billing_leak_guard": False,
+    # after discharge but often dated at the visit's start, a leak into every prediction during the stay. On by
+    # default; `omop-meds-precheck` counts the rows it moves.
+    "billing_leak_guard": True,
     # Keep only persons with at least one visit.
     "join_on_visit": False,
     # Convert only the first N persons (0: all), for debugging.

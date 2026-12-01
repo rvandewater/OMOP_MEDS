@@ -33,8 +33,15 @@ def runs(tmp_path_factory):
     _stage_demo_as(VERSION, tmp / "with")
     shutil.copytree(tmp / "with", tmp / "without")
     (tmp / "without" / "visit_occurrence.csv").unlink()
+    # Without the billing leak guard: with visits, it moves billed rows to their visit's end, which a run without
+    # visits cannot (tests/test_record_type_leak_guard.py).
     for run in ("with", "without"):
-        run_omop(tmp / f"out_{run}", tmp / run, "skip_stages=[sumeds_enrich]")
+        run_omop(
+            tmp / f"out_{run}",
+            tmp / run,
+            "skip_stages=[sumeds_enrich]",
+            "overrides=['++stage_cfg.billing_leak_guard=false']",
+        )
     persons = pl.read_csv(tmp / "with" / "person.csv")
     return persons, _events(tmp / "out_with"), _events(tmp / "out_without")
 

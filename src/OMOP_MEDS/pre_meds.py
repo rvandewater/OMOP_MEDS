@@ -686,17 +686,17 @@ def main(cfg: DictConfig) -> None:
         )
 
     # Rows known only at their visit's end (billing and claim records, discharge diagnoses) are moved there with
-    # `billing_leak_guard`; off by default. The visits' ends are read once, lazily, when first needed.
+    # `billing_leak_guard`; on by default. The visits' ends are read once, lazily, when first needed.
     leak_guard_rules = (
         OmegaConf.to_container(common.get("known_at_visit_end") or {})
-        if cfg.get("billing_leak_guard", False)
+        if cfg.get("billing_leak_guard", True)
         else {}
     )
     if not leak_guard_rules:
-        logger.info(
-            "billing_leak_guard=false (default): billing and claim records and discharge diagnoses keep their "
-            "times, often the visit's start, though they are coded at or after discharge; omop-meds-precheck "
-            "counts the rows the guard would move."
+        logger.warning(
+            "billing_leak_guard is off: billing and claim records and discharge diagnoses keep their times, often "
+            "the visit's start, though they are coded at or after discharge; omop-meds-precheck counts the rows "
+            "the guard would move."
         )
     visit_end_lookup: pl.LazyFrame | bool | None = None
 

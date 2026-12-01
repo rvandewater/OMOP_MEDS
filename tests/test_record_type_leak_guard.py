@@ -109,6 +109,7 @@ def _stage(raw: Path) -> pl.DataFrame:
 def runs(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("leak_guard")
     conditions = _stage(tmp / "raw")
+    # The guard is on by default; "unguarded" turns it off.
     run_omop(
         tmp / "default",
         tmp / "raw",
@@ -116,10 +117,10 @@ def runs(tmp_path_factory):
         env={"OMOP_VERSION": "5.4"},
     )
     run_omop(
-        tmp / "guard",
+        tmp / "unguarded",
         tmp / "raw",
         "skip_stages=[sumeds_enrich]",
-        "overrides=['++stage_cfg.billing_leak_guard=true']",
+        "overrides=['++stage_cfg.billing_leak_guard=false']",
         env={"OMOP_VERSION": "5.4"},
     )
     events = {
@@ -127,11 +128,11 @@ def runs(tmp_path_factory):
             pl.read_parquet(fp)
             for fp in sorted((tmp / run / "data").rglob("*.parquet"))
         )
-        for run in ("default", "guard")
+        for run in ("default", "unguarded")
     }
     datasets = {
         run: json.loads((tmp / run / "metadata" / "dataset.json").read_text())
-        for run in ("default", "guard")
+        for run in ("default", "unguarded")
     }
     return tmp / "raw", conditions, events, datasets
 
@@ -199,9 +200,9 @@ def test_conditions_carry_their_status(runs):
 
 def test_the_guard_moves_only_rows_known_at_their_visits_end(runs):
     _, conditions, events, _ = runs
-    default, guard = events["default"], events["guard"]
+    unguarded, guard = events["unguarded"], events["default"]
     assert conditions["moved"].sum() == N_BILLED + 1
-    visit_ends = default.filter(
+    visit_ends = unguarded.filter(
         (pl.col("table_name") == "visit_occurrence")
         & pl.col("code").str.ends_with("//end")
     ).select("visit_occurrence_id", visit_end="time")
@@ -209,7 +210,7 @@ def test_the_guard_moves_only_rows_known_at_their_visits_end(runs):
         pl.col("condition_status") == "Condition Status//TEST_DISCHARGE"
     )
     expected = (
-        default.join(visit_ends, on="visit_occurrence_id", how="left")
+        unguarded.join(visit_ends, on="visit_occurrence_id", how="left")
         .with_columns(
             time=pl.when(known & ~pl.col("table_name").is_in(["visit_occurrence"]))
             .then(pl.max_horizontal("time", "visit_end"))
@@ -220,11 +221,11 @@ def test_the_guard_moves_only_rows_known_at_their_visits_end(runs):
     # Every event of a billing record (the demo has billed observations too) and of a discharge diagnosis is at
     # or after its visit's end; nothing else moves.
     assert expected.sort(pl.all()).equals(guard.select(expected.columns).sort(pl.all()))
-    assert not default.sort(pl.all()).equals(
-        guard.select(default.columns).sort(pl.all())
+    assert not unguarded.sort(pl.all()).equals(
+        guard.select(unguarded.columns).sort(pl.all())
     )
     # Of the conditions, the billed rows with a visit dated before its end, and the discharge diagnosis.
-    moved = default.join(visit_ends, on="visit_occurrence_id").filter(
+    moved = unguarded.join(visit_ends, on="visit_occurrence_id").filter(
         (pl.col("code") == f"{DIABETES}//start")
         & known
         & (pl.col("visit_end") > pl.col("time"))
@@ -238,9 +239,9 @@ def test_the_guard_moves_only_rows_known_at_their_visits_end(runs):
 
 def test_the_guard_and_its_rules_are_recorded(runs):
     _, _, _, datasets = runs
-    assert datasets["default"]["omop_meds"]["billing_leak_guard"] is False
-    assert "known_at_visit_end" not in datasets["default"]["omop_meds"]
-    guard = datasets["guard"]["omop_meds"]
+    assert datasets["unguarded"]["omop_meds"]["billing_leak_guard"] is False
+    assert "known_at_visit_end" not in datasets["unguarded"]["omop_meds"]
+    guard = datasets["default"]["omop_meds"]
     assert guard["billing_leak_guard"] is True and guard["record_type"] is True
     rules = guard["known_at_visit_end"]
     assert int(EHR_BILLING) in rules["type_concept_id"]

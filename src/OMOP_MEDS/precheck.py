@@ -504,7 +504,8 @@ def precheck(
             warnings.append(
                 "Rows known only at their visit's end (billing and claim records, discharge diagnoses) are dated "
                 f"before it in {sorted(t for t, m in moves.items() if m['moved'])}: they leak into predictions "
-                "during the stay unless ++stage_cfg.billing_leak_guard=true moves them (see visit_end_moves)."
+                "during the stay unless billing_leak_guard (on by default) moves them to that end; keep it on "
+                "(see visit_end_moves)."
             )
         missing_vocab = [t for t in VOCABULARY_TABLES if t not in tables]
         if missing_vocab:

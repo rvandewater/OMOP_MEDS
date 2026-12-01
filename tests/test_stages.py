@@ -319,10 +319,11 @@ def test_pre_stage_records_the_run_not_the_package_defaults(
         },
     }
     assert {k: settings.get(k) for k in expected} == expected
-    # Nothing else but options at their values and the config hash: no batching options, defaults or paths.
+    # Nothing else but options at their values, the config hash and the leak guard's rules (it is on by default):
+    # no batching options, defaults or paths.
     assert set(settings) - set(expected) <= set(PRE_MEDS_DEFAULTS) - {
         "tables_to_ignore"
-    } | {"config_sha256", "install"}
+    } | {"config_sha256", "install", "known_at_visit_end"}
     assert len(settings["config_sha256"]) == 64 and "custom_config" not in settings
     assert not any(k.startswith("pre_meds_") for k in settings)
     assert str(tmp_path) not in json.dumps(settings)

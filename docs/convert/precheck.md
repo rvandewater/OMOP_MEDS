@@ -28,8 +28,8 @@ names and the names of type concepts: never a value from a data table, nor a pat
     fills unknown times with them, `false` when none does, and `auto` when they differ;
 - `visit_end_moves`: per table with rows known only at their visit's end (billing and claim records, discharge
     diagnoses), how many [`billing_leak_guard`](record-type.md#billing-and-discharge-times-billing_leak_guard)
-    would move to that end (`moved`: dated before it) and leave (`not_moved`: no visit end, or already at or after
-    it), suppressed like the other counts, with a warning when any would move;
+    moves to that end (on by default; `moved`: dated before it) and leaves (`not_moved`: no visit end, or already at
+    or after it), suppressed like the other counts, with a warning when any would move;
 - CPUs, RAM (inside a SLURM job, its allocation: `SLURM_CPUS_PER_TASK`, `SLURM_MEM_PER_NODE` or
     `SLURM_MEM_PER_CPU`), and the free disk at the output dir, against a rough estimate of the intermediates
     (about 50 bytes per row of the converted tables: INSPECT's 245M events needed about 12 GB).

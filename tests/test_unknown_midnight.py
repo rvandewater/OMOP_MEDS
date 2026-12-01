@@ -273,11 +273,12 @@ def test_auto_treats_only_the_midnights_of_date_only_type_concepts_as_unknown(tm
         .otherwise("observation_datetime"),
     )
     observations.write_csv(raw / "observation.csv")
+    # Without the billing leak guard, which would move the demo's billed observations to their visit's end.
     run_omop(
         tmp_path / "auto",
         raw,
         "skip_stages=[sumeds_enrich]",
-        "overrides=['++stage_cfg.midnight_is_unknown_time=auto']",
+        "overrides=['++stage_cfg.midnight_is_unknown_time=auto','++stage_cfg.billing_leak_guard=false']",
     )
 
     record = json.loads((tmp_path / "auto/metadata/dataset.json").read_text())[
