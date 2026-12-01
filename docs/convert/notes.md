@@ -53,6 +53,13 @@ If your export names them differently, change the `datetime_resolver` in your co
 `OMOP_MEDS.pre_meds_utils.build_preferred_event_datetime` implements the rule; see the
 [API reference](../api/OMOP_MEDS/pre_meds_utils.md).
 
+## Concepts extracted from notes (`note_nlp`)
+
+With `note_nlp=true` (off by default), each term an NLP system extracted from a note becomes a
+`NOTE_NLP//<vocabulary_id>//<concept_code>` event at its note's `preferred_time`, never at `nlp_date`, and with its
+`note_id` as `link_id`. Negated terms (`term_exists = 'N'`) are dropped, and the snippets are never read. See
+[NLP terms](optional-tables.md#note_nlp-concepts-extracted-from-notes).
+
 ## Note features (experimental)
 
 `configs/pre_MEDS/common.yaml` has a commented-out `nlp_features` block that adds simple text statistics (word

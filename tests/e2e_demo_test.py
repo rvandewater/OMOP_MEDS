@@ -43,7 +43,8 @@ def _stage_local_demo_omop(raw_input_dir: Path) -> Path:
 
 
 # Expected output over tests/demo_resources, identical under MEDS-Extract 0.6.2 and 0.8.0.
-DEMO_N_EVENTS = 33_160
+# 33,160 plus 275 ADMITTED_FROM// and 233 DISCHARGED_TO// events (the demo's causes of death are all concept 0).
+DEMO_N_EVENTS = 33_668
 DEMO_N_SUBJECTS = 100
 # Observations whose concepts are missing from the demo's concept table keep their ids in a fallback code
 # (`OMOP_observation//observation_concept_id:<id>,<id>`); most have source concept 0, and were coded
@@ -78,6 +79,13 @@ DEMO_EVENT_COLUMNS = {
     # Each event's provenance (its `*_type_concept_id`), and a condition's status.
     "record_type",
     "condition_status",
+    # What an episode is about; null without episode=true (the demo has no episode table).
+    "episode_object",
+    # The event's own provider's specialty and its visit_detail_id (both null in the demo) and, on visit
+    # starts, the previous visit.
+    "provider_specialty",
+    "visit_detail_id",
+    "preceding_visit_occurrence_id",
 }
 
 

@@ -142,10 +142,21 @@ def test_event_config_has_no_legacy_syntax():
     assert "time_format" not in text
 
 
-#: Events that exist only when their component does: a visit without a provider specialty has no specialty event.
+#: Events that exist only when their component does: a visit without a provider specialty, admission source or
+#: discharge destination has no such event, and a death without a cause no cause event.
 OPTIONAL_EVENTS = {
     ("visit_occurrence", "visit_specialty"),
+    ("visit_occurrence", "admitted_from"),
+    ("visit_occurrence", "discharged_to"),
     ("visit_detail", "visit_detail_specialty"),
+    ("visit_detail", "visit_detail_admitted_from"),
+    ("visit_detail", "visit_detail_discharged_to"),
+    ("death", "death_cause"),
+}
+#: Events whose code falls back to the source value, then to UNK, as a whole (not per component).
+SOURCE_VALUE_FALLBACK_EVENTS = {
+    ("payer_plan_period", "payer"),
+    ("payer_plan_period", "payer_end"),
 }
 
 
@@ -157,7 +168,8 @@ OPTIONAL_EVENTS = {
     [
         pytest.param(table, event, code, id=f"{table}-{event}")
         for table, event, code in _code_events()
-        if "$" in code and (table, event) not in OPTIONAL_EVENTS
+        if "$" in code
+        and (table, event) not in OPTIONAL_EVENTS | SOURCE_VALUE_FALLBACK_EVENTS
     ],
 )
 def test_null_code_components_render_as_unk(table, event, code, dtype):
@@ -203,3 +215,31 @@ def test_optional_events_are_dropped_without_their_component(table, event):
         .collect()
     )
     assert out["subject_id"].to_list() == [1]
+
+
+@pytest.mark.parametrize(("table", "event"), sorted(SOURCE_VALUE_FALLBACK_EVENTS))
+def test_codes_fall_back_to_the_source_value_then_unk(table, event):
+    code = _event_cfg()[table][event]["code"]
+    suffix = event.removeprefix("payer").replace("_", "//") or "//start"
+    raw = pl.DataFrame(
+        {
+            "subject_id": [1, 2, 3, 4],
+            "preferred_vocabulary_name": ["Payer", *["OMOP_payer_plan_period"] * 3],
+            "preferred_concept_name": ["1", "payer_concept_id:7,0", None, None],
+            "payer_source_value": ["Medicare", "Medicare", "Medicaid", None],
+        }
+    )
+
+    out = (
+        EventConfig.parse(event, {"code": code, "time": None})
+        .extract(raw.lazy(), f"{table}/{event}")
+        .collect()
+        .sort("subject_id")
+    )
+
+    assert out["code"].to_list() == [
+        f"PAYER//Payer//1{suffix}",
+        f"PAYER//OMOP_payer_plan_period//payer_concept_id:7,0{suffix}",
+        f"PAYER//payer_source_value//Medicaid{suffix}",
+        f"PAYER//UNK{suffix}",
+    ]

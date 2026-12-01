@@ -79,6 +79,63 @@ By default only `data/` and `metadata/` are kept. See
 
 </details>
 
+## From OMOP tables to one timeline per subject
+
+Every clinical OMOP table becomes events on one time-sorted timeline per person (`person_id`) in `data/`. A made-up
+subject with an emergency admission and a follow-up visit, one lane per table, and below them the one stream
+MEDS keeps:
+
+<!-- --8<-- [end:body] -->
+
+<!-- docs/omop_timeline.py draws this picture (a made-up subject: edit its EVENTS) and docs/omop_tables.py the one
+     below (from event_configs.yaml and the CDM table list). Re-run them after a change: tests/test_docs_pictures.py
+     fails when a picture is out of date. The docs site shows both from docs/index.md. -->
+
+<img src="docs/assets/omop_timeline.svg" width="100%" alt="One made-up subject: a lane per OMOP table with its events at their times, and below it all events merged into one time-sorted MEDS stream">
+
+<!-- --8<-- [start:after_timeline] -->
+
+Each circle is one event: a `//start` and `//end` pair is two (e.g. `Visit//ERIP//start`, `Visit//ERIP//end`).
+`<vocab>//<code>` is the `vocabulary_id` and `concept_code` of the row's concept. Every event also has `table_name`.
+
+Every table of the CDM, grouped as in the [OHDSI CDM diagram](https://ohdsi.github.io/CommonDataModel/), and what
+OMOP_MEDS makes of it:
+
+<!-- --8<-- [end:after_timeline] -->
+
+<img src="docs/assets/omop_tables.svg" width="100%" alt="The OMOP CDM 5.5 tables in their groups, each with an arrow to the MEDS events or metadata it becomes; tables not converted are grey">
+
+<!-- --8<-- [start:after_tables] -->
+
+| OMOP table                              | MEDS code                                                                            | Time; if only a date is known                                 | Other columns                                                                                                                                                                   |
+| --------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `person`                                | `MEDS_BIRTH`; `GENDER//Female`, `RACE//<concept_id>`, `ETHNICITY//<concept_id>`      | birth: its datetime, else 00:00; the others: none (static)    |                                                                                                                                                                                 |
+| `death`                                 | `MEDS_DEATH`                                                                         | datetime, else 23:59:59                                       |                                                                                                                                                                                 |
+| `visit_occurrence`                      | `Visit//<code>//start`, `//end`; `VISIT_SPECIALTY//<specialty>`                      | start: datetime, else **00:00**; end: datetime, else 23:59:59 | `visit_occurrence_id`; on the start: `text_value` = care site name, `visit_specialty`                                                                                           |
+| `visit_detail`                          | `VISIT_DETAIL//Visit//<code>//start`, `//end`; `VISIT_DETAIL_SPECIALTY//<specialty>` | as `visit_occurrence`                                         | as `visit_occurrence`                                                                                                                                                           |
+| `condition_occurrence`                  | `<vocab>//<code>//start`, `//end`                                                    | datetime, else 23:59:59                                       | `visit_occurrence_id`                                                                                                                                                           |
+| `procedure_occurrence`                  | `<vocab>//<code>`                                                                    | datetime, else 23:59:59                                       | `numeric_value` = quantity, `visit_occurrence_id`                                                                                                                               |
+| `measurement`                           | `<vocab>//<code>`                                                                    | datetime, else 23:59:59                                       | `numeric_value`, `unit`, `text_value` = value concept name, else the verbatim value when there is no number; `value_operator`, `range_low`, `range_high`, `visit_occurrence_id` |
+| `drug_exposure`                         | `<vocab>//<code>//start`, `//end`                                                    | datetime, else 23:59:59                                       | on the start: `numeric_value` = quantity, `route`, `refills`, `days_supply`; on the end: `text_value` = stop reason; `visit_occurrence_id`                                      |
+| `device_exposure`                       | `<vocab>//<code>//start`, `//end`                                                    | datetime, else 23:59:59                                       | `numeric_value` = quantity, `visit_occurrence_id`                                                                                                                               |
+| `observation`                           | `<vocab>//<code>`                                                                    | datetime, else 23:59:59                                       | `numeric_value`, `unit`, `text_value` = value as string, else value concept name, `visit_occurrence_id`                                                                         |
+| `specimen`                              | `<vocab>//<code>`                                                                    | datetime, else 23:59:59                                       | `numeric_value` = quantity, `unit`                                                                                                                                              |
+| `note`                                  | `<vocab>//<code>` of its note class, else its note type                              | `note_datetime`, or its last edit if later; else 23:59:59     | `text_value` = title, `visit_occurrence_id`, `link_id` = `note_id`                                                                                                              |
+| `condition_era`, `drug_era`, `dose_era` | `CONDITION_ERA//<vocab>//<code>//start`, `//end`; `DRUG_ERA//…`, `DOSE_ERA//…`       | dates only: 23:59:59                                          | `numeric_value` = count of occurrences, of exposures, or the dose (`dose_era`: also `unit`)                                                                                     |
+| `observation_period`                    | `<vocab>//<code>//start`, `//end` of its period type                                 | dates only: start **00:00**, end 23:59:59                     |                                                                                                                                                                                 |
+
+- **Vocabulary**: `concept` and `concept_relationship` describe the codes in `metadata/codes.parquet` (description,
+    "Maps to" parent codes, domain and concept class).
+- **Dataset metadata**: `cdm_source` and `metadata` (and `vocabulary` for its version) are recorded in
+    `metadata/dataset.json`.
+- **Not converted**: `cost`, `payer_plan_period`, `location`, `fact_relationship`, `note_nlp`, `episode`,
+    `episode_event`, `cohort`, `cohort_definition`, `attribute_definition`, `source_to_concept_map` and the other
+    vocabulary tables. `care_site` and `provider` only add the care site name and specialty to visits.
+
+Details: [how codes are built](https://rvandewater.github.io/OMOP_MEDS/reference/codes/),
+[time handling](https://rvandewater.github.io/OMOP_MEDS/reference/time-handling/) and
+[which tables are converted](https://rvandewater.github.io/OMOP_MEDS/convert/vocabulary/).
+
 ## Where to go next
 
 | I want to...                                     | Read                                                                                                                                                    |
@@ -132,4 +189,4 @@ year = {2025}
 
 [MIT](https://github.com/rvandewater/OMOP_MEDS/blob/main/LICENSE)
 
-<!-- --8<-- [end:body] -->
+<!-- --8<-- [end:after_tables] -->

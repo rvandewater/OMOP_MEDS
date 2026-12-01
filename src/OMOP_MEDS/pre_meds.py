@@ -27,9 +27,11 @@ from omop_schema.scan import scan_table
 from . import dataset_info, premeds_cfg
 from .omop_versions import (
     EXTENSION_COLUMNS,
+    SUPPORTED_OMOP_VERSIONS,
     configured_columns,
     get_schema_loader,
     load_pre_meds_config,
+    load_pre_meds_tables,
     normalize_omop_version,
     pre_meds_config_path,
 )
@@ -40,7 +42,11 @@ from .pre_meds_utils import (
     set_up_metadata,
     extract_nlp_features,
     build_preferred_event_datetime,
+    note_nlp_with_parent_note,
     null_unknown_midnight,
+    END_BEFORE_START_TABLES,
+    correct_end_before_start,
+    count_end_before_start,
     provider_specialty_lookup,
     SPECIALTY_COLUMNS,
     VISIT_TABLES,
@@ -70,6 +76,38 @@ DATA_FILE_EXTENSIONS = premeds_cfg.raw_data_extensions
 IGNORE_TABLES = []
 #: The tables pre-MEDS writes besides those of its table preprocessors (`set_up_metadata`).
 METADATA_TABLES = ("person_birth_death", "concept", "concept_relationship", "codes")
+#: Event tables whose events carry the specialty of their own provider (`provider_specialty`), besides the
+#: visit's (`visit_specialty`): the provider is known when the event is recorded.
+PROVIDER_TABLES = (
+    "condition_occurrence",
+    "drug_exposure",
+    "procedure_occurrence",
+    "measurement",
+    "observation",
+    "device_exposure",
+    "note",
+)
+#: The procedure end, which CDM 5.3 lacks: null there, so the shared event config gives no end event.
+PROCEDURE_END_COLUMNS = {
+    "procedure_end_date": pl.Date,
+    "procedure_end_datetime": pl.Datetime("us"),
+}
+#: Tables converted only when the `omop_pre_meds` option of the same name is on (all off by default). The spec reads
+#: them, so a table that is off, or that the input's CDM version lacks (episode before 5.4), is written without rows.
+OPTIONAL_TABLES = ("payer_plan_period", "note_nlp", "episode")
+
+
+def optional_tables_off(options: Mapping, omop_version: str) -> set[str]:
+    """The `OPTIONAL_TABLES` that are not converted: their option is off, or CDM `omop_version` lacks them.
+
+    Examples:
+        >>> sorted(optional_tables_off({"note_nlp": True, "episode": True}, "5.3"))
+        ['episode', 'payer_plan_period']
+        >>> optional_tables_off({t: True for t in OPTIONAL_TABLES}, "5.4")
+        set()
+    """
+    cdm = set(get_schema_loader(omop_version).get_table_names())
+    return {t for t in OPTIONAL_TABLES if not options.get(t, False) or t not in cdm}
 
 
 def get_shard_prefix(root: Path, path: Path) -> str:
@@ -383,6 +421,7 @@ def main(cfg: DictConfig) -> None:
             "times with midnight, as the OMOP CDM's general conventions do, those events leak into the rest of their "
             "day; omop-meds-precheck shows whether it does and recommends a setting."
         )
+    off_tables = optional_tables_off(cfg, omop_version)
     # Per table, the rules of `auto` mode; None nulls every midnight (True), and False keeps them all.
     midnight_rules: dict[str, dict] | None = None
     # Each event's provenance, its `*_type_concept_id`, as the `record_type` column (on by default).
@@ -441,6 +480,11 @@ def main(cfg: DictConfig) -> None:
             **preprocessor_cfg,
             prefer_source=cfg.prefer_source,
         )
+        if table_name in END_BEFORE_START_TABLES:
+            # Inside the midnight nulling below, so that it compares with the start as its event is timed.
+            functions[table_name] = wrap_with_correct_end_before_start(
+                functions[table_name], table_name
+            )
         if midnight_is_unknown_time is not False:
             # Before the datetime resolver, so that a note at midnight falls back to the end of its date, and its
             # last edit overrides that only when later.
@@ -476,6 +520,38 @@ def main(cfg: DictConfig) -> None:
             return base_fn(null_midnights(df, table_name), concept_df, person_df)
 
         return fn
+
+    # Per table, the rows whose end preceded their start: (end time before the start, end date before it).
+    end_before_start_counts: dict[str, tuple[int, int]] = {}
+
+    def wrap_with_correct_end_before_start(base_fn, table_name: str):
+        prefix = END_BEFORE_START_TABLES[table_name]
+
+        def fn(
+            df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
+        ) -> pl.LazyFrame:
+            n_time, n_date = count_end_before_start(df, prefix)
+            done_time, done_date = end_before_start_counts.get(table_name, (0, 0))
+            end_before_start_counts[table_name] = (
+                done_time + n_time,
+                done_date + n_date,
+            )
+            return base_fn(correct_end_before_start(df, prefix), concept_df, person_df)
+
+        return fn
+
+    def log_end_before_start(table_name: str) -> None:
+        n_time, n_date = end_before_start_counts.pop(table_name, (0, 0))
+        if n_time:
+            logger.warning(
+                f"{table_name}: {n_time:,} rows end at a time before their start; that end time is treated as "
+                f"unknown, so the end falls back to the end of its date (23:59:59)."
+            )
+        if n_date:
+            logger.warning(
+                f"{table_name}: {n_date:,} rows end on a date before their start date; their end is placed at "
+                f"their start."
+            )
 
     def wrap_with_datetime_resolver(
         base_fn,
@@ -563,6 +639,28 @@ def main(cfg: DictConfig) -> None:
             )
             functions[table_name] = composed_fn
 
+    def parent_notes() -> pl.LazyFrame | None:
+        """The pre-MEDS note table, written before note_nlp (which follows note in every CDM), if there is one."""
+        if (fp := MEDS_input_dir / "note.parquet").is_file():
+            return pl.scan_parquet(fp)
+        if (MEDS_input_dir / "note").is_dir():
+            return pl.scan_parquet(MEDS_input_dir / "note" / "*.parquet")
+        return None
+
+    def with_parent_note(fn):
+        def wrapped(
+            df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
+        ) -> pl.LazyFrame:
+            return fn(
+                note_nlp_with_parent_note(df, parent_notes()), concept_df, person_df
+            )
+
+        return wrapped
+
+    if "note_nlp" in functions:
+        # Before the table block applies: note_nlp gets its person_id, visit and time from its note.
+        functions["note_nlp"] = with_parent_note(functions["note_nlp"])
+
     if common.get("metadata_cols_to_drop", False):
         metadata_cols_to_drop = common.get(
             "metadata_cols_to_drop", {"columns": [], "patterns": []}
@@ -604,7 +702,8 @@ def main(cfg: DictConfig) -> None:
             [
                 fp
                 for fp in all_fps
-                if get_shard_prefix(OMOP_input_dir, fp) in {*functions, "death"}
+                if get_shard_prefix(OMOP_input_dir, fp)
+                in {*functions, "death"} - off_tables
             ],
             data_loader,
         )
@@ -658,31 +757,43 @@ def main(cfg: DictConfig) -> None:
 
         return table_df.join(care_site_lookup, on="care_site_id", how="left")
 
-    # The provider specialty lookup, built once; False when it is off or the provider table is unavailable.
-    specialty_lookup: pl.LazyFrame | bool | None = (
-        None if cfg.get("visit_specialty", True) else False
-    )
+    # The provider specialty lookup, built once; False when the provider table is unavailable.
+    specialty_lookup: pl.LazyFrame | bool | None = None
 
-    def maybe_join_specialty(table_df: pl.LazyFrame) -> pl.LazyFrame:
-        """Adds the visit's provider specialty (`provider_specialty_lookup`); the columns are null when
-        `visit_specialty` is off, or without a provider table or `provider_id`."""
+    def maybe_join_specialty(
+        table_df: pl.LazyFrame, columns: Mapping[str, str], on: bool
+    ) -> pl.LazyFrame:
+        """Adds the specialty of the table's `provider_id` (`provider_specialty_lookup`), its `SPECIALTY_COLUMNS`
+        renamed by `columns`; they are null when `on` is false, or without a provider table or `provider_id`."""
         nonlocal specialty_lookup
-        if specialty_lookup is None:
+        if on and specialty_lookup is None:
             provider_fp = get_table_path(OMOP_input_dir, "provider")
             provider_df = data_loader.load_table(provider_fp) if provider_fp else None
             if provider_df is None:
                 logger.warning(
-                    "No provider table found in the input directory: visits get no specialty."
+                    "No provider table found in the input directory: no event gets a provider specialty."
                 )
                 specialty_lookup = False
             else:
-                specialty_lookup = provider_specialty_lookup(provider_df, concept_df)
-        if specialty_lookup is False or "provider_id" not in table_df.collect_schema():
+                # One row per provider, joined to every batch of the large event tables: read it once.
+                specialty_lookup = (
+                    provider_specialty_lookup(provider_df, concept_df).collect().lazy()
+                )
+        if (
+            not on
+            or specialty_lookup is False
+            or "provider_id" not in table_df.collect_schema()
+        ):
             return table_df.with_columns(
-                pl.lit(None, dtype).alias(c) for c, dtype in SPECIALTY_COLUMNS.items()
+                pl.lit(None, SPECIALTY_COLUMNS[c]).alias(new)
+                for c, new in columns.items()
             )
         return table_df.with_columns(pl.col("provider_id").cast(pl.Int64)).join(
-            specialty_lookup, on="provider_id", how="left"
+            specialty_lookup.select(
+                "provider_id", *(pl.col(c).alias(new) for c, new in columns.items())
+            ),
+            on="provider_id",
+            how="left",
         )
 
     # Rows known only at their visit's end (billing and claim records, discharge diagnoses) are moved there with
@@ -714,18 +825,47 @@ def main(cfg: DictConfig) -> None:
                 )
                 visit_end_lookup = False
                 return table_df
-            # The visits' ends as their end events have them, unknown midnights included.
-            visit_end_lookup = visit_ends(null_midnights(visit_df, "visit_occurrence"))
+            # The visits' ends as their end events have them: unknown midnights nulled and an end before the start
+            # corrected, as for the visit_occurrence rows themselves.
+            visit_end_lookup = visit_ends(
+                correct_end_before_start(
+                    null_midnights(visit_df, "visit_occurrence"),
+                    END_BEFORE_START_TABLES["visit_occurrence"],
+                )
+            )
         return move_to_visit_end(table_df, visit_end_lookup, leak_guard_rules)
 
-    def join_visit_context(table_df: pl.LazyFrame, table: str) -> pl.LazyFrame:
-        """What a table's rows get from their concepts and visit: `record_type` (every table); the care site's
-        name and the provider's specialty of a visit or visit_detail table; and with `billing_leak_guard`, the move
-        of the other tables' rows known only at their visit's end."""
+    def join_event_context(table: str, table_df: pl.LazyFrame) -> pl.LazyFrame:
+        """Context the spec reads beyond the table's own columns. Every table gets `record_type`. A visit or
+        visit_detail table gets its care site's name and its provider's specialty (`visit_specialty`), the other
+        `PROVIDER_TABLES` the specialty of the event's own provider (`provider_specialty`). With
+        `billing_leak_guard`, the rows of the other tables known only at their visit's end are moved there. A CDM 5.3
+        procedure has a null end."""
         table_df = add_record_type(table_df, concept_df if record_type else None)
         if table in care_site_tables:
-            return maybe_join_specialty(maybe_join_care_site(table_df))
-        return maybe_move_to_visit_end(table_df)
+            table_df = maybe_join_specialty(
+                maybe_join_care_site(table_df),
+                {c: c for c in SPECIALTY_COLUMNS},
+                cfg.get("visit_specialty", True),
+            )
+        else:
+            if table in PROVIDER_TABLES:
+                table_df = maybe_join_specialty(
+                    table_df,
+                    {"visit_specialty": "provider_specialty"},
+                    cfg.get("provider_specialty", True),
+                )
+            table_df = maybe_move_to_visit_end(table_df)
+        schema = table_df.collect_schema()
+        if "visit_detail_id" in schema:
+            table_df = table_df.with_columns(pl.col("visit_detail_id").cast(pl.Int64))
+        if table == "procedure_occurrence":
+            table_df = table_df.with_columns(
+                pl.lit(None, dtype).alias(c)
+                for c, dtype in PROCEDURE_END_COLUMNS.items()
+                if c not in schema
+            )
+        return table_df
 
     def write_through(table: str, columns: list[str], keys: list[list[str]]) -> None:
         """Write a table the spec reads but no preprocessor produces, typically a join target (provider,
@@ -772,6 +912,12 @@ def main(cfg: DictConfig) -> None:
         # sub-sharded `<table>/*.parquet` layout MEDS-Extract reads (it does not read `<table>.parquet/`).
         out_dir = MEDS_input_dir / tbl_prefix
 
+        if tbl_prefix in off_tables:
+            logger.info(
+                f"Not converting {tbl_prefix}, which is off by default: turn it on with the omop_pre_meds "
+                f"option {tbl_prefix}=true."
+            )
+            continue
         if tbl_prefix in unused_tables:
             logger.warning(
                 f"Skipping {tbl_prefix} as it is not supported in this pipeline."
@@ -832,8 +978,8 @@ def main(cfg: DictConfig) -> None:
                 ),
                 start=1,
             ):
-                processed_df = join_visit_context(
-                    fn(df, concept_df, patient_df), tbl_prefix
+                processed_df = join_event_context(
+                    tbl_prefix, fn(df, concept_df, patient_df)
                 )
 
                 processed_df = processed_df.with_columns(table_name=pl.lit(tbl_prefix))
@@ -879,7 +1025,7 @@ def main(cfg: DictConfig) -> None:
                     f"Skipping {tbl_prefix} as it is empty after preprocessing (potentially due to filtering subjects)."
                 )
                 continue
-            processed_df = join_visit_context(processed_df, tbl_prefix)
+            processed_df = join_event_context(tbl_prefix, processed_df)
 
             processed_df = processed_df.with_columns(table_name=pl.lit(tbl_prefix))
             if processed_df.limit(1).collect().is_empty():
@@ -896,6 +1042,7 @@ def main(cfg: DictConfig) -> None:
             logger.info(
                 f"Processed and wrote to {str(out_fp.resolve())} in {datetime.now() - st}"
             )
+        log_end_before_start(tbl_prefix)
 
     required = cfg.get("required_tables") or []
     for table in required:
@@ -903,22 +1050,32 @@ def main(cfg: DictConfig) -> None:
             MEDS_input_dir / table
         ).is_dir():
             continue
-        if table not in functions:
+        fn, table_schema = functions.get(table), schema_loader
+        if fn is None and table not in schema_loader.get_table_names():
+            # A table of a later CDM version (episode in 5.3), in that version's pre-MEDS layout: the one spec
+            # that reads it fits every version.
+            later = [
+                v for v in SUPPORTED_OMOP_VERSIONS if table in load_pre_meds_tables(v)
+            ]
+            if later:
+                block = load_pre_meds_tables(later[0])[table]
+                block.pop("datetime_resolver", None)
+                fn = join_concept(table, **block, prefer_source=cfg.prefer_source)
+                table_schema = get_schema_loader(later[0])
+        if fn is None:
             columns = list(required[table]) if isinstance(required, Mapping) else []
             keys = (cfg.get("join_keys") or {}).get(table, [])
             write_through(table, columns, [list(k) for k in keys])
             continue
         # The same steps as for a table with rows, on no rows, give the table its full pre-MEDS schema.
-        empty = pl.LazyFrame(schema=schema_loader.get_polars_schema(table)).select(
+        empty = pl.LazyFrame(schema=table_schema.get_polars_schema(table)).select(
             selector
         )
-        processed_df = join_visit_context(
-            functions[table](empty, concept_df, patient_df), table
-        )
+        processed_df = join_event_context(table, fn(empty, concept_df, patient_df))
         processed_df.with_columns(table_name=pl.lit(table)).sink_parquet(
             MEDS_input_dir / f"{table}.parquet"
         )
-        logger.info(f"Wrote {table} without rows, as the input has none.")
+        logger.info(f"Wrote {table} without rows, as the input has none or it is off.")
 
     logger.info(
         f"Done! All dataframes processed and written to {str(MEDS_input_dir.resolve())}"

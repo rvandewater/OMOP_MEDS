@@ -13,7 +13,10 @@ The rules that give every MEDS event its `time`. The reasoning is in
     deaths and notes.
 4. The starts of the intervals that anchor the others, visits, visit details and observation periods, become the
     start of their date (00:00) instead, so an admission stays before that day's events.
-5. `MEDS_BIRTH` is unchanged, and static facts (gender, race, ethnicity) have no time (`null`), as MEDS requires.
+5. A visit or `visit_detail` end before its start is an unknown time too: it becomes the end of its end date
+    (23:59:59). An end date before the start date puts the end at the start. See
+    [Ends before their starts](../convert/times.md#ends-before-their-starts).
+6. `MEDS_BIRTH` is unchanged, and static facts (gender, race, ethnicity) have no time (`null`), as MEDS requires.
 
 OMOP requires an event's date but not its datetime
 ([conventions](https://ohdsi.github.io/CommonDataModel/dataModelConventions.html#time-span-of-available-data)), which
@@ -28,9 +31,9 @@ is why the date is the fallback. These rules are those of 0.7.0 (unreleased, on 
 | `MEDS_DEATH`                                  | `death_datetime`                                                                                                    | `death_date` 23:59:59                                                                                   |
 | `GENDER//`, `RACE//`, `ETHNICITY//`           | none (static)                                                                                                       |                                                                                                         |
 | visit start                                   | `visit_start_datetime`                                                                                              | `visit_start_date` **00:00**                                                                            |
-| visit end                                     | `visit_end_datetime`                                                                                                | `visit_end_date` 23:59:59                                                                               |
+| visit end                                     | `visit_end_datetime`, unless before the start                                                                       | `visit_end_date` 23:59:59; the start if that is before it                                               |
 | `visit_detail` start                          | `visit_detail_start_datetime`                                                                                       | `visit_detail_start_date` **00:00**                                                                     |
-| `visit_detail` end                            | `visit_detail_end_datetime`                                                                                         | `visit_detail_end_date` 23:59:59                                                                        |
+| `visit_detail` end                            | `visit_detail_end_datetime`, unless before the start                                                                | `visit_detail_end_date` 23:59:59; the start if that is before it                                        |
 | condition, drug, device start and end         | `<x>_start_datetime` / `<x>_end_datetime`                                                                           | the date at 23:59:59                                                                                    |
 | measurement, observation, procedure, specimen | `<x>_datetime`                                                                                                      | `<x>_date` 23:59:59                                                                                     |
 | note                                          | `preferred_time`: `note_datetime`, or the last edit if later ([Notes](../convert/notes.md#leakage-safe-note-times)) | `note_date` 23:59:59, or the last edit if later                                                         |
@@ -53,6 +56,8 @@ is why the date is the fallback. These rules are those of 0.7.0 (unreleased, on 
 - In `omop_pre_meds`: midnights judged unknown are nulled before the event config reads them
     ([`OMOP_MEDS.unknown_times`](../api/OMOP_MEDS/unknown_times.md), `null_unknown_midnight` in
     `OMOP_MEDS.pre_meds_utils`).
+- In `omop_pre_meds`: visit and `visit_detail` ends before their starts are corrected after the midnights are
+    nulled (`correct_end_before_start` in `OMOP_MEDS.pre_meds_utils`).
 - In `omop_pre_meds`: deaths and births in `OMOP_MEDS.pre_meds_utils.get_patient_link`, note times in
     `OMOP_MEDS.pre_meds_utils.build_preferred_event_datetime` (see the [API reference](../api/OMOP_MEDS/pre_meds_utils.md)).
 - Reading: DATE columns written with a midnight time are read as dates by `omop_schema`; text times are parsed as

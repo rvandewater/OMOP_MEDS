@@ -320,3 +320,82 @@ def test_the_default_rules_catch_retired_billing_and_claim_types(version):
     assert dict(zip(types, moved.to_list())) == types
     # Notes: the retired Note Type "Discharge summary" like its successor, EHR discharge summary.
     assert {32824, 44814637} <= set(rules["type_concept_id"])
+
+
+def test_the_guard_uses_visit_ends_corrected_to_not_precede_their_start(tmp_path: Path):
+    """A visit whose end time precedes its start (a 00:00 placeholder on the start date) ends at 23:59:59 of that
+    date (#103). The guard and the pre-check must read that corrected end: with the raw one, a billed diagnosis
+    timed later on the admission day would count as already after the end and keep its time in the stay."""
+    raw = tmp_path / "raw"
+    _stage_demo_as("5.4", raw)
+    concept = pl.read_csv(raw / "concept.csv", infer_schema=False)
+    pl.concat(
+        [
+            concept,
+            pl.DataFrame(
+                {
+                    "concept_id": ["201826", EHR_BILLING],
+                    "concept_name": ["diabetes", "EHR billing record"],
+                    "domain_id": "Condition",
+                    "vocabulary_id": ["SNOMED", "Type Concept"],
+                    "concept_class_id": "Clinical Finding",
+                    "concept_code": ["44054006", "OMOP4976894"],
+                }
+            ),
+        ],
+        how="diagonal",
+    ).write_csv(raw / "concept.csv")
+    n = 11  # enough that the pre-check's counts are not suppressed
+    visits = pl.read_csv(raw / "visit_occurrence.csv", infer_schema=False)
+    staged = visits.sort("visit_occurrence_id").head(n)["visit_occurrence_id"]
+    is_staged = pl.col("visit_occurrence_id").is_in(staged.implode())
+    visits.with_columns(
+        visit_start_datetime=pl.when(is_staged)
+        .then(pl.col("visit_start_date") + " 10:00:00")
+        .otherwise(pl.col("visit_start_datetime")),
+        visit_end_date=pl.when(is_staged)
+        .then(pl.col("visit_start_date"))
+        .otherwise(pl.col("visit_end_date")),
+        visit_end_datetime=pl.when(is_staged)
+        .then(pl.col("visit_start_date") + " 00:00:00")
+        .otherwise(pl.col("visit_end_datetime")),
+    ).write_csv(raw / "visit_occurrence.csv")
+    conditions = (
+        visits.filter(is_staged)
+        .select("person_id", "visit_occurrence_id", "visit_start_date")
+        .with_columns(
+            condition_occurrence_id=pl.int_range(1, pl.len() + 1).cast(pl.String),
+            condition_concept_id=pl.lit("201826"),
+            condition_type_concept_id=pl.lit(EHR_BILLING),
+            condition_start_date=pl.col("visit_start_date"),
+            condition_start_datetime=pl.col("visit_start_date") + " 12:00:00",
+        )
+        .drop("visit_start_date")
+    )
+    _write_export(
+        conditions, CDM["5.4"]["condition_occurrence"], raw / "condition_occurrence.csv"
+    )
+
+    run_omop(
+        tmp_path / "out",
+        raw,
+        "skip_stages=[sumeds_enrich]",
+        env={"OMOP_VERSION": "5.4"},
+    )
+    events = pl.concat(
+        pl.read_parquet(fp)
+        for fp in sorted((tmp_path / "out" / "data").rglob("*.parquet"))
+    )
+    ends = events.filter(
+        (pl.col("table_name") == "visit_occurrence")
+        & pl.col("code").str.ends_with("//end")
+    ).select("visit_occurrence_id", end="time")
+    starts = _condition_starts(events).select("visit_occurrence_id", "time")
+    moved = starts.join(ends, on="visit_occurrence_id")
+    assert moved.height == n
+    # At the corrected end, 23:59:59 of the admission day, not at 12:00 after the raw 00:00 end.
+    assert moved.select((pl.col("time") == pl.col("end")).all()).item()
+    assert moved.select((pl.col("time").dt.time() == pl.time(23, 59, 59)).all()).item()
+
+    report = precheck(raw, omop_version="5.4")
+    assert report["visit_end_moves"]["condition_occurrence"]["moved"] == n

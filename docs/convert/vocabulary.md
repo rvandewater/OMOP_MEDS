@@ -21,8 +21,9 @@ for:
     notes therefore still has an (empty) `link_id` column, like one with notes.
 - **Tables that are read but not converted**: `care_site` gives visits their [care site name](visits.md);
     `cdm_source` and `vocabulary` are recorded in [`dataset.json`](provenance.md). The others (`provider`,
-    `location`, `cost`, `payer_plan_period`, `note_nlp`, `fact_relationship`, the vocabulary tables, ...) are in the
-    `tables_to_ignore` default and are not converted, without a warning. A table of the CDM that is present but
+    `location`, `cost`, `fact_relationship`, the vocabulary tables, ...) are in the `tables_to_ignore` default and are
+    not converted, without a warning. `payer_plan_period`, `note_nlp` and `episode` are converted only when their
+    option is on (see [Payer periods, NLP terms and episodes](optional-tables.md)). A table of the CDM that is present but
     neither converted nor ignored is logged as `No function needed for <table>`, and listed in `dataset.json` as
     `tables_present_not_converted`.
 - **Tables outside the CDM** (site-specific tables) are read only when a custom spec reads them, for example in a

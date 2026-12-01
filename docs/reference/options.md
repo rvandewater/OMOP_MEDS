@@ -30,27 +30,32 @@ stops the stage with `Unknown pre-MEDS option(s)`.
 | `prefer_source`            | `false`   | use the source concept rather than the standard concept of tables that have both. See [Standard or source concepts](../convert/concepts.md)                                                                                                                                                                                                         |
 | `join_on_visit`            | `false`   | keep only persons with at least one visit; needs a `visit_occurrence` table                                                                                                                                                                                                                                                                         |
 | `visit_specialty`          | `true`    | give each visit and `visit_detail` segment its provider's specialty: a `VISIT_SPECIALTY//...` (`VISIT_DETAIL_SPECIALTY//...`) event and the `visit_specialty` column at its start. See [Provider specialty](../convert/visits.md#provider-specialty)                                                                                                |
+| `provider_specialty`       | `true`    | give the events of conditions, drugs, procedures, measurements, observations, devices and notes the specialty of their own provider in the `provider_specialty` column. See [Provider specialty](../convert/visits.md#provider-specialty)                                                                                                           |
 | `midnight_is_unknown_time` | `false`   | whether a `<x>_datetime` of exactly 00:00:00 is an unknown time: `false`, `true` or `auto` (decided per column and type concept, recorded in `dataset.json`). New in 0.7.0. See [Date-only and midnight times](../convert/times.md#midnight-times-midnight_is_unknown_time)                                                                         |
 | `record_type`              | `true`    | give every clinical event its row's type concept (`*_type_concept_id`: EHR, EHR billing record, claim, ...) in the `record_type` column. See [Record type](../convert/record-type.md#record-type-record_type)                                                                                                                                       |
 | `billing_leak_guard`       | `true`    | move the rows known only at their visit's end (billing and claim records, discharge diagnoses; `known_at_visit_end` in `configs/pre_MEDS/common.yaml`) to `max(time, visit end)`, so they do not leak into predictions during the stay. See [Billing and discharge times](../convert/record-type.md#billing-and-discharge-times-billing_leak_guard) |
 | `limit_subjects`           | `0`       | convert only the first N persons (0: all), for debugging                                                                                                                                                                                                                                                                                            |
 | `pre_meds_config`          | `null`    | a site pre-MEDS config (a YAML path) layered over the packaged one: each table block or shared setting it has replaces the packaged one. New in 0.7.0. See [Change the pre-MEDS table configs](../tutorials/custom-config.md#change-the-pre-meds-table-configs)                                                                                     |
 | `tables_to_ignore`         | see below | CDM tables that are present but not converted, without a warning. Setting it replaces the list. It does not drop tables that are converted                                                                                                                                                                                                          |
+| `payer_plan_period`        | `false`   | convert health plan enrolment periods: `PAYER//...//start` and `...//end` events. Enrolment can be recorded retroactively. See [Payer periods](../convert/optional-tables.md#payer_plan_period-health-plan-enrolment)                                                                                                                               |
+| `note_nlp`                 | `false`   | convert NLP-extracted note terms: `NOTE_NLP//...` events at their note's leakage-safe time, never `nlp_date`; terms with `term_exists = 'N'` are dropped. Off because the terms depend on the NLP system and repeat coded data. See [NLP terms](../convert/optional-tables.md#note_nlp-concepts-extracted-from-notes)                               |
+| `episode`                  | `false`   | convert oncology episodes (CDM 5.4+): `EPISODE//...//start` and `...//end` events with an `episode_object` column. Abstracted after the fact. See [Episodes](../convert/optional-tables.md#episode-oncology-episodes-cdm-54)                                                                                                                        |
 
-The default `tables_to_ignore`: `note_nlp`, `fact_relationship`, `location`, `care_site`, `provider`,
-`payer_plan_period`, `cost`, `metadata`, `cdm_source`, `concept_class`, `cohort_definition`, `attribute_definition`,
-`vocabulary`, `concept_ancestor`, `concept_relationship`, `pack_content`, `concept_metadata`,
-`concept_relationship_metadata`.
+The default `tables_to_ignore`: `fact_relationship`, `location`, `care_site`, `provider`, `cost`, `metadata`,
+`cdm_source`, `concept_class`, `cohort_definition`, `attribute_definition`, `vocabulary`, `concept_ancestor`,
+`concept_relationship`, `pack_content`, `concept_metadata`, `concept_relationship_metadata`. `payer_plan_period`,
+`note_nlp` and `episode` are converted only with their option on; a present one that is off is logged, and listed in
+`dataset.json` as not converted.
 
 Batching options, for very large tables (see [Large datasets](../convert/large-datasets.md#batching-large-tables)):
 
-| Option                            | Default                            | Meaning                                        |
-| --------------------------------- | ---------------------------------- | ---------------------------------------------- |
-| `pre_meds_chunked_tables`         | `[measurement, observation, note]` | tables eligible for batched processing         |
-| `pre_meds_batching_row_threshold` | `10000000`                         | row count above which a table is batched       |
-| `pre_meds_batch_mode`             | `auto`                             | `auto`, `per_shard`, `by_shards`, or `by_rows` |
-| `pre_meds_batch_size_shards`      | `1`                                | shards per batch in `by_shards` mode           |
-| `pre_meds_batch_input_rows`       | `10000000`                         | max rows per batch in `by_rows` mode           |
+| Option                            | Default                                      | Meaning                                        |
+| --------------------------------- | -------------------------------------------- | ---------------------------------------------- |
+| `pre_meds_chunked_tables`         | `[measurement, observation, note, note_nlp]` | tables eligible for batched processing         |
+| `pre_meds_batching_row_threshold` | `10000000`                                   | row count above which a table is batched       |
+| `pre_meds_batch_mode`             | `auto`                                       | `auto`, `per_shard`, `by_shards`, or `by_rows` |
+| `pre_meds_batch_size_shards`      | `1`                                          | shards per batch in `by_shards` mode           |
+| `pre_meds_batch_input_rows`       | `10000000`                                   | max rows per batch in `by_rows` mode           |
 
 ## `omop_codes_metadata`
 
@@ -102,7 +107,8 @@ is the concept's `vocabulary_id//concept_code` (from the dataset's `concept` tab
 `<x>_source_value` as `<x>_source_value//<text>`; else, for a non-zero concept ID missing from the `concept` table,
 `concept_id//<id>`; else null (concept 0 or null). `<x>_code_concept_id` is the concept in the first case, and links
 a code built from `<x>_code` (e.g. `code: f"DEATH_CAUSE//{$cause_code}"`) to its concept in `codes.parquet`
-(`OMOP_MEDS.pre_meds_utils.join_concept_lookups`).
+(`OMOP_MEDS.pre_meds_utils.join_concept_lookups`). The admission source, discharge destination and cause of death
+codes are built this way (see [Visits](../convert/visits.md#admission-source-and-discharge-destination)).
 
 Before it converts any table, `omop_pre_meds` checks each block against the columns of the input table as read. A
 configured CDM column the input lacks is added to the pre-MEDS table as nulls of its CDM type, so every OMOP version
@@ -117,7 +123,7 @@ may be misspelled.
 ```
 
 The extension columns that only some exports have (`OMOP_MEDS.omop_versions.EXTENSION_COLUMNS`, such as the notes'
-last-edit times) are left out without a warning. An input table with none of a block's `reference_cols`, or none of its
+last-edit times, and the columns `note_nlp` gets from its parent note) are left out without a warning. An input table with none of a block's `reference_cols`, or none of its
 `datetime_resolver` columns, fails the run instead, as no event of the table would get its concept or its time.
 
 `configs/pre_MEDS/common.yaml` holds the settings shared by every version: `subject_id` (`person_id`),

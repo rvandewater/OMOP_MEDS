@@ -102,6 +102,112 @@ def null_unknown_midnight(
     return df.with_columns(nulled)
 
 
+#: The tables whose rows are intervals with an end that must not precede the start, by the prefix of their
+#: `<prefix>_{start,end}_{date,datetime}` columns.
+END_BEFORE_START_TABLES = {"visit_occurrence": "visit", "visit_detail": "visit_detail"}
+
+
+def _end_before_start(schema: Any, prefix: str) -> tuple[pl.Expr, pl.Expr, pl.Expr]:
+    """The start as the spec times it, whether the end time precedes it, and whether the end date does."""
+    start = pl.coalesce(
+        cast_to_datetime(schema, f"{prefix}_start_datetime"),
+        cast_to_datetime(schema, f"{prefix}_start_date"),
+    )
+    end_time = cast_to_datetime(schema, f"{prefix}_end_datetime")
+    end_of_end_date = cast_to_datetime(
+        schema, f"{prefix}_end_date", move_to_end_of_day=True
+    )
+    time_before = (end_time < start).fill_null(False)
+    # The end as the spec times it once an end time before the start is nulled still precedes the start: the
+    # end date is before the start's.
+    end = pl.coalesce(pl.when(~time_before).then(end_time), end_of_end_date)
+    date_before = (end < start).fill_null(False).alias("date_before")
+    return start, time_before & ~date_before, date_before
+
+
+def _has_interval_columns(schema: Any, prefix: str) -> bool:
+    return all(
+        f"{prefix}_{side}_{kind}" in schema
+        for side in ("start", "end")
+        for kind in ("date", "datetime")
+    )
+
+
+def count_end_before_start(df: pl.LazyFrame, prefix: str) -> tuple[int, int]:
+    """The rows of `df` that `correct_end_before_start` changes: (end time before the start, end date before
+    the start date). One pass over the four interval columns.
+
+    Examples:
+        >>> from datetime import date, datetime
+        >>> df = pl.LazyFrame({
+        ...     "visit_start_date": [date(2020, 1, 2)] * 3,
+        ...     "visit_start_datetime": [datetime(2020, 1, 2, 10)] * 3,
+        ...     "visit_end_date": [date(2020, 1, 2), date(2020, 1, 1), date(2020, 1, 3)],
+        ...     "visit_end_datetime": [datetime(2020, 1, 2), datetime(2020, 1, 1, 12), datetime(2020, 1, 3, 9)],
+        ... })
+        >>> count_end_before_start(df, "visit")
+        (1, 1)
+    """
+    schema = df.collect_schema()
+    if not _has_interval_columns(schema, prefix):
+        return 0, 0
+    _, time_before, date_before = _end_before_start(schema, prefix)
+    counts = df.select(time_before.sum().alias("time"), date_before.sum()).collect()
+    return int(counts.item(0, 0)), int(counts.item(0, 1))
+
+
+def correct_end_before_start(df: pl.LazyFrame, prefix: str) -> pl.LazyFrame:
+    """Keep an interval's end (a visit's, a visit segment's) from preceding its start, which would leak its
+    length into every prediction made from the start on.
+
+    The start is the one its event gets: `<prefix>_start_datetime`, else `<prefix>_start_date` at 00:00. Run it
+    after `null_unknown_midnight`, so that a start the midnight rules nulled counts as its date. Then:
+
+    - An end time before the start is an unknown time (exports often fill one with 00:00:00 on the start's
+      date): `<prefix>_end_datetime` is nulled, so the end falls back to the end of its date (23:59:59), as an
+      empty end time does.
+    - An end date before the start date leaves no end on or after the start in the row: the end is placed at
+      the start, both `<prefix>_end_datetime` and `<prefix>_end_date`, a zero-length interval rather than one
+      whose length is made up.
+
+    Other rows, and rows without an end, are unchanged. Tables without the four interval columns are returned
+    as they are.
+
+    Examples:
+        >>> from datetime import date, datetime
+        >>> df = pl.LazyFrame({
+        ...     "visit_start_date": [date(2020, 1, 2)] * 5,
+        ...     "visit_start_datetime": [datetime(2020, 1, 2, 10)] * 4 + [None],
+        ...     "visit_end_date": [date(2020, 1, 2), date(2020, 1, 1), date(2020, 1, 3), None, date(2020, 1, 2)],
+        ...     "visit_end_datetime": [
+        ...         datetime(2020, 1, 2), datetime(2020, 1, 1, 12), datetime(2020, 1, 3, 9), None, None,
+        ...     ],
+        ... })
+        >>> out = correct_end_before_start(df, "visit").collect()
+        >>> out["visit_end_datetime"].to_list()  # doctest: +NORMALIZE_WHITESPACE
+        [None, datetime.datetime(2020, 1, 2, 10, 0), datetime.datetime(2020, 1, 3, 9, 0), None, None]
+        >>> out["visit_end_date"].to_list()  # doctest: +NORMALIZE_WHITESPACE
+        [datetime.date(2020, 1, 2), datetime.date(2020, 1, 2), datetime.date(2020, 1, 3), None,
+         datetime.date(2020, 1, 2)]
+    """
+    schema = df.collect_schema()
+    if not _has_interval_columns(schema, prefix):
+        return df
+    start, time_before, date_before = _end_before_start(schema, prefix)
+    end_datetime, end_date = f"{prefix}_end_datetime", f"{prefix}_end_date"
+    return df.with_columns(
+        pl.when(date_before)
+        .then(start)
+        .when(~time_before)
+        .then(cast_to_datetime(schema, end_datetime))
+        .alias(end_datetime),
+        pl.when(date_before)
+        .then(start.dt.date().cast(schema[end_date]))
+        .otherwise(pl.col(end_date))
+        .alias(end_date),
+    )
+
+
 def build_preferred_event_datetime(
     schema: Any,
     primary_datetime_col: Optional[str] = None,
@@ -869,6 +975,67 @@ def move_to_visit_end(
         .join(ends, on=ADMISSION_ID, how="left")
         .with_columns(times)
         .drop("_visit_end")
+    )
+
+
+#: The columns of its parent note's pre-MEDS row that `note_nlp_with_parent_note` gives each `note_nlp` row.
+PARENT_NOTE_COLUMNS = {
+    SUBJECT_ID: pl.Int64,
+    "visit_occurrence_id": pl.Int64,
+    "preferred_time": pl.Datetime("us"),
+}
+
+
+def note_nlp_with_parent_note(
+    note_nlp: pl.LazyFrame, note: pl.LazyFrame | None
+) -> pl.LazyFrame:
+    """The `note_nlp` rows of terms that exist, with their parent note's person, visit and resolved time.
+
+    `note_nlp` has no `person_id` and no time of its own that is safe to use: `nlp_date`/`nlp_datetime` is when the NLP
+    system ran, not when the note's information was known. Each row is joined on `note_id` to the note's pre-MEDS
+    row (`note`, projected to `PARENT_NOTE_COLUMNS`) and gets its `preferred_time`, which honours the note's
+    last edit. A row whose note is not there (another person, or no note table: `note` is None) is dropped.
+    Rows with `term_exists = 'N'` are dropped too: the CDM sets it for negated, hypothetical, conditional or
+    ruled-out terms and terms about someone other than the patient, which must not become positive events.
+
+    Examples:
+        >>> from datetime import datetime
+        >>> note = pl.LazyFrame({
+        ...     "note_id": [10, 11], "person_id": [1, 2], "visit_occurrence_id": [5, None],
+        ...     "preferred_time": [datetime(2020, 1, 1, 8, 5), datetime(2020, 1, 2, 23, 59, 59)],
+        ...     "note_text": ["never read", "never read"],
+        ... })
+        >>> nlp = pl.LazyFrame({
+        ...     "note_id": ["10", "10", "11", "12"], "note_nlp_concept_id": [1, 2, 3, 4],
+        ...     "term_exists": ["Y", " n ", None, "Y"], "nlp_datetime": [datetime(2024, 1, 1)] * 4,
+        ... })
+        >>> out = note_nlp_with_parent_note(nlp, note).sort("note_nlp_concept_id").collect()
+        >>> out.select("note_nlp_concept_id", "person_id", "visit_occurrence_id", "preferred_time").rows()
+        [(1, 1, 5, datetime.datetime(2020, 1, 1, 8, 5)), (3, 2, None, datetime.datetime(2020, 1, 2, 23, 59, 59))]
+        >>> "note_text" in out.columns, note_nlp_with_parent_note(nlp, None).collect().height
+        (False, 0)
+    """
+    schema = note_nlp.collect_schema()
+    if "note_id" not in schema:
+        # No row can be linked to its note; `check_configured_columns` warns of the missing CDM column.
+        note_nlp = note_nlp.with_columns(pl.lit(None, pl.Int64).alias("note_id"))
+    if "term_exists" in schema:
+        term_exists = pl.col("term_exists").cast(pl.String).str.strip_chars()
+        note_nlp = note_nlp.filter(term_exists.str.to_uppercase().ne_missing("N"))
+    if note is None:
+        note = pl.LazyFrame(schema={"note_id": pl.Int64, **PARENT_NOTE_COLUMNS})
+    note_schema = note.collect_schema()
+    parent = note.select(
+        pl.col("note_id").cast(pl.Int64),
+        *[
+            (pl.col(c) if c in note_schema else pl.lit(None)).cast(dtype).alias(c)
+            for c, dtype in PARENT_NOTE_COLUMNS.items()
+        ],
+    )
+    return (
+        note_nlp.drop(*PARENT_NOTE_COLUMNS, strict=False)
+        .with_columns(pl.col("note_id").cast(pl.Int64))
+        .join(parent, on="note_id", how="inner")
     )
 
 

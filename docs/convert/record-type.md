@@ -74,7 +74,9 @@ list catches.
 
 In pre-MEDS, every time of such a row in a table other than the visits themselves (the start and end of a condition,
 drug or device, a procedure, measurement, observation, specimen or note time) that is before the end of its visit is
-set to that end (`visit_end_datetime`, else the end of `visit_end_date`, as the visit's end event has it). A time
+set to that end (`visit_end_datetime`, else the end of `visit_end_date`, as the visit's end event has it: an unknown
+midnight end is the end of its date, and an [end before its start](times.md#ends-before-their-starts) is corrected
+first). A time
 already at or after the visit's end is kept, so the move is to `max(time, visit end)`. Rows without a
 `visit_occurrence_id`, or whose visit has no end or is missing from `visit_occurrence`, keep their times. The
 setting, and with it on, the rules applied, are recorded in `metadata/dataset.json` (`omop_meds.billing_leak_guard`,
