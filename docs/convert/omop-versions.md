@@ -40,12 +40,12 @@ the version (subject and admission ID columns, input file types, metadata column
 `configs/pre_MEDS/common.yaml`. The [event config](../reference/event-config.md)
 is shared by all versions.
 
-| From 5.3 to 5.4 ([changes](https://ohdsi.github.io/CommonDataModel/cdm54Changes.html))                             | What OMOP_MEDS does                           |
-| ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------- |
-| `visit_occurrence` / `visit_detail` admission and discharge fields renamed                                         | renames 5.3 to 5.4 names; no event reads them |
-| `visit_detail_parent_id` became `parent_visit_detail_id`                                                           | renames 5.3 to the 5.4 name                   |
-| `procedure_occurrence.procedure_end_date` / `_datetime`, `device_exposure` unit fields, `note.note_event_id` added | kept in the pre-MEDS output of 5.4 and 5.5    |
-| `episode` and `episode_event` tables added                                                                         | not converted yet                             |
+| From 5.3 to 5.4 ([changes](https://ohdsi.github.io/CommonDataModel/cdm54Changes.html))                             | What OMOP_MEDS does                                                                                                                            |
+| ------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `visit_occurrence` / `visit_detail` admission and discharge fields renamed                                         | renames 5.3 to 5.4 names; [admission and discharge events](visits.md#admission-source-and-discharge-destination)                               |
+| `visit_detail_parent_id` became `parent_visit_detail_id`                                                           | renames 5.3 to the 5.4 name                                                                                                                    |
+| `procedure_occurrence.procedure_end_date` / `_datetime`, `device_exposure` unit fields, `note.note_event_id` added | kept in the pre-MEDS output of 5.4 and 5.5; [procedure end events](../reference/codes.md#procedure-end)                                        |
+| `episode` and `episode_event` tables added                                                                         | `episode` converted with [`episode=true`](optional-tables.md#episode-oncology-episodes-cdm-54) (off by default); `episode_event` not converted |
 
 OMOP CDM 5.5 ([changes from 5.4](https://ohdsi.github.io/CommonDataModel/cdm55Changes.html)) only adds optional
 fields and vocabulary-metadata tables, so a 5.4 export also converts as 5.5, to the same events. The pre-MEDS output

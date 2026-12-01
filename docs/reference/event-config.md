@@ -34,8 +34,14 @@ three parts:
 Measurements also carry `value_operator`, `range_low` and `range_high`, and drug exposure starts `route`,
 `refills` and `days_supply`; see [Lab results and drug details](../convert/values.md).
 
+Visits and `visit_detail` segments also give their admission source and discharge destination
+(`ADMITTED_FROM//...` at the start, `DISCHARGED_TO//...` at the end, see
+[Visits](../convert/visits.md#admission-source-and-discharge-destination)), `death` its cause (`DEATH_CAUSE//...`),
+and procedures with an end (CDM 5.4+) their end (`...//end`, see [Procedure end](codes.md#procedure-end)).
+
 Codes are described in [How codes are built](codes.md), times in [Time handling](time-handling.md). Every event
-also carries `table_name`, and the events of tables with a visit carry `visit_occurrence_id`.
+also carries `table_name`, and the events of tables with a visit carry `visit_occurrence_id`; the
+[extension columns](../getting-started/output.md) list the others.
 
 ## The pre-MEDS columns an event can read
 
@@ -46,7 +52,8 @@ The event blocks read the pre-MEDS tables, which have:
     `vocabulary_id`, `concept_code` and `concept_id`;
 - the `concept_cols` of the concept join, and the `concept_lookup_cols` lookups, e.g. `unit_concept_code` and
     `value_as_concept_name`;
-- `preferred_time` for notes, `care_site_name` for visits and visit details, `table_name` for every table.
+- `preferred_time` for notes, `care_site_name` and `visit_specialty` for visits and visit details,
+    `provider_specialty` for the other tables with a `provider_id`, `table_name` for every table.
 
 ## The spec
 

@@ -20,22 +20,23 @@ meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMO
 
 ## Find your situation
 
-| Your data...                                                    | Read                                                      |
-| --------------------------------------------------------------- | --------------------------------------------------------- |
-| is OMOP CDM 5.3, 5.4 or 5.5                                     | [OMOP CDM versions](omop-versions.md)                     |
-| is Parquet, CSV.gz, sharded, has upper-case headers or prefixes | [Input files and formats](input-formats.md)               |
-| lacks some tables, or the vocabulary tables                     | [Missing and vocabulary tables](vocabulary.md)            |
-| should keep your local (source) codes instead of standard ones  | [Standard or source concepts](concepts.md)                |
-| has dates without times, or times filled with midnight          | [Date-only and midnight times](times.md)                  |
-| has clinical notes                                              | [Notes and leakage-safe note times](notes.md)             |
-| has ICU stays, transfers or care sites                          | [Visits, visit_detail and care sites](visits.md)          |
-| has text lab results, reference ranges, drug routes or refills  | [Lab results and drug details](values.md)                 |
-| is large (hundreds of millions of rows or more)                 | [Large datasets](large-datasets.md)                       |
-| has codes without descriptions, or runs without internet        | [Athena fallback and suMEDS enrichment](code-metadata.md) |
-| must be traceable: which version and options built it           | [Provenance and versioning](provenance.md)                |
-| needs fixed or extra held-out splits                            | [Subject splits](splits.md)                               |
-| is INSPECT or EHRSHOT on Redivis                                | [INSPECT and EHRSHOT](redivis.md)                         |
-| needs other tables or events than the default                   | [Tutorial: custom configs](../tutorials/custom-config.md) |
+| Your data...                                                     | Read                                                        |
+| ---------------------------------------------------------------- | ----------------------------------------------------------- |
+| is OMOP CDM 5.3, 5.4 or 5.5                                      | [OMOP CDM versions](omop-versions.md)                       |
+| is Parquet, CSV.gz, sharded, has upper-case headers or prefixes  | [Input files and formats](input-formats.md)                 |
+| lacks some tables, or the vocabulary tables                      | [Missing and vocabulary tables](vocabulary.md)              |
+| should keep your local (source) codes instead of standard ones   | [Standard or source concepts](concepts.md)                  |
+| has dates without times, or times filled with midnight           | [Date-only and midnight times](times.md)                    |
+| has clinical notes                                               | [Notes and leakage-safe note times](notes.md)               |
+| has payer periods, NLP-extracted note terms or oncology episodes | [Payer periods, NLP terms and episodes](optional-tables.md) |
+| has ICU stays, transfers or care sites                           | [Visits, visit_detail and care sites](visits.md)            |
+| has text lab results, reference ranges, drug routes or refills   | [Lab results and drug details](values.md)                   |
+| is large (hundreds of millions of rows or more)                  | [Large datasets](large-datasets.md)                         |
+| has codes without descriptions, or runs without internet         | [Athena fallback and suMEDS enrichment](code-metadata.md)   |
+| must be traceable: which version and options built it            | [Provenance and versioning](provenance.md)                  |
+| needs fixed or extra held-out splits                             | [Subject splits](splits.md)                                 |
+| is INSPECT or EHRSHOT on Redivis                                 | [INSPECT and EHRSHOT](redivis.md)                           |
+| needs other tables or events than the default                    | [Tutorial: custom configs](../tutorials/custom-config.md)   |
 
 Before converting a new export, read the OHDSI
 [data model conventions](https://ohdsi.github.io/CommonDataModel/dataModelConventions.html) your ETL followed; the

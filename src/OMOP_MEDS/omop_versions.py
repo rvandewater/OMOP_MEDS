@@ -51,7 +51,8 @@ RESOLVER_COLUMN_KEYS = (
     "override_datetime_col",
     "override_date_col",
 )
-#: Configured columns that are in no CDM version: extensions that some exports add, so an input may lack them.
+#: Configured columns that are in no CDM version: extensions that some exports add, so an input may lack them, and
+#: the columns note_nlp gets from its parent note before its block applies (`note_nlp_with_parent_note`).
 EXTENSION_COLUMNS = {
     "note": {
         # Last-edit times that keep notes from leaking into earlier predictions.
@@ -63,6 +64,7 @@ EXTENSION_COLUMNS = {
         "language_source_value",
     },
     "condition_era": {"condition_occurrence_duration", "condition_occurrence_length"},
+    "note_nlp": {"visit_occurrence_id", "preferred_time"},
 }
 
 

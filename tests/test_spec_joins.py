@@ -57,7 +57,7 @@ def runs(tmp_path_factory):
             "care_site": {"key": "care_site_id", "cols": [XTN.lower()]},
         }
     }
-    spec.visit_occurrence.visit.provider_specialty = "$specialty_source_value"
+    spec.visit_occurrence.visit.site_provider_specialty = "$specialty_source_value"
     spec.visit_occurrence.visit.dept_specialty = f"${XTN.lower()}"
     OmegaConf.save(spec, tmp / "site.yaml")
 
@@ -82,7 +82,7 @@ def test_visit_starts_carry_the_joined_extension_columns(runs):
         "code"
     ).str.ends_with("//start")
     starts = site.filter(is_start).sort("visit_occurrence_id")
-    assert starts["provider_specialty"].head(3).to_list() == [
+    assert starts["site_provider_specialty"].head(3).to_list() == [
         "Internal Medicine",
         "Surgery",
         None,
@@ -92,10 +92,10 @@ def test_visit_starts_carry_the_joined_extension_columns(runs):
         None,
         "Cardiology",
     ]
-    assert starts["provider_specialty"].null_count() == starts.height - 2
+    assert starts["site_provider_specialty"].null_count() == starts.height - 2
     assert starts["dept_specialty"].null_count() == starts.height - 2
     others = site.filter(~is_start)
-    assert others["provider_specialty"].is_null().all()
+    assert others["site_provider_specialty"].is_null().all()
     assert others["dept_specialty"].is_null().all()
 
 

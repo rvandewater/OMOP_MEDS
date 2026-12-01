@@ -18,6 +18,11 @@ observations, notes, visit details) carries it in the MEDS `visit_occurrence_id`
 visit. See the Book of OHDSI on [visits](https://ohdsi.github.io/TheBookOfOhdsi/CommonDataModel.html#visitOccurrence)
 and the [THEMIS visit conventions](https://ohdsi.github.io/Themis/visit_occurrence.html).
 
+The start event also carries the person's previous visit, `preceding_visit_occurrence_id`, in the column of that name
+(null when the source does not fill it). Which visit came before is known at admission, but the previous visit need
+not be over: in exports with overlapping visits it can end after this one starts (see
+[Joining events on their visit](#joining-events-on-their-visit)).
+
 ### Persons without visits
 
 By default every person is converted, and the persons without a visit are counted in the log. An input without a
@@ -38,6 +43,48 @@ inpatient admission `Visit//IP//start`. The start event has the care site's `car
 visits do, and both carry the `visit_occurrence_id` of the visit they belong to. A segment without a concept is
 `VISIT_DETAIL//OMOP_visit_detail//UNK//start`.
 
+Every event of a table with a `visit_detail_id` (conditions, drugs, procedures, devices, measurements,
+observations, notes and the segments themselves) carries it in the `visit_detail_id` column, so events can be grouped
+by segment. It is null where the export leaves it empty, as many do (Synthea fills it). A site that does not want it
+removes the `visit_detail_id` fields from its own copy of the spec (see
+[Change an event](../tutorials/custom-config.md#change-an-event)).
+
+## Admission source and discharge destination
+
+Where a person was admitted from and discharged to (`admitted_from_concept_id` / `_source_value` and
+`discharged_to_concept_id` / `_source_value`, named `admitting_source_*` and `discharge_to_*` in CDM 5.3) become
+events of the visit, and of each `visit_detail` segment:
+
+| Event              | Code                                                                 | Time                                            |
+| ------------------ | -------------------------------------------------------------------- | ----------------------------------------------- |
+| admitted from      | `ADMITTED_FROM//<vocabulary_id>//<code>`                             | the visit start (else its date, 23:59:59)       |
+| discharged to      | `DISCHARGED_TO//<vocabulary_id>//<code>`                             | the visit **end** (else its end date, 23:59:59) |
+| segment, from / to | `VISIT_DETAIL_ADMITTED_FROM//...`, `VISIT_DETAIL_DISCHARGED_TO//...` | the segment's start / end                       |
+
+The code is the concept's `vocabulary_id//concept_code`, e.g. `ADMITTED_FROM//CMS Place of Service//23`, else the
+free-text source value as `admitted_from_source_value//<text>` (`discharged_to_source_value//<text>`), else, for a
+concept missing from the dataset's `concept` table, `concept_id//<id>`, else there is no event. The concepts are described in `codes.parquet` like other codes. The `VISIT_DETAIL_` prefix keeps a segment's
+transfers apart from the visit's admission and discharge, as `VISIT_DETAIL//` does for the segments themselves.
+
+- **The destination is known only at discharge**, so its event is at the visit's end, never at its start, where it
+    would tell a prediction made during the stay how the stay ends (e.g. discharge to hospice). A visit without an end
+    has no destination event.
+- **Concept 0 gives no event** unless the row has a source value. The CDM fills concept 0 both when the source does
+    not say and, by its conventions, when the person came from or went home, so concept 0 alone cannot be told apart
+    from a missing value.
+- The source is known at admission, but it is not an anchor like the visit start: with only a start date it is timed at
+    the end of that date, as other events are (see [Date-only and midnight times](times.md#unknown-times)).
+
+### Joining events on their visit
+
+`visit_occurrence_id`, `visit_detail_id` and `preceding_visit_occurrence_id` are OMOP row IDs, not events, and an
+event carries them from its first moment: a diagnosis made on the first morning of a stay has the stay's
+`visit_occurrence_id`, and, through it, the stay's end and discharge destination, which happen later. Each event is
+timed when it is known, but a join on these IDs is not. Nor do the IDs bound an event in time: exports link
+events dated before their visit's start or after its end, often days after for notes. When building features or labels, join an event only to the
+events of its visit (or segment) at or before the prediction time, not to the whole visit; in ACES, use predicates on
+the events and their times rather than on the IDs.
+
 ## Provider specialty
 
 OMOP keeps specialty only on the provider
@@ -56,6 +103,13 @@ concept, as `specialty_source_value//<free text>`. It becomes:
 A visit without a provider, or whose provider has no specialty, has neither: there is no `UNK` specialty. A
 duplicated provider row cannot multiply visits (the lookup keeps one row per provider), and a missing `provider`
 table gives a warning and no specialty. Turn it off with `"overrides=['++stage_cfg.visit_specialty=false']"`.
+
+The events of conditions, drugs, procedures, measurements, observations, devices and notes name their own provider
+too, often another one than the visit's. With `provider_specialty` (on by default), they carry its specialty, coded
+the same way, in a `provider_specialty` [extension column](../getting-started/output.md); there is no event of it. The
+provider is known when the event is recorded. The `provider` table, though, holds one specialty per provider, usually
+the current one at the export, which can differ from the specialty at the time of an older event. Turn it off with
+`"overrides=['++stage_cfg.provider_specialty=false']"`.
 
 To give **every event of a visit** its specialty, not only the start event, add
 `"overrides=['++stage_cfg.visit_specialty_on_all_events=true']"` (off by default). After extraction, each data shard

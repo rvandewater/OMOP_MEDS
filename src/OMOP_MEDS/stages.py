@@ -78,6 +78,10 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     # `VISIT_SPECIALTY//...` / `VISIT_DETAIL_SPECIALTY//...` event at their start and a `visit_specialty` column on
     # their start event.
     "visit_specialty": True,
+    # Give the events of conditions, drugs, procedures, measurements, observations, devices and notes the specialty
+    # of their own provider (`provider_id`, coded like `visit_specialty`) in a `provider_specialty` column. The
+    # provider is known when the event is recorded, so this does not leak.
+    "provider_specialty": True,
     # Give every event its row's provenance, the concept of its `*_type_concept_id` (EHR, EHR billing record,
     # claim, lab, ...), in the `record_type` column. It reveals, e.g., that a bill exists for a diagnosis.
     "record_type": True,
@@ -95,12 +99,10 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     "pre_meds_config": None,
     # Tables that are not converted, without a warning.
     "tables_to_ignore": [
-        "note_nlp",
         "fact_relationship",
         "location",
         "care_site",
         "provider",
-        "payer_plan_period",
         "cost",
         "metadata",
         "cdm_source",
@@ -114,8 +116,18 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
         "concept_metadata",
         "concept_relationship_metadata",
     ],
+    # Tables converted only when on (see `OMOP_MEDS.pre_meds.OPTIONAL_TABLES`); a table that is off is written
+    # without rows. Health plan enrolment as `PAYER//...//start|end` events; enrolment can be recorded
+    # retroactively, so a period may enter the data after its start.
+    "payer_plan_period": False,
+    # NLP-extracted note concepts as `NOTE_NLP//...` events, timed at their note's leakage-safe `preferred_time`
+    # (never at nlp_date, when the NLP ran); terms with term_exists = 'N' are dropped.
+    "note_nlp": False,
+    # Oncology episodes (CDM 5.4+) as `EPISODE//...//start|end` events. Abstracted after the fact: boundaries and
+    # numbers can depend on later data.
+    "episode": False,
     # Batched pre-MEDS processing of very large tables (see the README).
-    "pre_meds_chunked_tables": ["measurement", "observation", "note"],
+    "pre_meds_chunked_tables": ["measurement", "observation", "note", "note_nlp"],
     "pre_meds_batching_row_threshold": 10_000_000,
     "pre_meds_batch_mode": "auto",
     "pre_meds_batch_size_shards": 1,
@@ -215,9 +227,10 @@ def _check_extension_columns(spec: Any, finalize_options: dict) -> None:
     )
 
     def emitters(messy: Any) -> dict[str, str]:
+        """The first table of `messy` whose events emit each column."""
         return {
             c: t.input_prefix
-            for t in messy.event_tables
+            for t in reversed(list(messy.event_tables))
             for e in t.events
             for c in e.columns
         }
@@ -265,7 +278,7 @@ def _write_settings(
         load_pre_meds_tables,
         normalize_omop_version,
     )
-    from .pre_meds import METADATA_TABLES
+    from .pre_meds import METADATA_TABLES, optional_tables_off
     from .unknown_times import read_decisions
 
     omop_version = normalize_omop_version(
@@ -273,7 +286,10 @@ def _write_settings(
     )
     ignored = set(options["tables_to_ignore"])
     default = set(PRE_MEDS_DEFAULTS["tables_to_ignore"])
-    read = spec.needed_source_columns().keys()
+    # An optional table that is off is written without rows: it is not converted.
+    read = spec.needed_source_columns().keys() - optional_tables_off(
+        options, omop_version
+    )
     settings = {
         "omop_meds_version": __version__,
         **options,

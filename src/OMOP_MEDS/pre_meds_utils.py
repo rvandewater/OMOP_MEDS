@@ -872,6 +872,67 @@ def move_to_visit_end(
     )
 
 
+#: The columns of its parent note's pre-MEDS row that `note_nlp_with_parent_note` gives each `note_nlp` row.
+PARENT_NOTE_COLUMNS = {
+    SUBJECT_ID: pl.Int64,
+    "visit_occurrence_id": pl.Int64,
+    "preferred_time": pl.Datetime("us"),
+}
+
+
+def note_nlp_with_parent_note(
+    note_nlp: pl.LazyFrame, note: pl.LazyFrame | None
+) -> pl.LazyFrame:
+    """The `note_nlp` rows of terms that exist, with their parent note's person, visit and resolved time.
+
+    `note_nlp` has no `person_id` and no time of its own that is safe to use: `nlp_date`/`nlp_datetime` is when the NLP
+    system ran, not when the note's information was known. Each row is joined on `note_id` to the note's pre-MEDS
+    row (`note`, projected to `PARENT_NOTE_COLUMNS`) and gets its `preferred_time`, which honours the note's
+    last edit. A row whose note is not there (another person, or no note table: `note` is None) is dropped.
+    Rows with `term_exists = 'N'` are dropped too: the CDM sets it for negated, hypothetical, conditional or
+    ruled-out terms and terms about someone other than the patient, which must not become positive events.
+
+    Examples:
+        >>> from datetime import datetime
+        >>> note = pl.LazyFrame({
+        ...     "note_id": [10, 11], "person_id": [1, 2], "visit_occurrence_id": [5, None],
+        ...     "preferred_time": [datetime(2020, 1, 1, 8, 5), datetime(2020, 1, 2, 23, 59, 59)],
+        ...     "note_text": ["never read", "never read"],
+        ... })
+        >>> nlp = pl.LazyFrame({
+        ...     "note_id": ["10", "10", "11", "12"], "note_nlp_concept_id": [1, 2, 3, 4],
+        ...     "term_exists": ["Y", " n ", None, "Y"], "nlp_datetime": [datetime(2024, 1, 1)] * 4,
+        ... })
+        >>> out = note_nlp_with_parent_note(nlp, note).sort("note_nlp_concept_id").collect()
+        >>> out.select("note_nlp_concept_id", "person_id", "visit_occurrence_id", "preferred_time").rows()
+        [(1, 1, 5, datetime.datetime(2020, 1, 1, 8, 5)), (3, 2, None, datetime.datetime(2020, 1, 2, 23, 59, 59))]
+        >>> "note_text" in out.columns, note_nlp_with_parent_note(nlp, None).collect().height
+        (False, 0)
+    """
+    schema = note_nlp.collect_schema()
+    if "note_id" not in schema:
+        # No row can be linked to its note; `check_configured_columns` warns of the missing CDM column.
+        note_nlp = note_nlp.with_columns(pl.lit(None, pl.Int64).alias("note_id"))
+    if "term_exists" in schema:
+        term_exists = pl.col("term_exists").cast(pl.String).str.strip_chars()
+        note_nlp = note_nlp.filter(term_exists.str.to_uppercase().ne_missing("N"))
+    if note is None:
+        note = pl.LazyFrame(schema={"note_id": pl.Int64, **PARENT_NOTE_COLUMNS})
+    note_schema = note.collect_schema()
+    parent = note.select(
+        pl.col("note_id").cast(pl.Int64),
+        *[
+            (pl.col(c) if c in note_schema else pl.lit(None)).cast(dtype).alias(c)
+            for c, dtype in PARENT_NOTE_COLUMNS.items()
+        ],
+    )
+    return (
+        note_nlp.drop(*PARENT_NOTE_COLUMNS, strict=False)
+        .with_columns(pl.col("note_id").cast(pl.Int64))
+        .join(parent, on="note_id", how="inner")
+    )
+
+
 def col_selector(
     columns: Optional[list[str]] = None,
     patterns: Optional[list[str]] = None,

@@ -39,7 +39,9 @@ N_DEATHS = 3
 # provider specialty of every visit and segment (2 x 1_791), and 34_220 before text lab results (two pairs of
 # measurements of one code and time differ only in their verbatim result, so are no longer one row), and 34_222
 # before drug refills and days supply (ten drug starts differ from another of one code and time only in those).
-N_EVENTS = 34_232
+# Including 3 DEATH_CAUSE// events (Synthea leaves admission source and discharge destination empty) and 1_648
+# procedure //end events (every Synthea procedure has an end).
+N_EVENTS = 35_883
 # Visits by type, from `visit_concept_id` (9201 Inpatient, 9202 Outpatient, 9203 Emergency Room). Their
 # `visit_source_concept_id` is 0, so a source-only concept lookup would code every visit as
 # `OMOP_visit_occurrence//UNK`.

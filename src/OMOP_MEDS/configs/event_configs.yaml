@@ -13,8 +13,15 @@ etl:
   # Keep only the MEDS cohort (data/, metadata/): each stage's working output, the pre-MEDS tables among them, is
   # deleted once the run has succeeded. Keep it with "overrides=['cleanup_intermediates=false']".
   cleanup_intermediates: true
-  # visit_occurrence_id and note_id (as link_id) join events back to their OMOP rows.
-  raw_source_id_columns: [visit_occurrence_id, link_id]
+  # visit_occurrence_id and note_id (as link_id) join events back to their OMOP rows; visit_detail_id and
+  # preceding_visit_occurrence_id are OMOP row IDs too.
+  raw_source_id_columns:
+    [
+      visit_occurrence_id,
+      link_id,
+      visit_detail_id,
+      preceding_visit_occurrence_id,
+    ]
   pre_stages:
     - omop_pre_meds
   post_stages:
@@ -79,6 +86,14 @@ person_birth_death:
     time: null
     table_name: $table_name
 
+# The cause of death, at the death time (MEDS_DEATH, above): `vocabulary_id//concept_code` of cause_concept_id,
+# else `cause_source_value//<text>`; a death without either has no cause event.
+death:
+  death_cause:
+    code: f"DEATH_CAUSE//{$cause_code}"
+    time: $death_datetime ?? ($death_date @ 11:59:59 p.m.)
+    table_name: $table_name
+
 person:
   race:
     code: f"RACE//{$race_concept_id ?? 'UNK'}"
@@ -89,6 +104,9 @@ person:
     time: null
     table_name: $table_name
 
+# Events of the tables with their own provider_id carry its specialty in provider_specialty (coded like
+# visit_specialty; known when the event is recorded), and their visit segment in visit_detail_id (null where the
+# export leaves it empty).
 observation:
   observation:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}"
@@ -97,6 +115,8 @@ observation:
     unit: $unit_concept_code ?? $unit_source_value
     text_value: $value_as_string ?? $value_as_concept_name
     visit_occurrence_id: $visit_occurrence_id
+    visit_detail_id: $visit_detail_id
+    provider_specialty: $provider_specialty
     record_type: $record_type
     table_name: $table_name
 
@@ -116,19 +136,40 @@ measurement:
     range_low: $range_low::float32
     range_high: $range_high::float32
     visit_occurrence_id: $visit_occurrence_id
+    visit_detail_id: $visit_detail_id
+    provider_specialty: $provider_specialty
     record_type: $record_type
     table_name: $table_name
 
 # The visit's provider specialty (`visit_specialty`, see the README) is an extension column of the start event
-# and a VISIT_SPECIALTY event at the same time; a visit without one has neither.
+# and a VISIT_SPECIALTY event at the same time; a visit without one has neither. The previous visit
+# (preceding_visit_occurrence_id) is known at admission.
+#
+# Where the person was admitted from (ADMITTED_FROM//...) is known at admission, so it is an event at the visit
+# start (not an anchor: at the end of its date when the start time is unknown); where they were discharged to
+# (DISCHARGED_TO//...) only at discharge, so it is an event at the visit end, never at the start, where it would
+# leak the outcome of the stay. Both are `vocabulary_id//concept_code`, else
+# `<x>_source_value//<text>` (`code` in the pre-MEDS concept_lookup_cols); concept 0, which the CDM uses both for
+# home and for unknown, gives no event unless the row has a source value.
 visit_occurrence:
   visit:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
     time: $visit_start_datetime ?? $visit_start_date
     visit_occurrence_id: $visit_occurrence_id
+    preceding_visit_occurrence_id: $preceding_visit_occurrence_id
     text_value: $care_site_name
     visit_specialty: $visit_specialty
     record_type: $record_type
+    table_name: $table_name
+  admitted_from:
+    code: f"ADMITTED_FROM//{$admitted_from_code}"
+    time: $visit_start_datetime ?? ($visit_start_date @ 11:59:59 p.m.)
+    visit_occurrence_id: $visit_occurrence_id
+    table_name: $table_name
+  discharged_to:
+    code: f"DISCHARGED_TO//{$discharged_to_code}"
+    time: $visit_end_datetime ?? ($visit_end_date @ 11:59:59 p.m.)
+    visit_occurrence_id: $visit_occurrence_id
     table_name: $table_name
   visit_specialty:
     code: f"VISIT_SPECIALTY//{$visit_specialty}"
@@ -165,6 +206,8 @@ drug_exposure:
     refills: $refills
     days_supply: $days_supply
     visit_occurrence_id: $visit_occurrence_id
+    visit_detail_id: $visit_detail_id
+    provider_specialty: $provider_specialty
     record_type: $record_type
     table_name: $table_name
   drug_exposure_end:
@@ -172,6 +215,8 @@ drug_exposure:
     time: $drug_exposure_end_datetime ?? ($drug_exposure_end_date @ 11:59:59 p.m.)
     text_value: $stop_reason
     visit_occurrence_id: $visit_occurrence_id
+    visit_detail_id: $visit_detail_id
+    provider_specialty: $provider_specialty
     record_type: $record_type
     table_name: $table_name
 
@@ -190,6 +235,8 @@ device_exposure:
     time: $device_exposure_start_datetime ?? ($device_exposure_start_date @ 11:59:59 p.m.)
     numeric_value: $quantity
     visit_occurrence_id: $visit_occurrence_id
+    visit_detail_id: $visit_detail_id
+    provider_specialty: $provider_specialty
     record_type: $record_type
     table_name: $table_name
   device_exposure_end:
@@ -197,6 +244,8 @@ device_exposure:
     time: $device_exposure_end_datetime ?? ($device_exposure_end_date @ 11:59:59 p.m.)
     numeric_value: $quantity
     visit_occurrence_id: $visit_occurrence_id
+    visit_detail_id: $visit_detail_id
+    provider_specialty: $provider_specialty
     record_type: $record_type
     table_name: $table_name
 
@@ -223,6 +272,8 @@ condition_occurrence:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
     time: $condition_start_datetime ?? ($condition_start_date @ 11:59:59 p.m.)
     visit_occurrence_id: $visit_occurrence_id
+    visit_detail_id: $visit_detail_id
+    provider_specialty: $provider_specialty
     record_type: $record_type
     condition_status: $condition_status_code
     table_name: $table_name
@@ -230,6 +281,8 @@ condition_occurrence:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
     time: $condition_end_datetime ?? ($condition_end_date @ 11:59:59 p.m.)
     visit_occurrence_id: $visit_occurrence_id
+    visit_detail_id: $visit_detail_id
+    provider_specialty: $provider_specialty
     record_type: $record_type
     condition_status: $condition_status_code
     table_name: $table_name
@@ -247,12 +300,24 @@ drug_era:
     numeric_value: $drug_exposure_count
     table_name: $table_name
 
+# A procedure is a point event without a //start suffix, kept for compatibility. Its end (CDM 5.4+; null in 5.3
+# or where the export leaves it empty, which drops the event) is the same code with //end, timed at the end.
 procedure_occurrence:
   procedure_occurrence:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}"
     time: $procedure_datetime ?? ($procedure_date @ 11:59:59 p.m.)
     numeric_value: $quantity
     visit_occurrence_id: $visit_occurrence_id
+    visit_detail_id: $visit_detail_id
+    provider_specialty: $provider_specialty
+    record_type: $record_type
+    table_name: $table_name
+  procedure_end:
+    code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
+    time: $procedure_end_datetime ?? ($procedure_end_date @ 11:59:59 p.m.)
+    visit_occurrence_id: $visit_occurrence_id
+    visit_detail_id: $visit_detail_id
+    provider_specialty: $provider_specialty
     record_type: $record_type
     table_name: $table_name
 
@@ -275,18 +340,22 @@ note:
     time: $preferred_time
     text_value: $note_title
     visit_occurrence_id: $visit_occurrence_id
+    visit_detail_id: $visit_detail_id
+    provider_specialty: $provider_specialty
     record_type: $record_type
     table_name: $table_name
     link_id: $note_id
 
 # Segments of a visit, such as ICU stays and ward transfers. visit_detail_concept_id takes the same Visit concepts
 # as visit_concept_id, so the VISIT_DETAIL prefix keeps a transfer to an inpatient unit (IP) apart from an
-# inpatient admission (Visit//IP//start).
+# inpatient admission (Visit//IP//start), and a segment's admission source and discharge destination (at its start
+# and end, as for visits) apart from the visit's.
 visit_detail:
   visit_detail:
     code: f"VISIT_DETAIL//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
     time: $visit_detail_start_datetime ?? $visit_detail_start_date
     visit_occurrence_id: $visit_occurrence_id
+    visit_detail_id: $visit_detail_id
     text_value: $care_site_name
     visit_specialty: $visit_specialty
     record_type: $record_type
@@ -295,10 +364,67 @@ visit_detail:
     code: f"VISIT_DETAIL_SPECIALTY//{$visit_specialty}"
     time: $visit_detail_start_datetime ?? $visit_detail_start_date
     visit_occurrence_id: $visit_occurrence_id
+    visit_detail_id: $visit_detail_id
     table_name: $table_name
   visit_detail_end:
     code: f"VISIT_DETAIL//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
     time: $visit_detail_end_datetime ?? ($visit_detail_end_date @ 11:59:59 p.m.)
     visit_occurrence_id: $visit_occurrence_id
+    visit_detail_id: $visit_detail_id
     record_type: $record_type
+    table_name: $table_name
+  visit_detail_admitted_from:
+    code: f"VISIT_DETAIL_ADMITTED_FROM//{$admitted_from_code}"
+    time: $visit_detail_start_datetime ?? ($visit_detail_start_date @ 11:59:59 p.m.)
+    visit_occurrence_id: $visit_occurrence_id
+    visit_detail_id: $visit_detail_id
+    table_name: $table_name
+  visit_detail_discharged_to:
+    code: f"VISIT_DETAIL_DISCHARGED_TO//{$discharged_to_code}"
+    time: $visit_detail_end_datetime ?? ($visit_detail_end_date @ 11:59:59 p.m.)
+    visit_occurrence_id: $visit_occurrence_id
+    visit_detail_id: $visit_detail_id
+    table_name: $table_name
+
+# The tables below are converted only when their omop_pre_meds option is on (payer_plan_period, note_nlp, episode;
+# all off by default). A table that is off is written without rows and gives no events.
+#
+# Health plan enrolment. A payer without a concept falls back to its source value, as `PAYER//payer_source_value//<text>`.
+# Enrolment can be recorded retroactively (backdated eligibility), so a period may enter the data after its start
+# date; both ends are timed at the end of their date.
+payer_plan_period:
+  payer:
+    code: f"PAYER//{$preferred_vocabulary_name}//{$preferred_concept_name}//start" ?? f"PAYER//payer_source_value//{$payer_source_value}//start" ?? 'PAYER//UNK//start'
+    time: ($payer_plan_period_start_date @ 11:59:59 p.m.)
+    table_name: $table_name
+  payer_end:
+    code: f"PAYER//{$preferred_vocabulary_name}//{$preferred_concept_name}//end" ?? f"PAYER//payer_source_value//{$payer_source_value}//end" ?? 'PAYER//UNK//end'
+    time: ($payer_plan_period_end_date @ 11:59:59 p.m.)
+    table_name: $table_name
+
+# Concepts an NLP system extracted from a note, at the note's own time (`preferred_time`, with its last-edit
+# protection), never at nlp_date, when the NLP ran. Terms that do not exist (term_exists = 'N': negated,
+# hypothetical, about someone else) are dropped in pre-MEDS. The NOTE_NLP prefix keeps them apart from coded events.
+note_nlp:
+  note_nlp:
+    code: f"NOTE_NLP//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}"
+    time: $preferred_time
+    visit_occurrence_id: $visit_occurrence_id
+    table_name: $table_name
+    link_id: $note_id
+
+# Disease and treatment episodes (oncology, CDM 5.4+): what the episode is (episode_concept_id, e.g. a treatment
+# regimen or disease progression), with its object (the regimen or the condition) as `episode_object`. Episodes are
+# abstracted after the fact, so their boundaries, numbers and existence can depend on later data.
+episode:
+  episode:
+    code: f"EPISODE//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
+    time: $episode_start_datetime ?? ($episode_start_date @ 11:59:59 p.m.)
+    numeric_value: $episode_number
+    episode_object: $episode_object_code
+    table_name: $table_name
+  episode_end:
+    code: f"EPISODE//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
+    time: $episode_end_datetime ?? ($episode_end_date @ 11:59:59 p.m.)
+    episode_object: $episode_object_code
     table_name: $table_name
