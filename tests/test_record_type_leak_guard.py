@@ -12,6 +12,13 @@ from test_omop_versions import CDM, _stage_demo_as
 from test_visit_detail import _write_export
 
 from OMOP_MEDS.pre_meds import main as pre_meds_main
+from OMOP_MEDS.postcheck import (
+    guarded_inside_stay,
+    omop_guard_codes,
+    read_events,
+    visit_intervals,
+    visit_timing,
+)
 from OMOP_MEDS.precheck import precheck
 from OMOP_MEDS.stages import pre_meds_config
 
@@ -123,13 +130,7 @@ def runs(tmp_path_factory):
         "overrides=['++stage_cfg.billing_leak_guard=false']",
         env={"OMOP_VERSION": "5.4"},
     )
-    events = {
-        run: pl.concat(
-            pl.read_parquet(fp)
-            for fp in sorted((tmp / run / "data").rglob("*.parquet"))
-        )
-        for run in ("default", "unguarded")
-    }
+    events = {run: read_events(tmp / run) for run in ("default", "unguarded")}
     datasets = {
         run: json.loads((tmp / run / "metadata" / "dataset.json").read_text())
         for run in ("default", "unguarded")
@@ -199,19 +200,25 @@ def test_conditions_carry_their_status(runs):
 
 
 def test_the_guard_moves_only_rows_known_at_their_visits_end(runs):
-    _, conditions, events, _ = runs
+    raw, conditions, events, datasets = runs
     unguarded, guard = events["unguarded"], events["default"]
     assert conditions["moved"].sum() == N_BILLED + 1
-    visit_ends = unguarded.filter(
-        (pl.col("table_name") == "visit_occurrence")
-        & pl.col("code").str.ends_with("//end")
-    ).select("visit_occurrence_id", visit_end="time")
-    known = (
-        (pl.col("record_type") == BILLING_RECORD_TYPE)
-        | (pl.col("condition_status") == "Condition Status//TEST_DISCHARGE")
-        # The demo's discharge notes have the retired Note Type "Discharge summary", missing from its concepts.
-        | (pl.col("record_type") == "concept_id//44814637")
+    visit_ends = (
+        visit_intervals(unguarded.lazy())
+        .collect()
+        .select("visit_occurrence_id", visit_end="end")
     )
+    # The codes the recorded rules' concepts get, as the post-check builds them from the input's concept table:
+    # the billing record type, the discharge status, and the demo's discharge notes, whose retired Note Type
+    # "Discharge summary" is missing from its concepts (`concept_id//44814637`).
+    rules = datasets["default"]["omop_meds"]["known_at_visit_end"]
+    codes, found = omop_guard_codes(raw, rules)
+    assert found
+    assert {BILLING_RECORD_TYPE, "concept_id//44814637"} <= codes["record_type"]
+    assert "Condition Status//TEST_DISCHARGE" in codes["condition_status"]
+    known = pl.col("record_type").is_in(codes["record_type"]) | pl.col(
+        "condition_status"
+    ).is_in(codes["condition_status"])
     expected = (
         unguarded.join(visit_ends, on="visit_occurrence_id", how="left")
         .with_columns(
@@ -234,6 +241,11 @@ def test_the_guard_moves_only_rows_known_at_their_visits_end(runs):
         & (pl.col("visit_end") > pl.col("time"))
     )
     assert moved.height == N_BILLED + 1
+    # The post-check's guard check, as on real builds: no row of the recorded rules is dated inside its stay with the
+    # guard, and the billed and discharge diagnoses are without it.
+    assert guarded_inside_stay(visit_timing(guard.lazy()).rows(), codes) == {}
+    inside = guarded_inside_stay(visit_timing(unguarded.lazy()).rows(), codes)
+    assert ("condition_occurrence", BILLING_RECORD_TYPE, None) in inside
     # The billed row's end, an hour after its start, moves with it: to the visit's end.
     first = conditions.filter(pl.col("condition_occurrence_id") == 1)
     end_events = guard.filter(pl.col("code") == f"{DIABETES}//end")
@@ -382,14 +394,8 @@ def test_the_guard_uses_visit_ends_corrected_to_not_precede_their_start(tmp_path
         "skip_stages=[sumeds_enrich]",
         env={"OMOP_VERSION": "5.4"},
     )
-    events = pl.concat(
-        pl.read_parquet(fp)
-        for fp in sorted((tmp_path / "out" / "data").rglob("*.parquet"))
-    )
-    ends = events.filter(
-        (pl.col("table_name") == "visit_occurrence")
-        & pl.col("code").str.ends_with("//end")
-    ).select("visit_occurrence_id", end="time")
+    events = read_events(tmp_path / "out")
+    ends = visit_intervals(events.lazy()).collect().select("visit_occurrence_id", "end")
     starts = _condition_starts(events).select("visit_occurrence_id", "time")
     moved = starts.join(ends, on="visit_occurrence_id")
     assert moved.height == n

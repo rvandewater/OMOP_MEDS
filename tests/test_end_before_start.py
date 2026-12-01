@@ -15,6 +15,7 @@ from omop_run import run_omop
 from test_visit_detail import _stage
 
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS
+from OMOP_MEDS.postcheck import interval_counts, read_events, visit_intervals
 from OMOP_MEDS.pre_meds_utils import (
     correct_end_before_start,
     count_end_before_start,
@@ -196,27 +197,13 @@ def test_no_visit_ends_before_it_starts(tmp_path: Path, version, mode):
         f"overrides=['++stage_cfg.midnight_is_unknown_time={mode}']",
         env={"OMOP_VERSION": version},
     )
-    events = pl.concat(
-        [
-            pl.read_parquet(fp)
-            for fp in sorted((tmp_path / "out" / "data").rglob("*.parquet"))
-        ]
-    )
+    events = read_events(tmp_path / "out")
 
     for table in ("visit_occurrence", "visit_detail"):
-        rows = events.filter(pl.col("table_name") == table)
-        side = pl.col("code").str.extract(r"//(start|end)$")
-        intervals = (
-            rows.filter(side.is_not_null())
-            .group_by("subject_id", "visit_occurrence_id")
-            .agg(
-                start=pl.col("time").filter(side == "start").min(),
-                end=pl.col("time").filter(side == "end").max(),
-                n=pl.len(),
-            )
-        )
+        intervals = visit_intervals(events.lazy(), table).collect()
         assert intervals.height >= len(STAGED)
-        assert intervals.filter(pl.col("end") < pl.col("start")).is_empty(), table
+        # No visit or segment ends before it starts, as the post-check checks real builds.
+        assert interval_counts(intervals)["end_before_start"] == 0, table
 
         staged = intervals.join(cases, on="visit_occurrence_id")
         assert staged.height == len(STAGED), table

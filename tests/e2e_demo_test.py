@@ -11,6 +11,7 @@ from meds import CodeMetadataSchema
 from omop_run import run_omop
 
 from OMOP_MEDS import __version__
+from OMOP_MEDS.postcheck import failures, postcheck, read_events
 from OMOP_MEDS.stages import CODES_METADATA_DEFAULTS, PRE_MEDS_DEFAULTS
 
 DEMO_RESOURCES_DIR = Path(__file__).resolve().parent / "demo_resources"
@@ -105,9 +106,7 @@ def local_demo_cohort(tmp_path_factory) -> Path:
 
 @pytest.fixture(scope="module")
 def local_demo_events(local_demo_cohort: Path) -> pl.DataFrame:
-    data_files = sorted((local_demo_cohort / "data").rglob("*.parquet"))
-    assert data_files, f"No MEDS data shards under {local_demo_cohort / 'data'}"
-    return pl.concat([pl.read_parquet(fp) for fp in data_files])
+    return read_events(local_demo_cohort)
 
 
 def test_local_e2e_demo_resources(local_demo_cohort: Path):
@@ -255,6 +254,17 @@ def test_local_e2e_demo_codes_metadata_is_valid_and_described(local_demo_cohort:
     assert codes_table.schema.field("domain_id").type == pa.string()
 
 
+def test_local_e2e_demo_passes_the_postcheck(local_demo_cohort: Path):
+    """The timing rules the conversion promises hold on its output (`omop-meds-postcheck`, run after the fact on
+    real builds), with billing_leak_guard on by default."""
+    report = postcheck(local_demo_cohort, exact=True)
+    assert failures(report) == []
+    status = {c["id"]: c["status"] for c in report["checks"]}
+    assert status["billing_guard"] == "pass"
+    assert status["context_at_anchor"] == "pass"
+    assert report["profile"]["events"] == DEMO_N_EVENTS
+
+
 # Downloads from PhysioNet, which is slow and flaky from CI runners: runs on pushes to main, on a schedule
 # and on demand, while pull requests rely on tests/e2e_synthea_test.py.
 @pytest.mark.physionet
@@ -282,5 +292,5 @@ def test_e2e(tmp_path: Path):
     assert dataset["dataset_version"].startswith("0.9:")
     # Enriched, or soft-failed (e.g. GitHub unreachable): either way the run succeeds and says so.
     assert dataset["sumeds_enrichment"]["rules"] == "OMOP"
-    events = pl.concat([pl.read_parquet(fp) for fp in data_files])
+    events = read_events(local_demo_cohort)
     assert events["subject_id"].n_unique() == 100

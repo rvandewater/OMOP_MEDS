@@ -15,6 +15,7 @@ from omop_run import run_omop
 from test_omop_versions import CONFIGS, _stage_demo_as
 
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS
+from OMOP_MEDS.postcheck import read_events
 
 EVENT_CONFIGS = (
     Path(__file__).resolve().parents[1]
@@ -78,9 +79,7 @@ def test_every_unknown_time_falls_back_to_its_date(version):
 
 
 def _events(cohort: Path) -> pl.DataFrame:
-    return pl.concat(
-        [pl.read_parquet(fp) for fp in sorted((cohort / "data").rglob("*.parquet"))]
-    )
+    return read_events(cohort)
 
 
 def test_an_export_without_datetimes_times_every_event_by_its_date(

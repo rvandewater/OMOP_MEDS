@@ -10,6 +10,14 @@ from omop_run import run_omop
 from test_omop_versions import CDM
 from test_visit_detail import _stage, _write_export
 
+from OMOP_MEDS.postcheck import (
+    VISIT_ID,
+    context_counts,
+    death_cause_counts,
+    read_events,
+    visit_intervals,
+)
+
 # concept_id: (concept_name, vocabulary_id, concept_code)
 CONCEPTS = {
     "8870": ("Emergency Room - Hospital", "Visit", "ER"),
@@ -157,9 +165,7 @@ def _run(
     if overrides:
         args.append(f"overrides=[{','.join(repr(o) for o in overrides)}]")
     run_omop(tmp / "out", raw, *args, env={"OMOP_VERSION": version})
-    events = pl.concat(
-        pl.read_parquet(fp) for fp in sorted((tmp / "out" / "data").rglob("*.parquet"))
-    )
+    events = read_events(tmp / "out")
     codes = pl.read_parquet(tmp / "out" / "metadata" / "codes.parquet")
     return events, codes, staged
 
@@ -223,9 +229,19 @@ def test_admission_source_at_the_start_and_discharge_destination_at_the_end(
             (third, "DISCHARGED_TO//discharged_to_source_value//Hospice"),
         ]
     )
-    assert time_of("ADMITTED_FROM//Visit//ER", first) == visit_time(first, "//start")
+    # Every admission source at its visit's (segment's) start and every destination at its end, as the post-check
+    # checks real builds: neither before (a leak) nor after its anchor.
+    anchored = context_counts(events.lazy())
+    assert {p: c["n"] for p, c in anchored.items()} == {
+        "ADMITTED_FROM": 2,
+        "DISCHARGED_TO": 2,
+        "VISIT_DETAIL_ADMITTED_FROM": 1,
+        "VISIT_DETAIL_DISCHARGED_TO": 1,
+    }
+    for prefix, counts in anchored.items():
+        assert counts["before"] == counts["after"] == counts["unanchored"] == 0, prefix
     discharge = time_of("DISCHARGED_TO//CMS Place of Service//21", first)
-    assert discharge == visit_time(first, "//end") > visit_time(first, "//start")
+    assert discharge > visit_time(first, "//start")
 
     details = _context_codes(events.filter(pl.col("table_name") == "visit_detail"))
     segment = events.filter(
@@ -235,19 +251,11 @@ def test_admission_source_at_the_start_and_discharge_destination_at_the_end(
             == staged["segments"]["visit_occurrence_id"][0]
         )
     )
-    times = dict(segment.select("code", "time").iter_rows())
     assert sorted(details["code"]) == [
         "VISIT_DETAIL_ADMITTED_FROM//Visit//ER",
         "VISIT_DETAIL_DISCHARGED_TO//discharged_to_source_value//Ward",
     ]
-    assert (
-        times["VISIT_DETAIL_ADMITTED_FROM//Visit//ER"]
-        == times["VISIT_DETAIL//Visit//OMOP4822460//start"]
-    )
-    assert (
-        times["VISIT_DETAIL_DISCHARGED_TO//discharged_to_source_value//Ward"]
-        == times["VISIT_DETAIL//Visit//OMOP4822460//end"]
-    )
+    assert set(segment["code"]) >= set(details["code"])
 
     described = dict(codes.select("code", "description").iter_rows())
     assert described["ADMITTED_FROM//Visit//ER"] == "Emergency Room - Hospital"
@@ -276,13 +284,12 @@ def test_the_cause_of_death_at_the_death_time(default_5_3):
         "DEATH_CAUSE//SNOMED//233604007",
         "DEATH_CAUSE//cause_source_value//I21.9",
     ]
-    deaths = events.filter(pl.col("code") == "MEDS_DEATH").select("subject_id", "time")
-    assert (
-        causes.select("subject_id", "time")
-        .join(deaths, on=["subject_id", "time"])
-        .height
-        == 2
-    )
+    assert death_cause_counts(events.lazy()) == {
+        "n": 2,
+        "before": 0,
+        "after": 0,
+        "no_death": 0,
+    }
     described = dict(codes.select("code", "description").iter_rows())
     assert described["DEATH_CAUSE//SNOMED//233604007"] == "Pneumonia"
 
@@ -377,37 +384,36 @@ def test_unknown_times_never_place_context_before_it_is_known(unknown_midnights_
     for kind in (context, procedure_ends, deaths):
         assert kind.filter(~end_of_day).height == 0
 
-    def anchors(table: str, suffix: str) -> pl.DataFrame:
-        key = "visit_detail_id" if table == "visit_detail" else "visit_occurrence_id"
-        return events.filter(
-            (pl.col("table_name") == table) & pl.col("code").str.ends_with(suffix)
-        ).select(key, anchor="time")
-
+    # The same checks as the post-check's on real builds (OMOP_MEDS.postcheck).
+    anchored = context_counts(events.lazy())
     for table, prefix in (("visit_occurrence", ""), ("visit_detail", "VISIT_DETAIL_")):
-        key = "visit_detail_id" if table == "visit_detail" else "visit_occurrence_id"
+        key = VISIT_ID[table]
+        intervals = visit_intervals(events.lazy(), table).collect()
         admitted = context.filter(
             pl.col("code").str.starts_with(f"{prefix}ADMITTED_FROM//")
         )
         discharged = context.filter(
             pl.col("code").str.starts_with(f"{prefix}DISCHARGED_TO//")
         )
-        starts = admitted.join(anchors(table, "//start"), on=key)
-        ends = discharged.join(anchors(table, "//end"), on=key)
-        assert starts.height == admitted.height > 0
-        assert ends.height == discharged.height > 0
-        # The start anchor at 00:00, its admission source at the end of the same date.
+        starts = admitted.join(intervals.select(key, anchor="start"), on=key)
+        assert (
+            starts.height
+            == admitted.height
+            == anchored[f"{prefix}ADMITTED_FROM"]["n"]
+            > 0
+        )
+        assert discharged.height == anchored[f"{prefix}DISCHARGED_TO"]["n"] > 0
+        # The start anchor at 00:00, its admission source at the end of the same date: after it, never before.
         assert (starts["anchor"].dt.time() == time(0)).all()
         assert (starts["time"].dt.date() == starts["anchor"].dt.date()).all()
+        assert anchored[f"{prefix}ADMITTED_FROM"]["before"] == 0
         # The discharge destination exactly at the end, never earlier.
-        assert (ends["time"] == ends["anchor"]).all()
+        assert anchored[f"{prefix}DISCHARGED_TO"]["before"] == 0
+        assert anchored[f"{prefix}DISCHARGED_TO"]["after"] == 0
 
-    assert (
-        context.filter(pl.col("code").str.starts_with("DEATH_CAUSE//"))
-        .select("subject_id", "time")
-        .join(deaths.select("subject_id", "time"), on=["subject_id", "time"])
-        .height
-        == 2
-    )
+    assert death_cause_counts(events.lazy())["n"] == 2
+    assert death_cause_counts(events.lazy())["before"] == 0
+    assert death_cause_counts(events.lazy())["after"] == 0
     assert procedure_ends["time"].dt.date().sort().to_list() == [
         date(2150, 1, 2),
         date(2150, 1, 3),

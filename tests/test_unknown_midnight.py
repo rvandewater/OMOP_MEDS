@@ -14,6 +14,7 @@ from omop_run import run_omop
 from test_omop_versions import _stage_demo_as
 
 from OMOP_MEDS.pre_meds_utils import null_unknown_midnight
+from OMOP_MEDS.postcheck import read_events
 
 DAY = datetime(2020, 1, 1)
 END_OF_DAY = pl.duration(hours=23, minutes=59, seconds=59)
@@ -123,9 +124,7 @@ def _stage_with_midnights(raw: Path) -> Path:
 
 
 def _events(cohort: Path) -> pl.DataFrame:
-    return pl.concat(
-        [pl.read_parquet(fp) for fp in sorted((cohort / "data").rglob("*.parquet"))]
-    )
+    return read_events(cohort)
 
 
 @pytest.fixture(scope="module")

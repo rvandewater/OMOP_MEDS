@@ -26,6 +26,7 @@ from OMOP_MEDS.omop_versions import (
 from OMOP_MEDS import PRE_MEDS_COMMON_CFG
 from OMOP_MEDS.pre_meds import main as pre_meds_main
 from OMOP_MEDS.stages import pre_meds_config
+from OMOP_MEDS.postcheck import read_events
 
 DEMO_RESOURCES_DIR = Path(__file__).resolve().parent / "demo_resources"
 
@@ -374,9 +375,7 @@ def test_the_same_export_in_each_versions_layout_gives_the_same_meds_events(
             f"overrides=['++stage_cfg.omop_version={version}']",
         )
 
-        df = pl.concat(
-            [pl.read_parquet(fp) for fp in sorted((cohort / "data").rglob("*.parquet"))]
-        )
+        df = read_events(cohort)
         events[version] = df.sort(df.columns, nulls_last=True)
 
     assert (

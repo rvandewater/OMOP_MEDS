@@ -15,6 +15,7 @@ from test_omop_versions import CDM, CONFIGS, _stage_demo_as
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS
 from OMOP_MEDS.pre_meds_utils import join_concept
 from OMOP_MEDS.utils import code_concept_links
+from OMOP_MEDS.postcheck import read_events
 
 # Synthetic concepts, in the column layout of the demo's concept.csv.
 CONCEPTS = pl.DataFrame(
@@ -267,12 +268,7 @@ def test_categorical_values_and_unit_strings_reach_meds(tmp_path: Path, monkeypa
 
     run_omop(tmp_path / "out", raw, "skip_stages=[sumeds_enrich]")
 
-    events = pl.concat(
-        [
-            pl.read_parquet(fp)
-            for fp in sorted((tmp_path / "out" / "data").rglob("*.parquet"))
-        ]
-    )
+    events = read_events(tmp_path / "out")
 
     def values(table: str, col: str) -> list:
         rows = events.filter(pl.col("table_name") == table)

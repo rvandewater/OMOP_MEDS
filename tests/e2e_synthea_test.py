@@ -23,6 +23,14 @@ import requests
 from meds import CodeMetadataSchema
 from omop_run import run_omop
 
+from OMOP_MEDS.postcheck import (
+    STATIC_PREFIXES,
+    failures,
+    postcheck,
+    read_events,
+    untimed_events,
+)
+
 pytestmark = pytest.mark.synthea
 
 SYNTHEA_ZIP_URL = (
@@ -51,7 +59,7 @@ N_EVENTS = 35_818
 # `OMOP_visit_occurrence//UNK`.
 N_VISITS_BY_TYPE = {"IP": 13, "OP": 1_722, "ER": 56}
 # Static demographics carry no timestamp; every other event must have one.
-STATIC_CODE_PREFIXES = {"GENDER", "RACE", "ETHNICITY"}
+STATIC_CODE_PREFIXES = set(STATIC_PREFIXES)
 EXPECTED_CODE_PREFIXES = {
     "LOINC",
     "SNOMED",
@@ -162,9 +170,7 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
     assert dataset["etl_name"] == "OMOP_MEDS"
     assert dataset["omop_meds"]["omop_version"] == omop_version
 
-    data_files = sorted((cohort / "data").rglob("*.parquet"))
-    assert data_files, f"No MEDS data shards under {cohort / 'data'}"
-    events = pl.concat([pl.read_parquet(fp) for fp in data_files]).with_columns(
+    events = read_events(cohort).with_columns(
         pl.col("code").str.split("//").list.first().alias("code_prefix")
     )
 
@@ -233,12 +239,10 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
         events.filter(pl.col("code_prefix") == "MEDS_BIRTH")["subject_id"].n_unique()
         == N_SUBJECTS
     )
-    untimed = set(
-        events.filter(pl.col("time").is_null())["code_prefix"].unique().to_list()
-    )
-    assert untimed <= STATIC_CODE_PREFIXES, (
-        f"events without a time: {untimed - STATIC_CODE_PREFIXES}"
-    )
+    # Only the static demographics are untimed (STATIC_CODE_PREFIXES), as the post-check checks real builds.
+    assert untimed_events(events.lazy()).is_empty(), untimed_events(
+        events.lazy()
+    ).rows()
 
     # Synthea ships the concepts its tables use, so every code built from a concept is described. Only
     # literal codes, concepts missing from its concept table and the free-text specialty stay undescribed.
@@ -261,3 +265,10 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
         "person_death",
         "observation_period",
     }, undescribed.group_by("tables").len().rows()
+
+    # The timing rules the conversion promises hold on its output, as `omop-meds-postcheck` checks real builds.
+    report = postcheck(cohort, exact=True)
+    assert failures(report) == [], [
+        c for c in report["checks"] if c["status"] == "fail"
+    ]
+    assert report["profile"]["events"] == N_EVENTS

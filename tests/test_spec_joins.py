@@ -13,6 +13,7 @@ from test_omop_versions import CDM
 from test_visit_detail import _stage, _write_export
 
 from OMOP_MEDS import EVENT_CFG
+from OMOP_MEDS.postcheck import read_events
 
 XTN = "XTN_DEPT_SPECIALTY"
 #: care_site_id: (care_site_name, the site's extension column). Care site 1 is listed twice.
@@ -64,13 +65,7 @@ def runs(tmp_path_factory):
     args = ("skip_stages=[sumeds_enrich]", "overrides=['cleanup_intermediates=false']")
     run_omop(tmp / "default", raw, *args)
     run_omop(tmp / "site", raw, *args, spec=str(tmp / "site.yaml"))
-    events = {
-        run: pl.concat(
-            pl.read_parquet(fp)
-            for fp in sorted((tmp / run / "data").rglob("*.parquet"))
-        )
-        for run in ("default", "site")
-    }
+    events = {run: read_events(tmp / run) for run in ("default", "site")}
     logs = "".join(fp.read_text() for fp in (tmp / "site").rglob("*.log"))
     return events, logs, tmp
 
@@ -160,9 +155,7 @@ def test_dataset_json_lists_the_tables_the_spec_reads(runs, tmp_path):
         "tables_present_not_converted": ["care_site", "note", "provider"],
         "tables_passed_through": ["site_visit"],
     }
-    events = pl.concat(
-        pl.read_parquet(fp) for fp in sorted((out / "data").rglob("*.parquet"))
-    )
+    events = read_events(out)
     joined = events.drop_nulls("n_beds").select("admit_date", "n_beds")
     assert joined.schema == {"admit_date": pl.Date, "n_beds": pl.Int32}
     assert joined.rows() == [(date(2150, 1, 2), 12)]

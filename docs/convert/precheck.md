@@ -1,11 +1,13 @@
-# Pre-check (`omop-meds-precheck`)
+# Pre-check (`OMOP_MEDS-precheck`)
 
-Before converting a new OMOP database, `omop-meds-precheck` profiles the input and the machine and recommends
+Before converting a new OMOP database, `OMOP_MEDS-precheck` (also installed as `omop-meds-precheck`) profiles the input and the machine and recommends
 settings ([#63](https://github.com/rvandewater/OMOP_MEDS/issues/63)):
 
 ```bash
-omop-meds-precheck --input-dir $OMOP_DIR --output-dir $MEDS_DIR [--omop-version 5.4] [--json report.json]
+OMOP_MEDS-precheck --input-dir $OMOP_DIR --output-dir $MEDS_DIR [--omop-version 5.4] [--json report.json] [--exact]
 ```
+
+After the conversion, the [post-check](postcheck.md) checks the finished dataset for leakage.
 
 It is read-only (nothing is written into `$OMOP_DIR`), and its report holds only counts, shares, table and column
 names and the names of type concepts: never a value from a data table, nor a path (in the JSON). It reports
@@ -41,7 +43,10 @@ is not suppressed. It is exact (`n_unique`, in a second streaming pass over only
 HyperLogLog estimate (`approx_n_unique`) is at most 10,000; above that (ID-like columns such as `trace_id`) it
 stays the estimate, which keeps memory bounded and can be off by a few percent, and the text report marks it `~`.
 
-Counts of rows are suppressed (small-cell suppression) whenever they would reveal a count from 1 to 10:
+Counts of rows are suppressed (small-cell suppression) whenever they would reveal a count from 1 to 10, with the same
+code as the [post-check](postcheck.md#privacy-shareable-and-exact-reports) (`OMOP_MEDS.disclosure`). `--min-cell`
+sets the threshold (11), and `--exact` turns suppression off, for a report read where the data is; the report's
+`disclosure` says which it is.
 
 - a count from 1 to 10 shows as `<11`;
 - a count whose complement, `rows` minus it, is from 1 to 10 shows as `>N` with `N = rows - 11`: with 40,000,000
@@ -51,7 +56,7 @@ Counts of rows are suppressed (small-cell suppression) whenever they would revea
 - a suppressed count has no share, which would reveal it with `rows` (its `_share` is `null` in the JSON and left
     out of the text);
 - the share of concept 0 or null in a standard or source concept column follows the same rules: when it would
-    reveal 1 to 10 rows, it shows the suppressed count (`<11` or `>N`) in place of the share;
+    reveal 1 to 10 rows, it shows as `<11 rows` or `all but <11 rows` in place of the share;
 - the distinct count bounds the non-null rows from below, so when a column has 1 to 10 non-null rows, or 1 to 10
     rows besides its reported counts, its distinct count shows as `<11` too (or, in the rare case that it is
     above 10, as `null`, "distinct withheld").
