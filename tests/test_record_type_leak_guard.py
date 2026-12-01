@@ -206,8 +206,11 @@ def test_the_guard_moves_only_rows_known_at_their_visits_end(runs):
         (pl.col("table_name") == "visit_occurrence")
         & pl.col("code").str.ends_with("//end")
     ).select("visit_occurrence_id", visit_end="time")
-    known = (pl.col("record_type") == BILLING_RECORD_TYPE) | (
-        pl.col("condition_status") == "Condition Status//TEST_DISCHARGE"
+    known = (
+        (pl.col("record_type") == BILLING_RECORD_TYPE)
+        | (pl.col("condition_status") == "Condition Status//TEST_DISCHARGE")
+        # The demo's discharge notes have the retired Note Type "Discharge summary", missing from its concepts.
+        | (pl.col("record_type") == "concept_id//44814637")
     )
     expected = (
         unguarded.join(visit_ends, on="visit_occurrence_id", how="left")
@@ -218,8 +221,8 @@ def test_the_guard_moves_only_rows_known_at_their_visits_end(runs):
         )
         .drop("visit_end")
     )
-    # Every event of a billing record (the demo has billed observations too) and of a discharge diagnosis is at
-    # or after its visit's end; nothing else moves.
+    # Every event of a billing record (the demo has billed observations too), of a discharge diagnosis and of a
+    # discharge summary is at or after its visit's end; nothing else moves.
     assert expected.sort(pl.all()).equals(guard.select(expected.columns).sort(pl.all()))
     assert not unguarded.sort(pl.all()).equals(
         guard.select(unguarded.columns).sort(pl.all())
@@ -253,10 +256,12 @@ def test_precheck_counts_the_rows_the_guard_would_move(runs):
     report = precheck(raw, omop_version="5.4")
     # 13 moved; 2 billed rows are not (no visit, dated after the visit's end), a count shown as "<11".
     moves = report["visit_end_moves"]
-    # The demo's billed observations would move too.
+    # The demo's billed observations and discharge summaries (retired Note Type 44814637) would move too.
     assert moves["observation"]["moved"] > 0
-    assert moves | {"observation": None} == {
+    assert moves["note"]["moved"] == "<11"
+    assert moves | {"observation": None, "note": None} == {
         "observation": None,
+        "note": None,
         "condition_occurrence": {
             "rows": conditions.height,
             "moved": N_BILLED + 1,
@@ -266,3 +271,52 @@ def test_precheck_counts_the_rows_the_guard_would_move(runs):
         },
     }
     assert any("billing_leak_guard" in w for w in report["warnings"])
+
+
+@pytest.mark.parametrize("version", ["5.3", "5.4", "5.5"])
+def test_the_default_rules_catch_retired_billing_and_claim_types(version):
+    """Exports that still use the per-domain type concepts OHDSI retired in 2020 date billing diagnoses with
+    Condition Type "EHR billing diagnosis" (32019): the default rules move those, the claim positions and the old
+    discharge summaries, but not encounter diagnoses, problem-list entries or cost records."""
+    from datetime import date, datetime
+
+    from omegaconf import OmegaConf
+
+    from OMOP_MEDS.omop_versions import load_pre_meds_config
+    from OMOP_MEDS.pre_meds_utils import move_to_visit_end
+
+    rules = OmegaConf.to_container(
+        load_pre_meds_config(version)[1]["known_at_visit_end"]
+    )
+    types = {
+        32019: True,  # Condition Type: EHR billing diagnosis
+        38000200: True,  # Condition Type: Inpatient header - 1st position
+        45756843: True,  # Condition Type: Carrier claim detail - 1st position
+        38003566: True,  # Condition Type: Medical claim discharge status "Died"
+        32821: True,  # Type Concept: EHR billing record
+        32020: False,  # Condition Type: EHR encounter diagnosis
+        38000245: False,  # Condition Type: EHR problem list entry
+        257: False,  # Procedure Type: Hospitalization Cost Record
+        32817: False,  # Type Concept: EHR
+    }
+    n = len(types)
+    df = pl.LazyFrame(
+        {
+            "i": list(range(n)),
+            "visit_occurrence_id": [1] * n,
+            "condition_type_concept_id": list(types),
+            "condition_start_date": [date(2020, 1, 1)] * n,
+            "condition_start_datetime": [datetime(2020, 1, 1, 9)] * n,
+        }
+    )
+    ends = pl.LazyFrame(
+        {"visit_occurrence_id": [1], "_visit_end": [datetime(2020, 1, 3, 10)]}
+    )
+    moved = (
+        move_to_visit_end(df, ends, rules, moved_col="moved")
+        .sort("i")
+        .collect()["moved"]
+    )
+    assert dict(zip(types, moved.to_list())) == types
+    # Notes: the retired Note Type "Discharge summary" like its successor, EHR discharge summary.
+    assert {32824, 44814637} <= set(rules["type_concept_id"])

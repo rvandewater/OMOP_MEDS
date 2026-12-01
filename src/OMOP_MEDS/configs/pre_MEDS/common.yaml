@@ -24,8 +24,8 @@ metadata_cols_to_drop: # optional, removes metadata columns when scanning (lazil
 # column, each value the concept ids that mark a row; a row matching any rule is moved. `type_concept_id` stands
 # for each table's own `*_type_concept_id`. A site config may replace this list (`pre_meds_config`).
 known_at_visit_end:
-  # OMOP Type Concept vocabulary (2020, Vocabulary-v5.0 working/manual_changes/2020/2020-08-20.sql). Exports
-  # that still use the deprecated per-domain type concepts (Condition Type, Procedure Type, ...) need theirs added.
+  # OMOP Type Concept vocabulary (2020, Vocabulary-v5.0 working/manual_changes/2020/2020-08-20.sql), and below
+  # the retired per-domain type concepts (Condition Type, Procedure Type, ...) of the same meaning.
   type_concept_id:
     - 32821 # EHR billing record
     - 32823 # EHR discharge record
@@ -47,6 +47,197 @@ known_at_visit_end:
     - 32872 # Professional claim detail
     - 32873 # Professional claim header
     - 32886 # Vision claim
+    # Retired per-domain type concepts (deprecated in 2020 without a 'Maps to' to the Type Concepts above) with
+    # the same meaning, still used by older exports: billing, claim header/detail positions, inferred from
+    # claims, discharge status and discharge summary. Cost records are left out, as above.
+    - 32019 # Condition Type: EHR billing diagnosis
+    - 38000183 # Condition Type: Inpatient detail - primary
+    - 38000184 # Condition Type: Inpatient detail - 1st position
+    - 38000185 # Condition Type: Inpatient detail - 2nd position
+    - 38000186 # Condition Type: Inpatient detail - 3rd position
+    - 38000187 # Condition Type: Inpatient detail - 4th position
+    - 38000188 # Condition Type: Inpatient detail - 5th position
+    - 38000189 # Condition Type: Inpatient detail - 6th position
+    - 38000190 # Condition Type: Inpatient detail - 7th position
+    - 38000191 # Condition Type: Inpatient detail - 8th position
+    - 38000192 # Condition Type: Inpatient detail - 9th position
+    - 38000193 # Condition Type: Inpatient detail - 10th position
+    - 38000194 # Condition Type: Inpatient detail - 11th position
+    - 38000195 # Condition Type: Inpatient detail - 12th position
+    - 38000196 # Condition Type: Inpatient detail - 13th position
+    - 38000197 # Condition Type: Inpatient detail - 14th position
+    - 38000198 # Condition Type: Inpatient detail - 15th position
+    - 38000199 # Condition Type: Inpatient header - primary
+    - 38000200 # Condition Type: Inpatient header - 1st position
+    - 38000201 # Condition Type: Inpatient header - 2nd position
+    - 38000202 # Condition Type: Inpatient header - 3rd position
+    - 38000203 # Condition Type: Inpatient header - 4th position
+    - 38000204 # Condition Type: Inpatient header - 5th position
+    - 38000205 # Condition Type: Inpatient header - 6th position
+    - 38000206 # Condition Type: Inpatient header - 7th position
+    - 38000207 # Condition Type: Inpatient header - 8th position
+    - 38000208 # Condition Type: Inpatient header - 9th position
+    - 38000209 # Condition Type: Inpatient header - 10th position
+    - 38000210 # Condition Type: Inpatient header - 11th position
+    - 38000211 # Condition Type: Inpatient header - 12th position
+    - 38000212 # Condition Type: Inpatient header - 13th position
+    - 38000213 # Condition Type: Inpatient header - 14th position
+    - 38000214 # Condition Type: Inpatient header - 15th position
+    - 38000215 # Condition Type: Outpatient detail - 1st position
+    - 38000216 # Condition Type: Outpatient detail - 2nd position
+    - 38000217 # Condition Type: Outpatient detail - 3rd position
+    - 38000218 # Condition Type: Outpatient detail - 4th position
+    - 38000219 # Condition Type: Outpatient detail - 5th position
+    - 38000220 # Condition Type: Outpatient detail - 6th position
+    - 38000221 # Condition Type: Outpatient detail - 7th position
+    - 38000222 # Condition Type: Outpatient detail - 8th position
+    - 38000223 # Condition Type: Outpatient detail - 9th position
+    - 38000224 # Condition Type: Outpatient detail - 10th position
+    - 38000225 # Condition Type: Outpatient detail - 11th position
+    - 38000226 # Condition Type: Outpatient detail - 12th position
+    - 38000227 # Condition Type: Outpatient detail - 13th position
+    - 38000228 # Condition Type: Outpatient detail - 14th position
+    - 38000229 # Condition Type: Outpatient detail - 15th position
+    - 38000230 # Condition Type: Outpatient header - 1st position
+    - 38000231 # Condition Type: Outpatient header - 2nd position
+    - 38000232 # Condition Type: Outpatient header - 3rd position
+    - 38000233 # Condition Type: Outpatient header - 4th position
+    - 38000234 # Condition Type: Outpatient header - 5th position
+    - 38000235 # Condition Type: Outpatient header - 6th position
+    - 38000236 # Condition Type: Outpatient header - 7th position
+    - 38000237 # Condition Type: Outpatient header - 8th position
+    - 38000238 # Condition Type: Outpatient header - 9th position
+    - 38000239 # Condition Type: Outpatient header - 10th position
+    - 38000240 # Condition Type: Outpatient header - 11th position
+    - 38000241 # Condition Type: Outpatient header - 12th position
+    - 38000242 # Condition Type: Outpatient header - 13th position
+    - 38000243 # Condition Type: Outpatient header - 14th position
+    - 38000244 # Condition Type: Outpatient header - 15th position
+    - 44818709 # Condition Type: Inpatient detail - 16th position
+    - 44818710 # Condition Type: Inpatient detail - 17th position
+    - 44818711 # Condition Type: Inpatient detail - 18th position
+    - 44818712 # Condition Type: Inpatient detail - 19th position
+    - 44818713 # Condition Type: Inpatient detail - 20th position
+    - 45756835 # Condition Type: Carrier claim header - 1st position
+    - 45756836 # Condition Type: Carrier claim header - 2nd position
+    - 45756837 # Condition Type: Carrier claim header - 3rd position
+    - 45756838 # Condition Type: Carrier claim header - 4th position
+    - 45756839 # Condition Type: Carrier claim header - 5th position
+    - 45756840 # Condition Type: Carrier claim header - 6th position
+    - 45756841 # Condition Type: Carrier claim header - 7th position
+    - 45756842 # Condition Type: Carrier claim header - 8th position
+    - 45756843 # Condition Type: Carrier claim detail - 1st position
+    - 45756844 # Condition Type: Carrier claim detail - 2nd position
+    - 45756845 # Condition Type: Carrier claim detail - 3rd position
+    - 45756846 # Condition Type: Carrier claim detail - 4th position
+    - 45756847 # Condition Type: Carrier claim detail - 5th position
+    - 45756848 # Condition Type: Carrier claim detail - 6th position
+    - 45756849 # Condition Type: Carrier claim detail - 7th position
+    - 45756850 # Condition Type: Carrier claim detail - 8th position
+    - 45756851 # Condition Type: Carrier claim detail - 9th position
+    - 45756852 # Condition Type: Carrier claim detail - 10th position
+    - 45756853 # Condition Type: Carrier claim detail - 11th position
+    - 45756854 # Condition Type: Carrier claim detail - 12th position
+    - 45756855 # Condition Type: Carrier claim detail - 13th position
+    - 38000248 # Procedure Type: Inpatient detail - primary position
+    - 38000249 # Procedure Type: Inpatient detail - 1st position
+    - 38000250 # Procedure Type: Inpatient header - primary position
+    - 38000251 # Procedure Type: Inpatient header - 1st position
+    - 38000252 # Procedure Type: Inpatient header - 2nd position
+    - 38000253 # Procedure Type: Inpatient header - 3rd position
+    - 38000254 # Procedure Type: Inpatient header - 4th position
+    - 38000255 # Procedure Type: Inpatient header - 5th position
+    - 38000256 # Procedure Type: Inpatient header - 6th position
+    - 38000257 # Procedure Type: Inpatient header - 7th position
+    - 38000258 # Procedure Type: Inpatient header - 8th position
+    - 38000259 # Procedure Type: Inpatient header - 9th position
+    - 38000260 # Procedure Type: Inpatient header - 10th position
+    - 38000261 # Procedure Type: Inpatient header - 11th position
+    - 38000262 # Procedure Type: Inpatient header - 12th position
+    - 38000263 # Procedure Type: Inpatient header - 13th position
+    - 38000264 # Procedure Type: Inpatient header - 14th position
+    - 38000265 # Procedure Type: Inpatient header - 15th position
+    - 38000266 # Procedure Type: Outpatient detail - primary position
+    - 38000267 # Procedure Type: Outpatient detail - 1st position
+    - 38000268 # Procedure Type: Outpatient header - primary position
+    - 38000269 # Procedure Type: Outpatient header - 1st position
+    - 38000270 # Procedure Type: Outpatient header - 2nd position
+    - 38000271 # Procedure Type: Outpatient header - 3rd position
+    - 38000272 # Procedure Type: Outpatient header - 4th position
+    - 38000273 # Procedure Type: Outpatient header - 5th position
+    - 38000274 # Procedure Type: Outpatient header - 6th position
+    - 42865905 # Procedure Type: Facility header
+    - 45756856 # Procedure Type: Outpatient detail - 2nd position
+    - 45756857 # Procedure Type: Outpatient detail - 3rd position
+    - 45756858 # Procedure Type: Outpatient detail - 4th position
+    - 45756859 # Procedure Type: Outpatient detail - 5th position
+    - 45756860 # Procedure Type: Outpatient detail - 6th position
+    - 45756861 # Procedure Type: Outpatient detail - 7th position
+    - 45756862 # Procedure Type: Outpatient detail - 8th position
+    - 45756863 # Procedure Type: Outpatient detail - 9th position
+    - 45756864 # Procedure Type: Outpatient detail - 10th position
+    - 45756865 # Procedure Type: Outpatient detail - 11th position
+    - 45756866 # Procedure Type: Outpatient detail - 12th position
+    - 45756867 # Procedure Type: Outpatient detail - 13th position
+    - 45756868 # Procedure Type: Outpatient detail - 14th position
+    - 45756869 # Procedure Type: Outpatient detail - 15th position
+    - 45756870 # Procedure Type: Outpatient detail - 16th position
+    - 45756871 # Procedure Type: Outpatient detail - 17th position
+    - 45756872 # Procedure Type: Outpatient detail - 18th position
+    - 45756873 # Procedure Type: Outpatient detail - 19th position
+    - 45756874 # Procedure Type: Outpatient detail - 20th position
+    - 45756875 # Procedure Type: Outpatient detail - 21th position
+    - 45756876 # Procedure Type: Outpatient detail - 22th position
+    - 45756877 # Procedure Type: Outpatient detail - 23th position
+    - 45756878 # Procedure Type: Outpatient detail - 24th position
+    - 45756879 # Procedure Type: Outpatient detail - 25th position
+    - 45756880 # Procedure Type: Outpatient detail - 26th position
+    - 45756881 # Procedure Type: Outpatient detail - 27th position
+    - 45756882 # Procedure Type: Outpatient detail - 28th position
+    - 45756883 # Procedure Type: Outpatient detail - 29th position
+    - 45756884 # Procedure Type: Outpatient detail - 30th position
+    - 45756885 # Procedure Type: Outpatient detail - 31th position
+    - 45756886 # Procedure Type: Outpatient detail - 32th position
+    - 45756887 # Procedure Type: Outpatient detail - 33th position
+    - 45756888 # Procedure Type: Outpatient detail - 34th position
+    - 45756889 # Procedure Type: Outpatient detail - 35th position
+    - 45756890 # Procedure Type: Outpatient detail - 36th position
+    - 45756891 # Procedure Type: Outpatient detail - 37th position
+    - 45756892 # Procedure Type: Outpatient detail - 38th position
+    - 45756893 # Procedure Type: Outpatient detail - 39th position
+    - 45756894 # Procedure Type: Outpatient detail - 40th position
+    - 45756895 # Procedure Type: Outpatient detail - 41th position
+    - 45756896 # Procedure Type: Outpatient detail - 42th position
+    - 45756897 # Procedure Type: Outpatient detail - 43th position
+    - 45756898 # Procedure Type: Outpatient detail - 44th position
+    - 45756899 # Procedure Type: Outpatient detail - 45th position
+    - 45756900 # Procedure Type: Carrier claim detail - 1st position
+    - 45756901 # Procedure Type: Carrier claim detail - 2nd position
+    - 45756902 # Procedure Type: Carrier claim detail - 3rd position
+    - 45756903 # Procedure Type: Carrier claim detail - 4th position
+    - 45756904 # Procedure Type: Carrier claim detail - 5th position
+    - 45756905 # Procedure Type: Carrier claim detail - 6th position
+    - 45756906 # Procedure Type: Carrier claim detail - 7th position
+    - 45756907 # Procedure Type: Carrier claim detail - 8th position
+    - 45756908 # Procedure Type: Carrier claim detail - 9th position
+    - 45756909 # Procedure Type: Carrier claim detail - 10th position
+    - 45756910 # Procedure Type: Carrier claim detail - 11th position
+    - 45756911 # Procedure Type: Carrier claim detail - 12th position
+    - 45756912 # Procedure Type: Carrier claim detail - 13th position
+    - 32465 # Device Type: Inferred from claim
+    - 44818705 # Device Type: Inferred from procedure claim
+    - 32466 # Meas Type: Inferred from claim
+    - 32467 # Observation Type: Inferred from claim
+    - 32468 # Procedure Type: Inferred from claim
+    - 38003566 # Condition Type: Medical claim discharge status "Died"
+    - 38003567 # Condition Type: Medical claim diagnostic code indicating death
+    - 38003568 # Condition Type: Medical claim DRG code indicating death
+    - 44818516 # Condition Type: EHR discharge status "Expired"
+    - 32491 # Observation Type: Medical claim discharge status "Died"
+    - 32492 # Observation Type: Medical claim diagnostic code indicating death
+    - 32493 # Observation Type: Medical claim DRG code indicating death
+    - 32498 # Observation Type: EHR discharge status "Expired"
+    - 44814637 # Note Type: Discharge summary
   # OMOP Condition Status vocabulary (same file): diagnoses settled at discharge.
   condition_status_concept_id:
     - 32896 # Discharge diagnosis

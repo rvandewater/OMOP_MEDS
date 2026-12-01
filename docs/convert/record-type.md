@@ -54,18 +54,23 @@ meds-extract-run spec=OMOP ... "overrides=['++stage_cfg.billing_leak_guard=false
 A row is **known only at its visit's end** when its `*_type_concept_id` or its `condition_status_concept_id` is one
 of the concept ids of `known_at_visit_end` in `configs/pre_MEDS/common.yaml`:
 
-| Rule                          | Concepts (default)                                                                                                                                                                                                                                                                                                                                                    |
-| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `type_concept_id`             | EHR billing record (32821), EHR discharge record (32823), EHR discharge summary (32824), and every claim type: Claim (32810), Claim discharge record (32812), Dental (32816), Facility (32844–32846), Inpatient (32853–32855), Outpatient (32859–32861), Pharmacy (32869), Professional (32871–32873) and Vision claim (32886), with their header and detail concepts |
-| `condition_status_concept_id` | Discharge diagnosis (32896), Primary discharge diagnosis (32903), Secondary discharge diagnosis (32909), Primary diagnosis (32902)                                                                                                                                                                                                                                    |
+| Rule                          | Concepts (default)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `type_concept_id`             | EHR billing record (32821), EHR discharge record (32823), EHR discharge summary (32824), and every claim type: Claim (32810), Claim discharge record (32812), Dental (32816), Facility (32844–32846), Inpatient (32853–32855), Outpatient (32859–32861), Pharmacy (32869), Professional (32871–32873) and Vision claim (32886), with their header and detail concepts                                                                                                                                                                            |
+| `type_concept_id` (retired)   | the per-domain type concepts that OHDSI retired in 2020 with the same meaning, which older exports still use: EHR billing diagnosis (Condition Type 32019); the claim header and detail positions of Condition Type and Procedure Type (e.g. Inpatient header - 1st position, 38000200; Outpatient detail - 1st position, 38000267), and Facility header (42865905); Inferred from claim (Procedure, Device, Meas and Observation Type); claim and EHR discharge status (Condition and Observation Type); Discharge summary (Note Type 44814637) |
+| `condition_status_concept_id` | Discharge diagnosis (32896), Primary discharge diagnosis (32903), Secondary discharge diagnosis (32909), Primary diagnosis (32902)                                                                                                                                                                                                                                                                                                                                                                                                               |
 
 `type_concept_id` stands for each table's own `*_type_concept_id`. The ids are those of the OMOP Type Concept and
 Condition Status vocabularies (2020;
 [Vocabulary-v5.0](https://github.com/OHDSI/Vocabulary-v5.0/blob/master/working/manual_changes/2020/2020-08-20.sql)).
-Claim authorization, enrolment and cost records are left out, as they are not about the visit's care. An export that
-still uses the deprecated per-domain type concepts (e.g. Procedure Type "Outpatient detail - 1st position",
-38000267\) needs them added: a [site pre-MEDS config](../tutorials/custom-config.md#change-the-pre-meds-table-configs)
-may replace the `known_at_visit_end` list.
+Claim authorization, enrolment and cost records are left out, as they are not about the visit's care. The 2020
+release deprecated the per-domain type vocabularies without mapping their concepts to the new ones, so the list
+names the retired concepts of the same meaning too (188 ids; each with its name in `common.yaml`): EHR-derived
+OMOP exports often still date billing diagnoses with Condition Type "EHR billing diagnosis"
+(32019). An export with other local or retired types can extend the list: a
+[site pre-MEDS config](../tutorials/custom-config.md#change-the-pre-meds-table-configs) may replace the
+`known_at_visit_end` list. [`omop-meds-precheck`](precheck.md)'s `visit_end_moves` shows, per table, how many rows the
+list catches.
 
 In pre-MEDS, every time of such a row in a table other than the visits themselves (the start and end of a condition,
 drug or device, a procedure, measurement, observation, specimen or note time) that is before the end of its visit is
