@@ -44,6 +44,9 @@ from .pre_meds_utils import (
     build_preferred_event_datetime,
     note_nlp_with_parent_note,
     null_unknown_midnight,
+    END_BEFORE_START_TABLES,
+    correct_end_before_start,
+    count_end_before_start,
     provider_specialty_lookup,
     SPECIALTY_COLUMNS,
     VISIT_TABLES,
@@ -477,6 +480,11 @@ def main(cfg: DictConfig) -> None:
             **preprocessor_cfg,
             prefer_source=cfg.prefer_source,
         )
+        if table_name in END_BEFORE_START_TABLES:
+            # Inside the midnight nulling below, so that it compares with the start as its event is timed.
+            functions[table_name] = wrap_with_correct_end_before_start(
+                functions[table_name], table_name
+            )
         if midnight_is_unknown_time is not False:
             # Before the datetime resolver, so that a note at midnight falls back to the end of its date, and its
             # last edit overrides that only when later.
@@ -512,6 +520,38 @@ def main(cfg: DictConfig) -> None:
             return base_fn(null_midnights(df, table_name), concept_df, person_df)
 
         return fn
+
+    # Per table, the rows whose end preceded their start: (end time before the start, end date before it).
+    end_before_start_counts: dict[str, tuple[int, int]] = {}
+
+    def wrap_with_correct_end_before_start(base_fn, table_name: str):
+        prefix = END_BEFORE_START_TABLES[table_name]
+
+        def fn(
+            df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
+        ) -> pl.LazyFrame:
+            n_time, n_date = count_end_before_start(df, prefix)
+            done_time, done_date = end_before_start_counts.get(table_name, (0, 0))
+            end_before_start_counts[table_name] = (
+                done_time + n_time,
+                done_date + n_date,
+            )
+            return base_fn(correct_end_before_start(df, prefix), concept_df, person_df)
+
+        return fn
+
+    def log_end_before_start(table_name: str) -> None:
+        n_time, n_date = end_before_start_counts.pop(table_name, (0, 0))
+        if n_time:
+            logger.warning(
+                f"{table_name}: {n_time:,} rows end at a time before their start; that end time is treated as "
+                f"unknown, so the end falls back to the end of its date (23:59:59)."
+            )
+        if n_date:
+            logger.warning(
+                f"{table_name}: {n_date:,} rows end on a date before their start date; their end is placed at "
+                f"their start."
+            )
 
     def wrap_with_datetime_resolver(
         base_fn,
@@ -996,6 +1036,7 @@ def main(cfg: DictConfig) -> None:
             logger.info(
                 f"Processed and wrote to {str(out_fp.resolve())} in {datetime.now() - st}"
             )
+        log_end_before_start(tbl_prefix)
 
     required = cfg.get("required_tables") or []
     for table in required:

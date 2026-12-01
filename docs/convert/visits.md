@@ -11,7 +11,9 @@ events, coded by the visit concept (standard `visit_concept_id`, else `visit_sou
 | end   | `Visit//IP//end`                     | `visit_end_datetime`, else `visit_end_date` 23:59:59  |                      |
 
 A start with an unknown time is placed at the start of its date, so the admission stays before that day's events
-(see [Date-only and midnight times](times.md#unknown-times)).
+(see [Date-only and midnight times](times.md#unknown-times)). An end before the start is an unknown end time, at the
+end of its date, or at the start when its date is before the start's (see
+[Ends before their starts](times.md#ends-before-their-starts)); the same holds for `visit_detail`.
 
 Every event of a table with a `visit_occurrence_id` (conditions, drugs, procedures, devices, measurements,
 observations, notes, visit details) carries it in the MEDS `visit_occurrence_id` column, so events can be grouped by
