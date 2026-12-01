@@ -119,7 +119,15 @@ METADATA_FILES = {
 # Fields every event has, or nearly every one: named in the footer, not per table.
 COMMON_FIELDS = {"code", "time", "subject_id", "table_name", "visit_occurrence_id"}
 # Badges of event tables that have no lane in the timeline.
-BADGES = {**TABLES, "dose_era": ("DO", "#9333ea", True)}
+BADGES = {
+    **TABLES,
+    "dose_era": ("DO", "#9333ea", True),
+    "payer_plan_period": ("PP", "#5b8a1e", False),
+    "note_nlp": ("NL", "#4f46e5", True),
+    "episode": ("EP", "#be123c", False),
+}
+# Tables converted only when their omop_pre_meds option is on (pre_meds.OPTIONAL_TABLES): noted on the map.
+OPTIONAL = {"payer_plan_period", "note_nlp", "episode"}
 METADATA = "#475569"
 NAMES = {"cdm_source": "CDM_source", "note_nlp": "Note_NLP"}
 
@@ -136,10 +144,15 @@ def code_pattern(expression: str) -> str:
     'VISIT_SPECIALTY//<visit_specialty>'
     >>> code_pattern("MEDS_DEATH")
     'MEDS_DEATH'
+
+    Fallbacks after the first f-string (``?? f"...//UNK"``) are left out:
+
+    >>> code_pattern('f"PAYER//{$preferred_vocabulary_name}//x" ?? f"PAYER//src//{$payer_source_value}"')
+    'PAYER//<vocab>//x'
     """
     text = str(expression).strip()
-    if text.startswith('f"') and text.endswith('"'):
-        text = text[2:-1]
+    if text.startswith('f"'):
+        text = text[2 : text.index('"', 2)]
     names = {"preferred_vocabulary_name": "vocab", "preferred_concept_name": "code"}
     return re.sub(r"\{\$(\w+)[^}]*\}", lambda m: f"<{names.get(m[1], m[1])}>", text)
 
@@ -220,6 +233,8 @@ def outputs() -> dict[str, tuple[str, list[str], list[str]]]:
         notes = (
             pack(["+ " + fields[0], *fields[1:]], NOTE_CHARS, ", ") if fields else []
         )
+        if table in OPTIONAL:
+            notes = [*notes, f"off by default; on with {table}=true"]
         out[table] = (BADGES[table][1], pack(codes_of(blocks), CODE_CHARS, "; "), notes)
     for column, source in COMPUTED.items():
         users = [
