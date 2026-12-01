@@ -204,7 +204,7 @@ def statuses(rep: dict) -> dict[str, str]:
 
 
 def test_a_clean_dataset_fails_no_check(tmp_path: Path):
-    rep = postcheck(write_dataset(tmp_path, clean_events()), min_cell=0)
+    rep = postcheck(write_dataset(tmp_path, clean_events()), exact=True)
     assert failures(rep) == []
     s = statuses(rep)
     for cid in (
@@ -290,7 +290,7 @@ LEAKS = {
 @pytest.mark.parametrize("leak", LEAKS)
 def test_each_leak_fails_its_check(tmp_path: Path, leak):
     change, check = LEAKS[leak]
-    rep = postcheck(write_dataset(tmp_path, change(clean_events())), min_cell=0)
+    rep = postcheck(write_dataset(tmp_path, change(clean_events())), exact=True)
     assert failures(rep) == [check]
 
 
@@ -304,7 +304,7 @@ def test_a_subject_in_two_splits_fails(tmp_path: Path):
         ]
     ).sort("subject_id", "time", nulls_last=False, maintain_order=True)
     both.write_parquet(root / "data" / "held_out" / "0.parquet")
-    rep = postcheck(root, min_cell=0)
+    rep = postcheck(root, exact=True)
     assert failures(rep) == ["splits"]
     assert (
         next(c for c in rep["checks"] if c["id"] == "splits")[
@@ -316,7 +316,7 @@ def test_a_subject_in_two_splits_fails(tmp_path: Path):
 
 def test_an_unsorted_shard_fails(tmp_path: Path):
     events = clean_events()
-    rep = postcheck(write_dataset(tmp_path, events[::-1], sort=False), min_cell=0)
+    rep = postcheck(write_dataset(tmp_path, events[::-1], sort=False), exact=True)
     assert "sorted" in failures(rep)
 
 
@@ -328,7 +328,7 @@ def test_without_the_guard_rows_inside_the_stay_are_only_reported(tmp_path: Path
     dataset = json.loads(fp.read_text())
     dataset["omop_meds"]["billing_leak_guard"] = False
     fp.write_text(json.dumps(dataset))
-    rep = postcheck(root, min_cell=0)
+    rep = postcheck(root, exact=True)
     assert failures(rep) == []
     assert statuses(rep)["billing_guard"] == "skipped"
     timing = next(c for c in rep["checks"] if c["id"] == "record_type_timing")[
@@ -355,7 +355,7 @@ def test_era_starts_with_counts_are_flagged(tmp_path: Path):
             numeric_value=3.0,
         ),
     ]
-    rep = postcheck(write_dataset(tmp_path, events), min_cell=0)
+    rep = postcheck(write_dataset(tmp_path, events), exact=True)
     assert statuses(rep)["era_values"] == "warn"
 
 
@@ -421,6 +421,78 @@ def test_check_shards_reads_one_shard_at_a_time(tmp_path: Path):
     merged = Partial()
     for fp in files:
         merged.merge(check_shards(root, [fp]))
-    assert report(merged, root, min_cell=0) == report(
-        check_shards(root, files), root, min_cell=0
+    assert report(merged, root, exact=True) == report(
+        check_shards(root, files), root, exact=True
     )
+
+
+def test_the_shareable_report_hides_what_the_exact_one_shows(tmp_path: Path):
+    """By default the report can be shared: no source-value text, no unit strings, no code that is not built from a
+    concept, no year of a lone event. `exact` shows all of it."""
+    text = "SPECIALTY//specialty_source_value//Dr. Who's clinic"
+    events = [
+        *clean_events(),
+        # A lone event decades before the others, and a code with source-value text.
+        ev(
+            2,
+            d(1950, 1, 1),
+            "LOINC//718-7",
+            "measurement",
+            numeric_value=14.0,
+            unit="g/dL",
+        ),
+        *[
+            ev(
+                2,
+                d(2020, 3, 3, h),
+                text,
+                "visit_occurrence",
+                record_type="record_type_source_value//Ward 7",
+            )
+            for h in range(12)
+        ],
+        *[
+            ev(
+                2,
+                d(2020, 3, 4, h),
+                "LOINC//718-7",
+                "measurement",
+                numeric_value=13.0,
+                unit="g/dL",
+            )
+            for h in range(12)
+        ],
+    ]
+    root = write_dataset(tmp_path, events)
+    codes = pl.read_parquet(root / "metadata" / "codes.parquet")
+    codes.with_columns(
+        description=pl.when(pl.col("code").str.starts_with("LOINC")).then(
+            pl.lit("Hemoglobin")
+        )
+    ).write_parquet(root / "metadata" / "codes.parquet")
+
+    shared, exact = postcheck(root), postcheck(root, exact=True)
+    dumped = json.dumps(shared)
+    assert (
+        "Who's clinic" not in dumped and "Ward 7" not in dumped and "g/dL" not in dumped
+    )
+    assert shared["disclosure"].startswith("shareable")
+    assert shared["profile"]["codes"]["visit_occurrence"]["top"] == {}
+    assert shared["profile"]["codes"]["measurement"]["top"] == {"LOINC//718-7": 15}
+    assert (
+        "record_type_source_value//<text>"
+        in shared["profile"]["record_types"]["visit_occurrence"]
+    )
+    assert shared["profile"]["units"]["largest"]["LOINC//718-7"] == {
+        "units": 2,
+        # 14 of 15 would give the other 1 away.
+        "event_shares": ["all but <11 rows", "<11 rows"],
+    }
+    # The 1950 event is one: the span starts in 2020.
+    assert shared["profile"]["tables"]["measurement"]["years"] == "2020-2020"
+
+    dumped = json.dumps(exact)
+    assert "Who's clinic" in dumped and "Ward 7" in dumped and "g/dL" in dumped
+    assert exact["disclosure"].startswith("exact")
+    assert exact["profile"]["tables"]["measurement"]["years"] == "1950-2020"
+    assert exact["profile"]["codes"]["visit_occurrence"]["top"][text] == 12

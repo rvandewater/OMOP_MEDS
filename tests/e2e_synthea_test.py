@@ -23,7 +23,7 @@ import requests
 from meds import CodeMetadataSchema
 from omop_run import run_omop
 
-from OMOP_MEDS.postcheck import failures, postcheck
+from OMOP_MEDS.postcheck import STATIC_PREFIXES, failures, postcheck, untimed_events
 
 pytestmark = pytest.mark.synthea
 
@@ -53,7 +53,7 @@ N_EVENTS = 35_818
 # `OMOP_visit_occurrence//UNK`.
 N_VISITS_BY_TYPE = {"IP": 13, "OP": 1_722, "ER": 56}
 # Static demographics carry no timestamp; every other event must have one.
-STATIC_CODE_PREFIXES = {"GENDER", "RACE", "ETHNICITY"}
+STATIC_CODE_PREFIXES = set(STATIC_PREFIXES)
 EXPECTED_CODE_PREFIXES = {
     "LOINC",
     "SNOMED",
@@ -235,12 +235,10 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
         events.filter(pl.col("code_prefix") == "MEDS_BIRTH")["subject_id"].n_unique()
         == N_SUBJECTS
     )
-    untimed = set(
-        events.filter(pl.col("time").is_null())["code_prefix"].unique().to_list()
-    )
-    assert untimed <= STATIC_CODE_PREFIXES, (
-        f"events without a time: {untimed - STATIC_CODE_PREFIXES}"
-    )
+    # Only the static demographics are untimed (STATIC_CODE_PREFIXES), as the post-check checks real builds.
+    assert untimed_events(events.lazy()).is_empty(), untimed_events(
+        events.lazy()
+    ).rows()
 
     # Synthea ships the concepts its tables use, so every code built from a concept is described. Only
     # literal codes, concepts missing from its concept table and the free-text specialty stay undescribed.
@@ -265,7 +263,7 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
     }, undescribed.group_by("tables").len().rows()
 
     # The timing rules the conversion promises hold on its output, as `omop-meds-postcheck` checks real builds.
-    report = postcheck(cohort, min_cell=0)
+    report = postcheck(cohort, exact=True)
     assert failures(report) == [], [
         c for c in report["checks"] if c["status"] == "fail"
     ]

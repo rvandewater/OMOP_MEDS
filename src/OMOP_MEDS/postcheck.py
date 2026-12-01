@@ -1,4 +1,4 @@
-"""`omop-meds-postcheck`: check a MEDS dataset built by OMOP_MEDS for temporal leakage, and profile it.
+"""`OMOP_MEDS-postcheck` (also `omop-meds-postcheck`): check a MEDS dataset built by OMOP_MEDS for temporal leakage, and profile it.
 
 The counterpart of `omop-meds-precheck`, run on the finished `data/` and `metadata/` of a build. It checks, from the
 events alone, the timing rules the conversion promises (the ones its tests check on small data): a visit never ends
@@ -8,7 +8,7 @@ It also reports where events come from, what values and units they carry, and wh
 
 It reads one shard at a time with lazy Polars queries, so memory follows the largest shard, not the dataset. On a
 cluster, each array task checks some shards and writes its partial counts (`--part i/n --partial-out`), and
-`omop-meds-postcheck merge` combines them; the result is the same as one run over every shard.
+`OMOP_MEDS-postcheck merge` combines them; the result is the same as one run over every shard.
 
 The report holds aggregates only: counts (1 to 10 shown as `"<11"`), shares, years, table, column and code names.
 Never a subject ID, an exact time or a text value. Partial files hold counts too, and a checksum of the subject IDs
@@ -20,9 +20,10 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import sys
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -143,12 +144,15 @@ def _prefix() -> pl.Expr:
     return pl.col("code").str.split("//").list.first().alias("prefix")
 
 
-def _intervals(lf: pl.LazyFrame, table: str) -> pl.LazyFrame:
-    """Each visit's (or segment's) start and end, from its //start and //end events."""
+def visit_intervals(
+    events: pl.LazyFrame, table: str = "visit_occurrence"
+) -> pl.LazyFrame:
+    """Each visit's (or `visit_detail` segment's) start and end, from its //start and //end events: `subject_id`,
+    its ID column, `start`, `end`."""
     vid = VISIT_ID[table]
     side = pl.col("code").str.extract(r"//(start|end)$")
     return (
-        lf.filter((pl.col("table_name") == table) & side.is_not_null())
+        events.filter((pl.col("table_name") == table) & side.is_not_null())
         .group_by("subject_id", vid)
         .agg(
             start=pl.col("time").filter(side == "start").min(),
@@ -160,6 +164,278 @@ def _intervals(lf: pl.LazyFrame, table: str) -> pl.LazyFrame:
 
 def _collect(lf: pl.LazyFrame) -> pl.DataFrame:
     return lf.collect(engine="streaming")
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# The rules. Each takes the events (of whole subjects: a shard, or a test's output) and counts what breaks it; the
+# post-check adds the counts up over the shards, and the tests that check the rule on small inputs call the same
+# function, so that both check one definition.
+
+
+def untimed_events(events: pl.LazyFrame) -> pl.DataFrame:
+    """Events without a time other than the static demographics, per table and code prefix (`n`). An untimed event is
+    visible at every prediction time."""
+    return _collect(
+        events.filter(pl.col("time").is_null())
+        .group_by("table_name", _prefix())
+        .agg(n=pl.len())
+        .filter(~pl.col("prefix").is_in(list(STATIC_PREFIXES)))
+    )
+
+
+def interval_counts(intervals: pl.DataFrame) -> dict[str, int]:
+    """Of `visit_intervals`: how many (`n`), without an end, and ending before they start."""
+    return {
+        "n": intervals.height,
+        "no_end": int(intervals["end"].is_null().sum()),
+        "end_before_start": int((intervals["end"] < intervals["start"]).sum()),
+    }
+
+
+def context_counts(
+    events: pl.LazyFrame, intervals: dict[str, pl.DataFrame] | None = None
+) -> dict[str, dict[str, int]]:
+    """Per context prefix (`CONTEXT`: admission sources, discharge destinations, of visits and segments): its events
+    (`n`), those before their anchor (the visit's start or end; a leak), after it (an unknown time at the end of its
+    date), and without a visit."""
+    schema = events.collect_schema()
+    if intervals is None:
+        intervals = {
+            t: visit_intervals(events, t).collect()
+            for t in VISIT_TABLES
+            if VISIT_ID[t] in schema
+        }
+    out = {}
+    for prefix, (t, side) in CONTEXT.items():
+        if t not in intervals:
+            continue
+        vid = VISIT_ID[t]
+        counts = _collect(
+            events.filter(pl.col("code").str.starts_with(prefix + "//"))
+            .select("subject_id", vid, "time")
+            .join(intervals[t].lazy(), on=["subject_id", vid], how="left")
+            .select(
+                n=pl.len(),
+                before=(pl.col("time") < pl.col(side)).sum(),
+                after=(pl.col("time") > pl.col(side)).sum(),
+                unanchored=pl.col(side).is_null().sum(),
+            )
+        ).row(0, named=True)
+        if counts["n"]:
+            out[prefix] = {k: int(v) for k, v in counts.items()}
+    return out
+
+
+def visit_timing(
+    events: pl.LazyFrame, intervals: pl.DataFrame | None = None
+) -> pl.DataFrame:
+    """Events with a `visit_occurrence_id`, other than the visit's own, by table, record type, condition status and
+    where they lie relative to that visit (`TIMING_CLASSES`): `n`."""
+    schema = events.collect_schema()
+    iv = (visit_intervals(events).collect() if intervals is None else intervals).lazy()
+    return _collect(
+        events.filter(
+            pl.col("visit_occurrence_id").is_not_null()
+            & pl.col("time").is_not_null()
+            & ~pl.col("table_name").is_in(list(VISIT_TABLES))
+            & ~pl.col("code").str.starts_with("ADMITTED_FROM//")
+            & ~pl.col("code").str.starts_with("DISCHARGED_TO//")
+        )
+        .select(
+            "subject_id",
+            "visit_occurrence_id",
+            "time",
+            "table_name",
+            _col(schema, "record_type"),
+            _col(schema, "condition_status"),
+        )
+        .join(iv, on=["subject_id", "visit_occurrence_id"], how="left")
+        .with_columns(
+            timing=pl.when(pl.col("end").is_null())
+            .then(pl.lit("no_visit_end"))
+            .when(pl.col("time") < pl.col("start"))
+            .then(pl.lit("before_start"))
+            .when(pl.col("time") < pl.col("end"))
+            .then(pl.lit("during"))
+            .when(pl.col("time") == pl.col("end"))
+            .then(pl.lit("at_end"))
+            .when(pl.col("time") <= pl.col("end") + timedelta(days=1))
+            .then(pl.lit("after_end"))
+            .otherwise(pl.lit("after_end_1d"))
+        )
+        .group_by("table_name", "record_type", "condition_status", "timing")
+        .agg(n=pl.len())
+    )
+
+
+def guarded_inside_stay(
+    timing: Iterable[tuple[str, str | None, str | None, str, float]],
+    rules: dict[str, Iterable[int]],
+    names: dict[str, int] | None = None,
+) -> dict[tuple[str, str | None, str | None], dict[str, float]]:
+    """Of `visit_timing` rows (table, record type, condition status, timing, n): the groups of `billing_leak_guard`'s
+    `rules` (`known_at_visit_end`) with events dated before their visit's end (`inside`), and their `n`. Record types
+    are matched to the rules' concept IDs as `concept_id//<id>`, or through `names` (`vocabulary_id//concept_code`
+    -> concept ID)."""
+    ids = {int(i) for i in rules.get("type_concept_id", [])}
+    status_ids = {int(i) for i in rules.get("condition_status_concept_id", [])}
+    names = names or {}
+    groups: dict[tuple, dict[str, float]] = defaultdict(lambda: {"inside": 0, "n": 0})
+    for table, rtype, cstatus, cls, n in timing:
+        if _guarded(rtype, ids, names) or (
+            table == "condition_occurrence" and _guarded(cstatus, status_ids, names)
+        ):
+            g = groups[(table, rtype, cstatus)]
+            g["n"] += n
+            if cls in ("before_start", "during"):
+                g["inside"] += n
+    return {k: v for k, v in groups.items() if v["inside"]}
+
+
+def preceding_visit_counts(
+    events: pl.LazyFrame, intervals: pl.DataFrame | None = None
+) -> dict[str, int]:
+    """Visit starts with a `preceding_visit_occurrence_id` (`n`): that visit not found, starting later (wrong),
+    starting at the same time, and still running at the start (`ends_after_start`)."""
+    if "preceding_visit_occurrence_id" not in events.collect_schema():
+        return {}
+    iv = (visit_intervals(events).collect() if intervals is None else intervals).lazy()
+    counts = _collect(
+        events.filter(
+            (pl.col("table_name") == "visit_occurrence")
+            & pl.col("preceding_visit_occurrence_id").is_not_null()
+            & pl.col("code").str.ends_with("//start")
+        )
+        .select("subject_id", "visit_occurrence_id", "preceding_visit_occurrence_id")
+        .unique()
+        .join(iv, on=["subject_id", "visit_occurrence_id"])
+        .join(
+            iv.select(
+                "subject_id",
+                pl.col("visit_occurrence_id").alias("preceding_visit_occurrence_id"),
+                pl.col("start").alias("prev_start"),
+                pl.col("end").alias("prev_end"),
+            ),
+            on=["subject_id", "preceding_visit_occurrence_id"],
+            how="left",
+        )
+        .select(
+            n=pl.len(),
+            missing=pl.col("prev_start").is_null().sum(),
+            starts_later=(pl.col("prev_start") > pl.col("start")).sum(),
+            same_start=(pl.col("prev_start") == pl.col("start")).sum(),
+            ends_after_start=(pl.col("prev_end") > pl.col("start")).sum(),
+        )
+    ).row(0, named=True)
+    return {k: int(v) for k, v in counts.items()}
+
+
+def _with_birth_and_death(events: pl.LazyFrame) -> pl.LazyFrame:
+    timed = pl.col("time").is_not_null()
+    anchors = (
+        events.filter(pl.col("code").is_in(["MEDS_BIRTH", "MEDS_DEATH"]) & timed)
+        .group_by("subject_id")
+        .agg(
+            birth=pl.col("time").filter(pl.col("code") == "MEDS_BIRTH").min(),
+            death=pl.col("time").filter(pl.col("code") == "MEDS_DEATH").min(),
+        )
+    )
+    return (
+        events.filter(timed & ~pl.col("code").is_in(["MEDS_BIRTH", "MEDS_DEATH"]))
+        .select("subject_id", "time", "table_name", "code")
+        .join(anchors, on="subject_id", how="left")
+    )
+
+
+def life_counts(events: pl.LazyFrame) -> pl.DataFrame:
+    """Per table: events before their subject's birth, after the death, and more than 30 days after it (`what`, `n`)."""
+    return _collect(
+        _with_birth_and_death(events)
+        .group_by("table_name")
+        .agg(
+            before_birth=(pl.col("time") < pl.col("birth")).sum(),
+            after_death=(pl.col("time") > pl.col("death")).sum(),
+            after_death_30d=(
+                pl.col("time") > pl.col("death") + timedelta(days=30)
+            ).sum(),
+        )
+        .unpivot(index="table_name", variable_name="what", value_name="n")
+    )
+
+
+def death_cause_counts(events: pl.LazyFrame) -> dict[str, int]:
+    """Causes of death (`n`): before the subject's `MEDS_DEATH` (a leak), after it, and without one."""
+    counts = _collect(
+        _with_birth_and_death(events)
+        .filter(pl.col("code").str.starts_with("DEATH_CAUSE//"))
+        .select(
+            n=pl.len(),
+            before=(pl.col("time") < pl.col("death")).sum(),
+            after=(pl.col("time") > pl.col("death")).sum(),
+            no_death=pl.col("death").is_null().sum(),
+        )
+    ).row(0, named=True)
+    return {k: int(v) for k, v in counts.items()}
+
+
+def observation_period_counts(events: pl.LazyFrame) -> pl.DataFrame:
+    """Per table: events of subjects without observation periods, before the first period's start and after the last
+    one's end (`what`, `n`)."""
+    timed = pl.col("time").is_not_null()
+    periods = (
+        events.filter((pl.col("table_name") == "observation_period") & timed)
+        .group_by("subject_id")
+        .agg(
+            first=pl.col("time").filter(pl.col("code").str.ends_with("//start")).min(),
+            last=pl.col("time").filter(pl.col("code").str.ends_with("//end")).max(),
+        )
+    )
+    return _collect(
+        events.filter(timed & (pl.col("table_name") != "observation_period"))
+        .select("subject_id", "time", "table_name")
+        .join(periods, on="subject_id", how="left")
+        .group_by("table_name")
+        .agg(
+            no_period=pl.col("first").is_null().sum(),
+            before_first=(pl.col("time") < pl.col("first")).sum(),
+            after_last=(pl.col("time") > pl.col("last")).sum(),
+        )
+        .unpivot(index="table_name", variable_name="what", value_name="n")
+    )
+
+
+def note_nlp_counts(events: pl.LazyFrame) -> dict[str, int]:
+    """NLP terms (`n`): without their note (by `link_id`), before it (a leak) and after it."""
+    if "link_id" not in events.collect_schema():
+        return {}
+    notes = (
+        events.filter(pl.col("table_name") == "note")
+        .group_by("subject_id", "link_id")
+        .agg(note_time=pl.col("time").max())
+    )
+    counts = _collect(
+        events.filter(pl.col("table_name") == "note_nlp")
+        .select("subject_id", "link_id", "time")
+        .join(notes, on=["subject_id", "link_id"], how="left")
+        .select(
+            n=pl.len(),
+            no_note=pl.col("note_time").is_null().sum(),
+            before_note=(pl.col("time") < pl.col("note_time")).sum(),
+            after_note=(pl.col("time") > pl.col("note_time")).sum(),
+        )
+    ).row(0, named=True)
+    return {k: int(v) for k, v in counts.items()}
+
+
+def era_counts(events: pl.LazyFrame) -> pl.DataFrame:
+    """Per era table and start/end: events and those with a `numeric_value` (the era's count, known only at its end)
+    (`prefix`, `suffix`, `what`, `n`). By table: builds before 0.7 code eras without the CONDITION_ERA// prefix."""
+    return _collect(
+        events.filter(pl.col("table_name").is_in(list(ERA_TABLES)))
+        .group_by(pl.col("table_name").alias("prefix"), _suffix())
+        .agg(events=pl.len(), with_count=pl.col("numeric_value").is_not_null().sum())
+        .unpivot(index=["prefix", "suffix"], variable_name="what", value_name="n")
+    )
 
 
 def check_shard(fp: Path, meds_dir: Path, splits: pl.LazyFrame | None) -> Partial:
@@ -299,212 +575,31 @@ def check_shard(fp: Path, meds_dir: Path, splits: pl.LazyFrame | None) -> Partia
         for k, v in joined.items():
             p.add("split_membership", k, v)
 
-    # --- Untimed events other than the static demographics.
-    p.add_rows(
-        "untimed",
-        _collect(
-            lf.filter(pl.col("time").is_null())
-            .group_by("table_name", _prefix())
-            .agg(n=pl.len())
-        ),
-    )
-
-    # --- Visits and segments: ends before starts; context at its anchor.
+    # --- The rules, one function each (the tests call the same functions).
+    p.add_rows("untimed", untimed_events(lf))
     intervals = {
-        t: _intervals(lf, t).collect() for t in VISIT_TABLES if VISIT_ID[t] in schema
+        t: visit_intervals(lf, t).collect()
+        for t in VISIT_TABLES
+        if VISIT_ID[t] in schema
     }
     for t, iv in intervals.items():
-        p.add("intervals", _key(t, "n"), iv.height)
-        p.add("intervals", _key(t, "no_end"), iv["end"].is_null().sum())
-        p.add("intervals", _key(t, "end_before_start"), (iv["end"] < iv["start"]).sum())
-    for prefix, (t, side) in CONTEXT.items():
-        if t not in intervals:
-            continue
-        vid = VISIT_ID[t]
-        ctx = _collect(
-            lf.filter(pl.col("code").str.starts_with(prefix + "//"))
-            .select("subject_id", vid, "time")
-            .join(intervals[t].lazy(), on=["subject_id", vid], how="left")
-            .select(
-                n=pl.len(),
-                before=(pl.col("time") < pl.col(side)).sum(),
-                after=(pl.col("time") > pl.col(side)).sum(),
-                unanchored=pl.col(side).is_null().sum(),
-            )
-        ).row(0, named=True)
-        for k, v in ctx.items():
+        for k, v in interval_counts(iv).items():
+            p.add("intervals", _key(t, k), v)
+    for prefix, counts in context_counts(lf, intervals).items():
+        for k, v in counts.items():
             p.add("context", _key(prefix, k), v)
-
-    # --- Events linked to a visit: where they lie relative to it, per table and record type.
     if "visit_occurrence" in intervals:
-        iv = intervals["visit_occurrence"].lazy()
-        linked = (
-            lf.filter(
-                pl.col("visit_occurrence_id").is_not_null()
-                & timed
-                & ~pl.col("table_name").is_in(list(VISIT_TABLES))
-                & ~pl.col("code").str.starts_with("ADMITTED_FROM//")
-                & ~pl.col("code").str.starts_with("DISCHARGED_TO//")
-            )
-            .select(
-                "subject_id",
-                "visit_occurrence_id",
-                "time",
-                "table_name",
-                _col(schema, "record_type"),
-                _col(schema, "condition_status"),
-            )
-            .join(iv, on=["subject_id", "visit_occurrence_id"], how="left")
-            .with_columns(
-                timing=pl.when(pl.col("end").is_null())
-                .then(pl.lit("no_visit_end"))
-                .when(pl.col("time") < pl.col("start"))
-                .then(pl.lit("before_start"))
-                .when(pl.col("time") < pl.col("end"))
-                .then(pl.lit("during"))
-                .when(pl.col("time") == pl.col("end"))
-                .then(pl.lit("at_end"))
-                .when(pl.col("time") <= pl.col("end") + timedelta(days=1))
-                .then(pl.lit("after_end"))
-                .otherwise(pl.lit("after_end_1d"))
-            )
-            .group_by("table_name", "record_type", "condition_status", "timing")
-            .agg(n=pl.len())
-        )
-        p.add_rows("visit_timing", _collect(linked))
-        if "preceding_visit_occurrence_id" in schema:
-            prev = (
-                lf.filter(
-                    (pl.col("table_name") == "visit_occurrence")
-                    & pl.col("preceding_visit_occurrence_id").is_not_null()
-                    & pl.col("code").str.ends_with("//start")
-                )
-                .select(
-                    "subject_id", "visit_occurrence_id", "preceding_visit_occurrence_id"
-                )
-                .unique()
-                .join(iv, on=["subject_id", "visit_occurrence_id"])
-                .join(
-                    iv.select(
-                        "subject_id",
-                        pl.col("visit_occurrence_id").alias(
-                            "preceding_visit_occurrence_id"
-                        ),
-                        pl.col("start").alias("prev_start"),
-                        pl.col("end").alias("prev_end"),
-                    ),
-                    on=["subject_id", "preceding_visit_occurrence_id"],
-                    how="left",
-                )
-                .select(
-                    n=pl.len(),
-                    missing=pl.col("prev_start").is_null().sum(),
-                    starts_later=(pl.col("prev_start") > pl.col("start")).sum(),
-                    same_start=(pl.col("prev_start") == pl.col("start")).sum(),
-                    ends_after_start=(pl.col("prev_end") > pl.col("start")).sum(),
-                )
-            )
-            for k, v in _collect(prev).row(0, named=True).items():
-                p.add("preceding_visit", k, v)
-
-    # --- Birth and death: events before birth, after death; the cause at the death.
-    anchors = _collect(
-        lf.filter(pl.col("code").is_in(["MEDS_BIRTH", "MEDS_DEATH"]) & timed)
-        .group_by("subject_id")
-        .agg(
-            birth=pl.col("time").filter(pl.col("code") == "MEDS_BIRTH").min(),
-            death=pl.col("time").filter(pl.col("code") == "MEDS_DEATH").min(),
-        )
-    ).lazy()
-    life = (
-        lf.filter(timed & ~pl.col("code").is_in(["MEDS_BIRTH", "MEDS_DEATH"]))
-        .select("subject_id", "time", "table_name", "code")
-        .join(anchors, on="subject_id", how="left")
-    )
-    p.add_rows(
-        "life",
-        _collect(
-            life.group_by("table_name")
-            .agg(
-                before_birth=(pl.col("time") < pl.col("birth")).sum(),
-                after_death=(pl.col("time") > pl.col("death")).sum(),
-                after_death_30d=(
-                    pl.col("time") > pl.col("death") + timedelta(days=30)
-                ).sum(),
-            )
-            .unpivot(index="table_name", variable_name="what", value_name="n")
-        ),
-    )
-    cause = _collect(
-        life.filter(pl.col("code").str.starts_with("DEATH_CAUSE//")).select(
-            n=pl.len(),
-            before=(pl.col("time") < pl.col("death")).sum(),
-            after=(pl.col("time") > pl.col("death")).sum(),
-            no_death=pl.col("death").is_null().sum(),
-        )
-    ).row(0, named=True)
-    for k, v in cause.items():
+        iv = intervals["visit_occurrence"]
+        p.add_rows("visit_timing", visit_timing(lf, iv))
+        for k, v in preceding_visit_counts(lf, iv).items():
+            p.add("preceding_visit", k, v)
+    p.add_rows("life", life_counts(lf))
+    for k, v in death_cause_counts(lf).items():
         p.add("death_cause", k, v)
-
-    # --- Observation periods: events outside the first start to the last end of a subject's periods.
-    periods = (
-        lf.filter((pl.col("table_name") == "observation_period") & timed)
-        .group_by("subject_id")
-        .agg(
-            first=pl.col("time").filter(pl.col("code").str.ends_with("//start")).min(),
-            last=pl.col("time").filter(pl.col("code").str.ends_with("//end")).max(),
-        )
-    )
-    p.add_rows(
-        "observation_periods",
-        _collect(
-            lf.filter(timed & (pl.col("table_name") != "observation_period"))
-            .select("subject_id", "time", "table_name")
-            .join(periods, on="subject_id", how="left")
-            .group_by("table_name")
-            .agg(
-                no_period=pl.col("first").is_null().sum(),
-                before_first=(pl.col("time") < pl.col("first")).sum(),
-                after_last=(pl.col("time") > pl.col("last")).sum(),
-            )
-            .unpivot(index="table_name", variable_name="what", value_name="n")
-        ),
-    )
-
-    # --- NLP terms at their note's time.
-    if "link_id" in schema:
-        notes = (
-            lf.filter(pl.col("table_name") == "note")
-            .group_by("subject_id", "link_id")
-            .agg(note_time=pl.col("time").max())
-        )
-        nlp = _collect(
-            lf.filter(pl.col("table_name") == "note_nlp")
-            .select("subject_id", "link_id", "time")
-            .join(notes, on=["subject_id", "link_id"], how="left")
-            .select(
-                n=pl.len(),
-                no_note=pl.col("note_time").is_null().sum(),
-                before_note=(pl.col("time") < pl.col("note_time")).sum(),
-                after_note=(pl.col("time") > pl.col("note_time")).sum(),
-            )
-        ).row(0, named=True)
-        for k, v in nlp.items():
-            p.add("note_nlp", k, v)
-
-    # --- Eras: a start event that carries the era's count.
-    p.add_rows(
-        "eras",
-        _collect(
-            # By table: builds before 0.7 code eras without the CONDITION_ERA// and DRUG_ERA// prefixes.
-            lf.filter(pl.col("table_name").is_in(list(ERA_TABLES)))
-            .group_by(pl.col("table_name").alias("prefix"), _suffix())
-            .agg(
-                events=pl.len(), with_count=pl.col("numeric_value").is_not_null().sum()
-            )
-            .unpivot(index=["prefix", "suffix"], variable_name="what", value_name="n")
-        ),
-    )
+    p.add_rows("observation_periods", observation_period_counts(lf))
+    for k, v in note_nlp_counts(lf).items():
+        p.add("note_nlp", k, v)
+    p.add_rows("eras", era_counts(lf))
     return p
 
 
@@ -536,6 +631,71 @@ def suppress(n: float, min_cell: int) -> int | str:
 
 def _share(a: float, b: float) -> float | None:
     return round(a / b, 4) if b else None
+
+
+#: Text a code, record type or status can carry from the export: `<column>_source_value//<text>`.
+SOURCE_TEXT = re.compile(r"(_source_value)//.*$")
+
+
+class Disclosure:
+    """What the report shows of the counts: everything (`exact`, to read where the data is), or what can be shared.
+
+    Shareable: counts from 1 to `min_cell - 1` are shown as `"<min_cell"`; a share whose rows (or whose complement,
+    or whose whole) are fewer than `min_cell` is shown as such, so that it cannot give back a suppressed count;
+    years are listed, and the span of a table given, only from years with at least `min_cell` events; the text of
+    source values in codes, record types and statuses is replaced by `<text>`; only codes built from a concept
+    (described in `codes.parquet`) are listed by name; units are counted but not named.
+
+    Examples:
+        >>> d = Disclosure(exact=False)
+        >>> d.count(5), d.count(12), d.share(5, 1000), d.share(995, 1000), d.share(500, 1000), d.share(1, 4)
+        ('<11', 12, '<11 rows', 'all but <11 rows', 0.5, '<11 rows')
+        >>> d.label("record_type_source_value//Dr. X's billing")
+        'record_type_source_value//<text>'
+        >>> e = Disclosure(exact=True)
+        >>> e.count(5), e.share(5, 1000), e.label("x_source_value//y")
+        (5, 0.005, 'x_source_value//y')
+    """
+
+    def __init__(
+        self, exact: bool = False, min_cell: int = 11, described: set[str] | None = None
+    ) -> None:
+        self.exact = exact
+        self.min_cell = 0 if exact else min_cell
+        self.described = described or set()
+
+    def count(self, n: float) -> int | str:
+        return suppress(n, self.min_cell)
+
+    def share(self, a: float, b: float) -> float | str | None:
+        if not b:
+            return None
+        m = self.min_cell
+        if b < m or 0 < a < m:
+            return f"<{m} rows"
+        if 0 < b - a < m:
+            return f"all but <{m} rows"
+        return round(a / b, 4)
+
+    def label(self, text: str | None) -> str | None:
+        return (
+            text if self.exact or text is None else SOURCE_TEXT.sub(r"\1//<text>", text)
+        )
+
+    def listable(self, code: str) -> bool:
+        return self.exact or code in self.described
+
+    def describe(self) -> str:
+        if self.exact:
+            return (
+                "exact: exact counts, source-value text, all codes and unit strings. Keep it where the data is; "
+                "do not share it or paste it into outside services. Without --exact, the report is shareable."
+            )
+        return (
+            f"shareable: counts 1-{self.min_cell - 1} shown as '<{self.min_cell}', shares of fewer than "
+            f"{self.min_cell} rows hidden, years only with {self.min_cell}+ events, source-value text replaced by "
+            "<text>, only concept-built codes named, units not named. Check your data use agreement before sharing."
+        )
 
 
 def _type_concept_names(omop_dir: Path | None, ids: set[int]) -> dict[str, int]:
@@ -595,13 +755,28 @@ def report(
     omop_dir: Path | None = None,
     min_cell: int = 11,
     top_codes: int = 20,
+    exact: bool = False,
 ) -> dict[str, Any]:
-    """The checks (`pass`, `warn`, `fail`, `info`, `skipped`) and the profile, from the merged counts."""
+    """The checks (`pass`, `warn`, `fail`, `info`, `skipped`) and the profile, from the merged counts: shareable, or
+    with `exact` everything (see `Disclosure`)."""
     c = p.counts
     dataset_fp = meds_dir / "metadata" / "dataset.json"
     dataset = json.loads(dataset_fp.read_text()) if dataset_fp.is_file() else {}
     settings = dataset.get("omop_meds", {})
-    S = lambda n: suppress(n, min_cell)  # noqa: E731
+    codes_fp = meds_dir / "metadata" / "codes.parquet"
+    meta = (
+        pl.read_parquet(codes_fp, columns=["code", "description"])
+        if codes_fp.is_file()
+        else None
+    )
+    described = (
+        set()
+        if meta is None
+        else set(meta.filter(pl.col("description").is_not_null())["code"])
+    )
+    d = Disclosure(exact, min_cell, described)
+    min_cell = d.min_cell
+    S = d.count
     checks: list[dict[str, Any]] = []
 
     table_rows: dict[str, dict[str, float]] = defaultdict(dict)
@@ -726,14 +901,14 @@ def report(
         prefix, what = _unkey(k)
         ctx[prefix][what] = v
     early = sum(r.get("before", 0) for r in ctx.values())
-    off = sum(r.get("after", 0) for r in ctx.values())
     checks.append(
         _check(
             "context_at_anchor",
             "Admission sources at the start, discharge destinations at the end",
-            "fail" if early else ("warn" if off else ("pass" if ctx else "skipped")),
-            "ADMITTED_FROM must not precede its visit's start, DISCHARGED_TO must not precede its end (where it "
-            "is known); earlier, they leak the visit's outcome.",
+            "fail" if early else ("pass" if ctx else "skipped"),
+            "ADMITTED_FROM must not precede its visit's start, DISCHARGED_TO must not precede its end; earlier, they "
+            "leak the visit's outcome. Later is no leak: with unknown times, an admission source is at the end of "
+            "the start's date while the start falls back to 00:00.",
             **{
                 prefix: {
                     "events": S(r.get("n", 0)),
@@ -757,18 +932,18 @@ def report(
     ids = {int(i) for i in rules.get("type_concept_id", [])}
     status_ids = {int(i) for i in rules.get("condition_status_concept_id", [])}
     names = _type_concept_names(omop_dir, ids | status_ids)
+    rows = [
+        (t, r, st, cls, n) for (t, r, st), by in timing.items() for cls, n in by.items()
+    ]
     early_guarded: dict[str, dict[str, Any]] = {}
-    for (t, rtype, cstatus), cls in timing.items():
-        if _guarded(rtype, ids, names) or (
-            t == "condition_occurrence" and _guarded(cstatus, status_ids, names)
-        ):
-            inside = cls["before_start"] + cls["during"]
-            if inside:
-                label = f"{t} / {rtype}" + (f" / {cstatus}" if cstatus else "")
-                early_guarded[label] = {
-                    "inside_stay": S(inside),
-                    "share": _share(inside, sum(cls.values())),
-                }
+    for (t, rtype, cstatus), g in guarded_inside_stay(rows, rules, names).items():
+        label = f"{t} / {d.label(rtype)}" + (
+            f" / {d.label(cstatus)}" if cstatus else ""
+        )
+        early_guarded[label] = {
+            "inside_stay": S(g["inside"]),
+            "share": d.share(g["inside"], g["n"]),
+        }
     guard_on = settings.get("billing_leak_guard")
     resolvable = bool(names) or any(
         r and r.startswith("concept_id//") for (_, r, _) in timing
@@ -895,7 +1070,7 @@ def report(
             **{
                 t: {
                     **{k: S(v) for k, v in r.items()},
-                    "share_outside": _share(
+                    "share_outside": d.share(
                         r.get("before_first", 0) + r.get("after_last", 0),
                         table_rows[t].get("n", 0),
                     ),
@@ -929,7 +1104,7 @@ def report(
     for (t, rtype, _), cls in sorted(
         timing.items(), key=lambda kv: -sum(kv[1].values())
     ):
-        key = f"{t} / {rtype}"
+        key = f"{t} / {d.label(rtype)}"
         acc = rt_timing.setdefault(key, dict.fromkeys(TIMING_CLASSES, 0))
         for k, v in cls.items():
             acc[k] += v
@@ -939,8 +1114,8 @@ def report(
         if n < min_cell:
             continue
         record_type_timing[key] = {
-            "events": n,
-            **{f"share_{k}": _share(v, n) for k, v in cls.items() if v},
+            "events": S(n),
+            **{f"share_{k}": d.share(v, n) for k, v in cls.items() if v},
         }
     prev = c.get("preceding_visit", {})
     checks.append(
@@ -957,7 +1132,9 @@ def report(
             previous_starts_later=S(prev.get("starts_later", 0)),
             previous_same_start=S(prev.get("same_start", 0)),
             previous_ends_after_start=S(prev.get("ends_after_start", 0)),
-            share_overlapping=_share(prev.get("ends_after_start", 0), prev.get("n", 0)),
+            share_overlapping=d.share(
+                prev.get("ends_after_start", 0), prev.get("n", 0)
+            ),
         )
     )
     checks.append(
@@ -975,9 +1152,7 @@ def report(
 
     # Codes covered by codes.parquet.
     codes_in_data = {_unkey(k)[1] for k in c["codes"]}
-    codes_fp = meds_dir / "metadata" / "codes.parquet"
-    if codes_fp.is_file():
-        meta = pl.read_parquet(codes_fp, columns=["code", "description"])
+    if meta is not None:
         missing = codes_in_data - set(meta["code"])
         undescribed = codes_in_data & set(
             meta.filter(pl.col("description").is_null())["code"]
@@ -991,11 +1166,11 @@ def report(
                 codes=len(codes_in_data),
                 missing=len(missing),
                 without_description=len(undescribed),
-                share_without_description=_share(len(undescribed), len(codes_in_data)),
+                share_without_description=d.share(len(undescribed), len(codes_in_data)),
             )
         )
 
-    profile = _profile(c, table_rows, split_rows, p, n_events, min_cell, top_codes)
+    profile = _profile(c, table_rows, split_rows, p, n_events, d, top_codes)
     worst = max(
         (
             ("info", "skipped", "pass", "warn", "fail").index(x["status"])
@@ -1025,6 +1200,7 @@ def report(
             )
             if k in settings
         },
+        "disclosure": d.describe(),
         "shards": len(p.shards),
         "status": ("info", "skipped", "pass", "warn", "fail")[worst],
         "checks": checks,
@@ -1033,45 +1209,55 @@ def report(
 
 
 def _profile(
-    c, table_rows, split_rows, p, n_events, min_cell, top_codes
+    c, table_rows, split_rows, p, n_events, d: Disclosure, top_codes
 ) -> dict[str, Any]:
-    S = lambda n: suppress(n, min_cell)  # noqa: E731
+    S, min_cell = d.count, d.min_cell
+    years: dict[str, dict[str, Any]] = defaultdict(dict)
+    for k, v in c["years"].items():
+        t, y = _unkey(k)
+        years[t][y] = v
     tables = {}
     for t, r in sorted(table_rows.items(), key=lambda kv: -kv[1].get("n", 0)):
         n = r.get("n", 0)
         numeric = r.get("numeric", 0)
         mean = r.get("num_sum", 0) / numeric if numeric else None
         var = r.get("num_sumsq", 0) / numeric - mean**2 if numeric else None
-        lo, hi = p.mins.get(_key("year", t)), p.maxs.get(_key("year", t))
+        if d.exact:
+            lo, hi = p.mins.get(_key("year", t)), p.maxs.get(_key("year", t))
+        else:
+            # The span of the years with enough events: a lone event's year is not shown.
+            shown = [int(y) for y, v in years.get(t, {}).items() if v >= min_cell]
+            lo, hi = (min(shown), max(shown)) if shown else (None, None)
+        lo_value, hi_value = (
+            p.mins.get(_key("numeric", t)),
+            p.maxs.get(_key("numeric", t)),
+        )
         tables[t] = {
             "events": S(n),
-            "share_of_events": _share(n, n_events),
+            "share_of_events": d.share(n, n_events),
             "subjects_summed_over_shards": S(r.get("subjects", 0)),
-            "share_untimed": _share(r.get("untimed", 0), n),
-            "share_at_00:00:00": _share(r.get("midnight", 0), n),
-            "share_at_23:59:59": _share(r.get("end_of_day", 0), n),
+            "share_untimed": d.share(r.get("untimed", 0), n),
+            "share_at_00:00:00": d.share(r.get("midnight", 0), n),
+            "share_at_23:59:59": d.share(r.get("end_of_day", 0), n),
             "years": None if lo is None else f"{int(lo)}-{int(hi)}",
             "numeric_value": {
-                "share_filled": _share(numeric, n),
+                "share_filled": d.share(numeric, n),
                 **(
                     {
                         "mean": round(mean, 4),
                         "std": round(max(var, 0) ** 0.5, 4),
+                        **({"min": lo_value, "max": hi_value} if d.exact else {}),
                     }
                     if numeric and numeric >= min_cell
                     else {}
                 ),
             },
             "share_filled": {
-                k.removeprefix("filled:"): _share(v, n)
+                k.removeprefix("filled:"): d.share(v, n)
                 for k, v in sorted(r.items())
                 if k.startswith("filled:") and v
             },
         }
-    years: dict[str, dict[str, Any]] = defaultdict(dict)
-    for k, v in c["years"].items():
-        t, y = _unkey(k)
-        years[t][y] = v
     midnights = {}
     for k, v in c["midnights"].items():
         t, suffix = _unkey(k)
@@ -1079,7 +1265,7 @@ def _profile(
         if at:
             midnights[f"{t} {suffix}"] = {
                 "timed": S(v),
-                "share_at_00:00:00": _share(at, v),
+                "share_at_00:00:00": d.share(at, v),
             }
     codes_by_table: dict[str, list[tuple[str, float]]] = defaultdict(list)
     for k, v in c["codes"].items():
@@ -1093,7 +1279,8 @@ def _profile(
     record_types: dict[str, dict[str, Any]] = defaultdict(dict)
     for k, v in c["record_types"].items():
         t, rtype = _unkey(k)
-        record_types[t][rtype or "<none>"] = v
+        label = d.label(rtype) or "<none>"
+        record_types[t][label] = record_types[t].get(label, 0) + v
     buckets = {int(_unkey(k)[0]): v for k, v in c["events_per_subject"].items()}
     return {
         "events": n_events,
@@ -1117,7 +1304,9 @@ def _profile(
                     {
                         "top": {
                             code: S(v)
-                            for code, v in sorted(cs, key=lambda x: -x[1])[:top_codes]
+                            for code, v in sorted(
+                                (x for x in cs if d.listable(x[0])), key=lambda x: -x[1]
+                            )[:top_codes]
                             if v >= min_cell
                         }
                     }
@@ -1130,23 +1319,35 @@ def _profile(
         "units": {
             "codes_with_values": len(units),
             "codes_with_more_than_one_unit": len(multi),
-            "share_of_valued_codes_with_more_than_one_unit": _share(
+            "share_of_valued_codes_with_more_than_one_unit": d.share(
                 len(multi), len(units)
             ),
+            # Unit strings fall back to the export's unit_source_value: named only in exact reports.
             "largest": {
-                code: {
-                    (u or "<none>"): S(v)
-                    for u, v in sorted(us.items(), key=lambda x: -x[1])
-                }
+                code: (
+                    {
+                        (u or "<none>"): S(v)
+                        for u, v in sorted(us.items(), key=lambda x: -x[1])
+                    }
+                    if d.exact
+                    else {
+                        "units": len(us),
+                        "event_shares": [
+                            d.share(v, sum(us.values()))
+                            for v in sorted(us.values(), reverse=True)
+                        ],
+                    }
+                )
                 for code, us in sorted(
-                    multi.items(), key=lambda kv: -sum(kv[1].values())
+                    ((k, u) for k, u in multi.items() if d.listable(k)),
+                    key=lambda kv: -sum(kv[1].values()),
                 )[: top_codes or 0]
                 if sum(us.values()) >= min_cell
             },
         },
         "record_types": {
             t: {
-                rt: {"events": S(v), "share": _share(v, sum(rs.values()))}
+                rt: {"events": S(v), "share": d.share(v, sum(rs.values()))}
                 for rt, v in sorted(rs.items(), key=lambda x: -x[1])
             }
             for t, rs in record_types.items()
@@ -1159,13 +1360,14 @@ def postcheck(
     omop_dir: Path | None = None,
     min_cell: int = 11,
     top_codes: int = 20,
+    exact: bool = False,
 ) -> dict[str, Any]:
-    """Check every shard of `meds_dir` and report."""
+    """Check every shard of `meds_dir` and report: shareable, or with `exact` everything (see `Disclosure`)."""
     files = shard_files(meds_dir)
     if not files:
         raise FileNotFoundError(f"no data/**/*.parquet under {meds_dir}")
     return report(
-        check_shards(meds_dir, files), meds_dir, omop_dir, min_cell, top_codes
+        check_shards(meds_dir, files), meds_dir, omop_dir, min_cell, top_codes, exact
     )
 
 
@@ -1177,7 +1379,10 @@ def failures(report_: dict[str, Any]) -> list[str]:
 def _format(report_: dict[str, Any]) -> str:
     import yaml
 
-    lines = [f"status: {report_['status']} ({report_['shards']} shards)"]
+    lines = [
+        f"report: {report_['disclosure']}",
+        f"status: {report_['status']} ({report_['shards']} shards)",
+    ]
     for x in report_["checks"]:
         lines.append(f"  [{x['status'].upper():7}] {x['id']}: {x['title']}")
     return (
@@ -1194,7 +1399,7 @@ def _part(spec: str) -> tuple[int, int]:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
-        prog="omop-meds-postcheck",
+        prog="OMOP_MEDS-postcheck",
         description="Check a MEDS dataset built by OMOP_MEDS for temporal leakage and profile it. Read-only; "
         "prints aggregates only.",
     )
@@ -1220,7 +1425,13 @@ def main(argv: list[str] | None = None) -> None:
             "--min-cell",
             type=int,
             default=11,
-            help="counts below this are shown as '<N' (11)",
+            help="shareable reports: counts below this are shown as '<N' (11)",
+        )
+        sp.add_argument(
+            "--exact",
+            action="store_true",
+            help="exact counts, source-value text, all codes and unit strings: to read where the data is, not "
+            "to share (default: a shareable report)",
         )
         sp.add_argument(
             "--top-codes",
@@ -1268,7 +1479,9 @@ def main(argv: list[str] | None = None) -> None:
             args.partial_out.write_text(json.dumps(total.to_json()))
             print(f"wrote partial counts of {len(files)} shards to {args.partial_out}")
             return
-    rep = report(total, args.meds_dir, args.omop_dir, args.min_cell, args.top_codes)
+    rep = report(
+        total, args.meds_dir, args.omop_dir, args.min_cell, args.top_codes, args.exact
+    )
     if args.json:
         args.json.write_text(json.dumps(rep, indent=2, default=str))
     print(_format(rep))

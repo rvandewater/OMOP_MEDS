@@ -15,6 +15,7 @@ from omop_run import run_omop
 from test_omop_versions import CDM, _stage_demo_as
 
 from OMOP_MEDS.pre_meds import OPTIONAL_TABLES
+from OMOP_MEDS.postcheck import note_nlp_counts
 from OMOP_MEDS.pre_meds import main as pre_meds_main
 from OMOP_MEDS.stages import pre_meds_config
 
@@ -229,9 +230,15 @@ def test_nlp_terms_that_exist_are_timed_at_their_note(runs):
         (1, "NOTE_NLP//SNOMED//25064002"),
         (2, "NOTE_NLP//SNOMED//25064002"),
     ]
+    # Every term at its note's time, as the post-check checks real builds.
+    assert note_nlp_counts(on.lazy()) == {
+        "n": 2,
+        "no_note": 0,
+        "before_note": 0,
+        "after_note": 0,
+    }
     linked = nlp.join(notes, on="link_id")
     assert linked.height == nlp.height
-    assert (linked["time"] == linked["note_time"]).all()
     assert (linked["subject_id"] == linked["note_subject_id"]).all()
     assert (
         linked["visit_occurrence_id"]

@@ -259,7 +259,7 @@ def test_local_e2e_demo_codes_metadata_is_valid_and_described(local_demo_cohort:
 def test_local_e2e_demo_passes_the_postcheck(local_demo_cohort: Path):
     """The timing rules the conversion promises hold on its output (`omop-meds-postcheck`, run after the fact on
     real builds), with billing_leak_guard on by default."""
-    report = postcheck(local_demo_cohort, min_cell=0)
+    report = postcheck(local_demo_cohort, exact=True)
     assert failures(report) == []
     status = {c["id"]: c["status"] for c in report["checks"]}
     assert status["billing_guard"] == "pass"

@@ -12,6 +12,7 @@ from test_omop_versions import CDM, _stage_demo_as
 from test_visit_detail import _write_export
 
 from OMOP_MEDS.pre_meds import main as pre_meds_main
+from OMOP_MEDS.postcheck import guarded_inside_stay, visit_timing
 from OMOP_MEDS.precheck import precheck
 from OMOP_MEDS.stages import pre_meds_config
 
@@ -199,7 +200,7 @@ def test_conditions_carry_their_status(runs):
 
 
 def test_the_guard_moves_only_rows_known_at_their_visits_end(runs):
-    _, conditions, events, _ = runs
+    _, conditions, events, datasets = runs
     unguarded, guard = events["unguarded"], events["default"]
     assert conditions["moved"].sum() == N_BILLED + 1
     visit_ends = unguarded.filter(
@@ -234,6 +235,16 @@ def test_the_guard_moves_only_rows_known_at_their_visits_end(runs):
         & (pl.col("visit_end") > pl.col("time"))
     )
     assert moved.height == N_BILLED + 1
+    # The post-check's guard check, as on real builds: no row of the recorded rules is dated inside its stay with the
+    # guard, and the billed and discharge diagnoses are without it.
+    rules = datasets["default"]["omop_meds"]["known_at_visit_end"]
+    names = {
+        BILLING_RECORD_TYPE: int(EHR_BILLING),
+        "Condition Status//TEST_DISCHARGE": int(DISCHARGE_DIAGNOSIS),
+    }
+    assert guarded_inside_stay(visit_timing(guard.lazy()).rows(), rules, names) == {}
+    inside = guarded_inside_stay(visit_timing(unguarded.lazy()).rows(), rules, names)
+    assert ("condition_occurrence", BILLING_RECORD_TYPE, None) in inside
     # The billed row's end, an hour after its start, moves with it: to the visit's end.
     first = conditions.filter(pl.col("condition_occurrence_id") == 1)
     end_events = guard.filter(pl.col("code") == f"{DIABETES}//end")

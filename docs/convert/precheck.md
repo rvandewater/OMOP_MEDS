@@ -1,6 +1,6 @@
-# Pre-check (`omop-meds-precheck`)
+# Pre-check (`OMOP_MEDS-precheck`)
 
-Before converting a new OMOP database, `omop-meds-precheck` profiles the input and the machine and recommends
+Before converting a new OMOP database, `OMOP_MEDS-precheck` (also installed as `omop-meds-precheck`) profiles the input and the machine and recommends
 settings ([#63](https://github.com/rvandewater/OMOP_MEDS/issues/63)):
 
 ```bash

@@ -1,10 +1,10 @@
-# Post-check (`omop-meds-postcheck`)
+# Post-check (`OMOP_MEDS-postcheck`)
 
-After a conversion, `omop-meds-postcheck` checks the finished MEDS dataset for temporal leakage and profiles it: the
+After a conversion, `OMOP_MEDS-postcheck` (also installed as `omop-meds-postcheck`) checks the finished MEDS dataset for temporal leakage and profiles it: the
 counterpart of the [pre-check](precheck.md), run on `data/` and `metadata/` rather than on the OMOP input.
 
 ```bash
-omop-meds-postcheck --meds-dir $MEDS_DIR [--json report.json] [--omop-dir $OMOP_DIR] [--strict]
+OMOP_MEDS-postcheck --meds-dir $MEDS_DIR [--json report.json] [--omop-dir $OMOP_DIR] [--strict] [--exact]
 ```
 
 It is read-only. It prints a one-line verdict per check, then the report as YAML; `--json` also writes the report as
@@ -12,10 +12,12 @@ JSON, and `--strict` exits with status 1 when a check fails (for a pipeline step
 
 ## What it checks
 
-The conversion's tests check these rules on small inputs. The post-check checks them on a real build, from the
-events alone:
+Each rule is one function in `OMOP_MEDS.postcheck` (`context_counts`, `guarded_inside_stay`, `death_cause_counts`,
+...). The conversion's tests call these functions on the output of small inputs; the post-check calls them on every
+shard of a real build and adds the counts up. So a rule is defined once, and a change to it is tested where it is
+used. Other rules, e.g. the year of the source's release, are checks of the post-check only.
 
-| Check                    | Fails (or warns) when                                                                                                                                    | From the tests                                                                                 |
+| Check                    | Fails (or warns) when                                                                                                                                    | Also checked by                                                                                |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | `sorted`                 | a shard is not sorted by subject, then time (untimed events first)                                                                                       | MEDS layout                                                                                    |
 | `splits`                 | a subject is in more than one split or shard, or its split is not the one in `subject_splits.parquet`                                                    | MEDS layout                                                                                    |
@@ -58,12 +60,27 @@ Next to the checks, the report profiles the dataset:
 - codes whose values come in more than one unit (see [Units](../getting-started/output.md#units-one-code-values-in-more-than-one-unit));
 - per table, the record types and their shares.
 
-## Privacy
+## Privacy: shareable and exact reports
 
-The report holds aggregates only: counts, shares, means, years, and table, column and code names. Counts from 1 to 10
-are shown as `"<11"` (`--min-cell` sets the threshold), and the most frequent codes are listed only with at least that
-many events. It never holds a subject ID, an exact time, a `text_value` or a path. Codes built from source values
-(`<column>_source_value//<text>`) are codes and may be listed: use `--top-codes 0` where those can hold free text.
+Both reports hold aggregates only: counts, shares, means, years, and table, column and code names. Neither holds a
+subject ID, an exact time, a `text_value` or a path. Its first line says which one it is.
+
+**Shareable (the default).** Meant to be shown outside the data's environment, e.g. in an issue or to a colleague:
+
+- counts from 1 to 10 are shown as `"<11"` (`--min-cell` sets the threshold);
+- a share is shown as `"<11 rows"` or `"all but <11 rows"` when its rows, or the rest, are that few, or as
+    `"<11 rows"` when the whole is, so that a share cannot give a suppressed count back;
+- a table's years, and the years listed, only count years with at least 11 events: one stray event's year is not shown;
+- the text of a source value in a code, record type or condition status (`<column>_source_value//<text>`) is replaced by
+    `<text>`;
+- only codes built from a concept (described in `codes.parquet`) are listed by name;
+- units are counted per code, but not named: a unit falls back to the export's `unit_source_value`.
+
+Whether aggregates of a dataset may be shared at all, and with which services, is for its data use agreement to say.
+
+**Exact (`--exact`).** For reading where the data is: exact counts and shares, every code, source-value text, unit
+strings, the full span of years, and the minimum and maximum `numeric_value` per table. Do not share it or paste it into
+outside services.
 
 ## Large datasets and clusters
 
@@ -81,13 +98,13 @@ checksum of the subject IDs (to find a subject in two shards) instead of the IDs
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
 export POLARS_MAX_THREADS=4
-omop-meds-postcheck run --meds-dir $MEDS_DIR --part ${SLURM_ARRAY_TASK_ID}/16 \
+OMOP_MEDS-postcheck run --meds-dir $MEDS_DIR --part ${SLURM_ARRAY_TASK_ID}/16 \
     --partial-out $WORK/postcheck/part_${SLURM_ARRAY_TASK_ID}.json
 ```
 
 ```bash
 # After the array: one report.
-omop-meds-postcheck merge --meds-dir $MEDS_DIR --json postcheck.json $WORK/postcheck/part_*.json
+OMOP_MEDS-postcheck merge --meds-dir $MEDS_DIR --json postcheck.json $WORK/postcheck/part_*.json
 ```
 
 `merge` refuses partials that share a shard, and warns when they miss some.
