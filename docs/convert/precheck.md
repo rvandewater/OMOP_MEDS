@@ -7,6 +7,8 @@ settings ([#63](https://github.com/rvandewater/OMOP_MEDS/issues/63)):
 omop-meds-precheck --input-dir $OMOP_DIR --output-dir $MEDS_DIR [--omop-version 5.4] [--json report.json]
 ```
 
+After the conversion, the [post-check](postcheck.md) checks the finished dataset for leakage.
+
 It is read-only (nothing is written into `$OMOP_DIR`), and its report holds only counts, shares, table and column
 names and the names of type concepts: never a value from a data table, nor a path (in the JSON). It reports
 

@@ -1,0 +1,1280 @@
+"""`omop-meds-postcheck`: check a MEDS dataset built by OMOP_MEDS for temporal leakage, and profile it.
+
+The counterpart of `omop-meds-precheck`, run on the finished `data/` and `metadata/` of a build. It checks, from the
+events alone, the timing rules the conversion promises (the ones its tests check on small data): a visit never ends
+before it starts, context is never timed before its anchor, billed rows are not dated inside their stay when
+`billing_leak_guard` was on, nothing but demographics is untimed, splits do not share subjects, shards are sorted.
+It also reports where events come from, what values and units they carry, and which columns are empty.
+
+It reads one shard at a time with lazy Polars queries, so memory follows the largest shard, not the dataset. On a
+cluster, each array task checks some shards and writes its partial counts (`--part i/n --partial-out`), and
+`omop-meds-postcheck merge` combines them; the result is the same as one run over every shard.
+
+The report holds aggregates only: counts (1 to 10 shown as `"<11"`), shares, years, table, column and code names.
+Never a subject ID, an exact time or a text value. Partial files hold counts too, and a checksum of the subject IDs
+per split instead of the IDs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from collections import defaultdict
+from collections.abc import Sequence
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+
+logger = logging.getLogger(__name__)
+
+PARTIAL_FORMAT = 1
+#: Codes whose events carry no time: the static demographics (`person`).
+STATIC_PREFIXES = ("GENDER", "RACE", "ETHNICITY")
+VISIT_TABLES = ("visit_occurrence", "visit_detail")
+#: Context events and the end of their visit (or segment) they must be timed at: (code prefix, visit table, side).
+CONTEXT = {
+    "ADMITTED_FROM": ("visit_occurrence", "start"),
+    "DISCHARGED_TO": ("visit_occurrence", "end"),
+    "VISIT_DETAIL_ADMITTED_FROM": ("visit_detail", "start"),
+    "VISIT_DETAIL_DISCHARGED_TO": ("visit_detail", "end"),
+}
+VISIT_ID = {
+    "visit_occurrence": "visit_occurrence_id",
+    "visit_detail": "visit_detail_id",
+}
+#: Where an event with a visit ID lies relative to that visit.
+TIMING_CLASSES = (
+    "before_start",
+    "during",
+    "at_end",
+    "after_end",
+    "after_end_1d",
+    "no_visit_end",
+)
+#: Era tables whose events carry a count (`dose_era` carries its constant dose).
+ERA_TABLES = ("condition_era", "drug_era")
+#: Event-per-subject buckets: [2**k, 2**(k+1)).
+SEP = "\t"
+
+
+def _key(*parts: Any) -> str:
+    return SEP.join("" if p is None else str(p) for p in parts)
+
+
+def _unkey(key: str) -> list[str | None]:
+    return [p or None for p in key.split(SEP)]
+
+
+class Partial:
+    """Counts of one or more shards that add up across shards: `counts[section][key]`, plus minima and maxima."""
+
+    def __init__(self) -> None:
+        self.counts: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(int))
+        self.mins: dict[str, float] = {}
+        self.maxs: dict[str, float] = {}
+        self.shards: list[str] = []
+
+    def add(self, section: str, key: str, value: float) -> None:
+        if value:
+            self.counts[section][key] += value
+
+    def add_rows(self, section: str, df: pl.DataFrame, value: str = "n") -> None:
+        """Add `df`'s `value` column under the key of its other columns."""
+        keys = [c for c in df.columns if c != value]
+        for row in df.iter_rows(named=True):
+            self.add(section, _key(*(row[k] for k in keys)), row[value])
+
+    def extreme(self, key: str, lo: float | None, hi: float | None) -> None:
+        if lo is not None:
+            self.mins[key] = min(lo, self.mins.get(key, lo))
+        if hi is not None:
+            self.maxs[key] = max(hi, self.maxs.get(key, hi))
+
+    def merge(self, other: Partial) -> Partial:
+        for section, counts in other.counts.items():
+            for k, v in counts.items():
+                self.counts[section][k] += v
+        for k, v in other.mins.items():
+            self.extreme(k, v, None)
+        for k, v in other.maxs.items():
+            self.extreme(k, None, v)
+        self.shards += other.shards
+        return self
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "format": PARTIAL_FORMAT,
+            "shards": self.shards,
+            "counts": {s: dict(c) for s, c in self.counts.items()},
+            "mins": self.mins,
+            "maxs": self.maxs,
+        }
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> Partial:
+        if data.get("format") != PARTIAL_FORMAT:
+            raise ValueError(f"not a postcheck partial of format {PARTIAL_FORMAT}")
+        p = cls()
+        p.shards = list(data["shards"])
+        for s, c in data["counts"].items():
+            p.counts[s].update(c)
+        p.mins, p.maxs = dict(data["mins"]), dict(data["maxs"])
+        return p
+
+
+def shard_files(meds_dir: Path) -> list[Path]:
+    """The data shards, `data/<split>/<shard>.parquet`, in a stable order."""
+    return sorted((meds_dir / "data").rglob("*.parquet"))
+
+
+def _col(schema: pl.Schema, name: str, dtype: pl.DataType = pl.String) -> pl.Expr:
+    return pl.col(name) if name in schema else pl.lit(None, dtype).alias(name)
+
+
+def _suffix() -> pl.Expr:
+    return pl.col("code").str.extract(r"//(start|end)$").fill_null("-").alias("suffix")
+
+
+def _prefix() -> pl.Expr:
+    return pl.col("code").str.split("//").list.first().alias("prefix")
+
+
+def _intervals(lf: pl.LazyFrame, table: str) -> pl.LazyFrame:
+    """Each visit's (or segment's) start and end, from its //start and //end events."""
+    vid = VISIT_ID[table]
+    side = pl.col("code").str.extract(r"//(start|end)$")
+    return (
+        lf.filter((pl.col("table_name") == table) & side.is_not_null())
+        .group_by("subject_id", vid)
+        .agg(
+            start=pl.col("time").filter(side == "start").min(),
+            end=pl.col("time").filter(side == "end").max(),
+        )
+        .filter(pl.col(vid).is_not_null())
+    )
+
+
+def _collect(lf: pl.LazyFrame) -> pl.DataFrame:
+    return lf.collect(engine="streaming")
+
+
+def check_shard(fp: Path, meds_dir: Path, splits: pl.LazyFrame | None) -> Partial:
+    """The partial counts of one shard. Every check is within a subject, and a subject is in one shard."""
+    p = Partial()
+    rel = fp.relative_to(meds_dir / "data")
+    split = rel.parts[0] if len(rel.parts) > 1 else ""
+    p.shards.append(str(rel))
+    lf = pl.scan_parquet(fp)
+    schema = lf.collect_schema()
+    if "table_name" not in schema:
+        lf = lf.with_columns(pl.lit(None, pl.String).alias("table_name"))
+        schema = lf.collect_schema()
+    lf = lf.with_columns(pl.col("table_name").fill_null("<none>"))
+    timed = pl.col("time").is_not_null()
+
+    # --- Profile: events, subjects, columns filled, times, values per table.
+    extension = [
+        c
+        for c in schema
+        if c not in ("subject_id", "time", "code", "numeric_value", "table_name")
+    ]
+    day_time = pl.col("time") - pl.col("time").dt.truncate("1d")
+    tables = _collect(
+        lf.group_by("table_name").agg(
+            n=pl.len(),
+            subjects=pl.col("subject_id").n_unique(),
+            untimed=pl.col("time").is_null().sum(),
+            midnight=(day_time == timedelta(0)).sum(),
+            end_of_day=(day_time == timedelta(hours=23, minutes=59, seconds=59)).sum(),
+            numeric=pl.col("numeric_value").is_not_null().sum(),
+            num_sum=pl.col("numeric_value").cast(pl.Float64).sum(),
+            num_sumsq=(pl.col("numeric_value").cast(pl.Float64) ** 2).sum(),
+            num_min=pl.col("numeric_value").min(),
+            num_max=pl.col("numeric_value").max(),
+            min_year=pl.col("time").dt.year().min(),
+            max_year=pl.col("time").dt.year().max(),
+            **{f"filled:{c}": pl.col(c).is_not_null().sum() for c in extension},
+        )
+    )
+    for row in tables.iter_rows(named=True):
+        t = row["table_name"]
+        for k, v in row.items():
+            if k in ("table_name", "num_min", "num_max", "min_year", "max_year"):
+                continue
+            p.add("tables", _key(t, k), v or 0)
+        p.extreme(_key("numeric", t), row["num_min"], row["num_max"])
+        p.extreme(_key("year", t), row["min_year"], row["max_year"])
+    p.add_rows(
+        "years",
+        _collect(
+            lf.filter(timed)
+            .group_by("table_name", year=pl.col("time").dt.year())
+            .agg(n=pl.len())
+        ),
+    )
+    p.add_rows(
+        "midnights",
+        _collect(
+            lf.filter(timed)
+            .group_by("table_name", _suffix())
+            .agg(
+                n=pl.len(),
+            )
+        ),
+    )
+    p.add_rows(
+        "midnights_at_00",
+        _collect(
+            lf.filter(timed & (day_time == timedelta(0)))
+            .group_by("table_name", _suffix())
+            .agg(n=pl.len())
+        ),
+    )
+    p.add_rows("codes", _collect(lf.group_by("table_name", "code").agg(n=pl.len())))
+    p.add_rows(
+        "units",
+        _collect(
+            lf.filter(pl.col("numeric_value").is_not_null())
+            .group_by("code", _col(schema, "unit"))
+            .agg(n=pl.len())
+        ),
+    )
+    p.add_rows(
+        "record_types",
+        _collect(
+            lf.group_by("table_name", _col(schema, "record_type")).agg(n=pl.len())
+        ),
+    )
+    per_subject = _collect(
+        lf.group_by("subject_id")
+        .agg(n=pl.len())
+        .group_by(bucket=pl.col("n").log(2).floor().cast(pl.Int64))
+        .agg(n=pl.len())
+    )
+    p.add_rows("events_per_subject", per_subject)
+    p.add("splits", _key(split, "events"), tables["n"].sum())
+
+    # --- MEDS layout: sorted by subject and time (untimed first), every subject in its split.
+    order = _collect(
+        lf.select("subject_id", "time")
+        .with_columns(
+            prev_subject=pl.col("subject_id").shift(1),
+            prev_time=pl.col("time").shift(1),
+        )
+        .select(
+            subject_decreases=(pl.col("subject_id") < pl.col("prev_subject")).sum(),
+            time_decreases=(
+                (pl.col("subject_id") == pl.col("prev_subject"))
+                & (
+                    (pl.col("time") < pl.col("prev_time"))
+                    | (pl.col("time").is_null() & pl.col("prev_time").is_not_null())
+                )
+            ).sum(),
+        )
+    ).row(0, named=True)
+    for k, v in order.items():
+        p.add("order", k, v)
+    subjects = lf.select("subject_id").unique()
+    p.add("splits", _key(split, "subjects"), _collect(subjects.select(pl.len())).item())
+    p.add(
+        "splits",
+        _key(split, "subject_checksum"),
+        _collect(
+            subjects.select(pl.col("subject_id").hash(7).cast(pl.UInt64).sum() % 2**61)
+        ).item(),
+    )
+    if splits is not None:
+        joined = _collect(
+            subjects.join(splits, on="subject_id", how="left").select(
+                missing=pl.col("split").is_null().sum(),
+                other_split=(
+                    pl.col("split").is_not_null() & (pl.col("split") != split)
+                ).sum(),
+            )
+        ).row(0, named=True)
+        for k, v in joined.items():
+            p.add("split_membership", k, v)
+
+    # --- Untimed events other than the static demographics.
+    p.add_rows(
+        "untimed",
+        _collect(
+            lf.filter(pl.col("time").is_null())
+            .group_by("table_name", _prefix())
+            .agg(n=pl.len())
+        ),
+    )
+
+    # --- Visits and segments: ends before starts; context at its anchor.
+    intervals = {
+        t: _intervals(lf, t).collect() for t in VISIT_TABLES if VISIT_ID[t] in schema
+    }
+    for t, iv in intervals.items():
+        p.add("intervals", _key(t, "n"), iv.height)
+        p.add("intervals", _key(t, "no_end"), iv["end"].is_null().sum())
+        p.add("intervals", _key(t, "end_before_start"), (iv["end"] < iv["start"]).sum())
+    for prefix, (t, side) in CONTEXT.items():
+        if t not in intervals:
+            continue
+        vid = VISIT_ID[t]
+        ctx = _collect(
+            lf.filter(pl.col("code").str.starts_with(prefix + "//"))
+            .select("subject_id", vid, "time")
+            .join(intervals[t].lazy(), on=["subject_id", vid], how="left")
+            .select(
+                n=pl.len(),
+                before=(pl.col("time") < pl.col(side)).sum(),
+                after=(pl.col("time") > pl.col(side)).sum(),
+                unanchored=pl.col(side).is_null().sum(),
+            )
+        ).row(0, named=True)
+        for k, v in ctx.items():
+            p.add("context", _key(prefix, k), v)
+
+    # --- Events linked to a visit: where they lie relative to it, per table and record type.
+    if "visit_occurrence" in intervals:
+        iv = intervals["visit_occurrence"].lazy()
+        linked = (
+            lf.filter(
+                pl.col("visit_occurrence_id").is_not_null()
+                & timed
+                & ~pl.col("table_name").is_in(list(VISIT_TABLES))
+                & ~pl.col("code").str.starts_with("ADMITTED_FROM//")
+                & ~pl.col("code").str.starts_with("DISCHARGED_TO//")
+            )
+            .select(
+                "subject_id",
+                "visit_occurrence_id",
+                "time",
+                "table_name",
+                _col(schema, "record_type"),
+                _col(schema, "condition_status"),
+            )
+            .join(iv, on=["subject_id", "visit_occurrence_id"], how="left")
+            .with_columns(
+                timing=pl.when(pl.col("end").is_null())
+                .then(pl.lit("no_visit_end"))
+                .when(pl.col("time") < pl.col("start"))
+                .then(pl.lit("before_start"))
+                .when(pl.col("time") < pl.col("end"))
+                .then(pl.lit("during"))
+                .when(pl.col("time") == pl.col("end"))
+                .then(pl.lit("at_end"))
+                .when(pl.col("time") <= pl.col("end") + timedelta(days=1))
+                .then(pl.lit("after_end"))
+                .otherwise(pl.lit("after_end_1d"))
+            )
+            .group_by("table_name", "record_type", "condition_status", "timing")
+            .agg(n=pl.len())
+        )
+        p.add_rows("visit_timing", _collect(linked))
+        if "preceding_visit_occurrence_id" in schema:
+            prev = (
+                lf.filter(
+                    (pl.col("table_name") == "visit_occurrence")
+                    & pl.col("preceding_visit_occurrence_id").is_not_null()
+                    & pl.col("code").str.ends_with("//start")
+                )
+                .select(
+                    "subject_id", "visit_occurrence_id", "preceding_visit_occurrence_id"
+                )
+                .unique()
+                .join(iv, on=["subject_id", "visit_occurrence_id"])
+                .join(
+                    iv.select(
+                        "subject_id",
+                        pl.col("visit_occurrence_id").alias(
+                            "preceding_visit_occurrence_id"
+                        ),
+                        pl.col("start").alias("prev_start"),
+                        pl.col("end").alias("prev_end"),
+                    ),
+                    on=["subject_id", "preceding_visit_occurrence_id"],
+                    how="left",
+                )
+                .select(
+                    n=pl.len(),
+                    missing=pl.col("prev_start").is_null().sum(),
+                    starts_later=(pl.col("prev_start") > pl.col("start")).sum(),
+                    same_start=(pl.col("prev_start") == pl.col("start")).sum(),
+                    ends_after_start=(pl.col("prev_end") > pl.col("start")).sum(),
+                )
+            )
+            for k, v in _collect(prev).row(0, named=True).items():
+                p.add("preceding_visit", k, v)
+
+    # --- Birth and death: events before birth, after death; the cause at the death.
+    anchors = _collect(
+        lf.filter(pl.col("code").is_in(["MEDS_BIRTH", "MEDS_DEATH"]) & timed)
+        .group_by("subject_id")
+        .agg(
+            birth=pl.col("time").filter(pl.col("code") == "MEDS_BIRTH").min(),
+            death=pl.col("time").filter(pl.col("code") == "MEDS_DEATH").min(),
+        )
+    ).lazy()
+    life = (
+        lf.filter(timed & ~pl.col("code").is_in(["MEDS_BIRTH", "MEDS_DEATH"]))
+        .select("subject_id", "time", "table_name", "code")
+        .join(anchors, on="subject_id", how="left")
+    )
+    p.add_rows(
+        "life",
+        _collect(
+            life.group_by("table_name")
+            .agg(
+                before_birth=(pl.col("time") < pl.col("birth")).sum(),
+                after_death=(pl.col("time") > pl.col("death")).sum(),
+                after_death_30d=(
+                    pl.col("time") > pl.col("death") + timedelta(days=30)
+                ).sum(),
+            )
+            .unpivot(index="table_name", variable_name="what", value_name="n")
+        ),
+    )
+    cause = _collect(
+        life.filter(pl.col("code").str.starts_with("DEATH_CAUSE//")).select(
+            n=pl.len(),
+            before=(pl.col("time") < pl.col("death")).sum(),
+            after=(pl.col("time") > pl.col("death")).sum(),
+            no_death=pl.col("death").is_null().sum(),
+        )
+    ).row(0, named=True)
+    for k, v in cause.items():
+        p.add("death_cause", k, v)
+
+    # --- Observation periods: events outside the first start to the last end of a subject's periods.
+    periods = (
+        lf.filter((pl.col("table_name") == "observation_period") & timed)
+        .group_by("subject_id")
+        .agg(
+            first=pl.col("time").filter(pl.col("code").str.ends_with("//start")).min(),
+            last=pl.col("time").filter(pl.col("code").str.ends_with("//end")).max(),
+        )
+    )
+    p.add_rows(
+        "observation_periods",
+        _collect(
+            lf.filter(timed & (pl.col("table_name") != "observation_period"))
+            .select("subject_id", "time", "table_name")
+            .join(periods, on="subject_id", how="left")
+            .group_by("table_name")
+            .agg(
+                no_period=pl.col("first").is_null().sum(),
+                before_first=(pl.col("time") < pl.col("first")).sum(),
+                after_last=(pl.col("time") > pl.col("last")).sum(),
+            )
+            .unpivot(index="table_name", variable_name="what", value_name="n")
+        ),
+    )
+
+    # --- NLP terms at their note's time.
+    if "link_id" in schema:
+        notes = (
+            lf.filter(pl.col("table_name") == "note")
+            .group_by("subject_id", "link_id")
+            .agg(note_time=pl.col("time").max())
+        )
+        nlp = _collect(
+            lf.filter(pl.col("table_name") == "note_nlp")
+            .select("subject_id", "link_id", "time")
+            .join(notes, on=["subject_id", "link_id"], how="left")
+            .select(
+                n=pl.len(),
+                no_note=pl.col("note_time").is_null().sum(),
+                before_note=(pl.col("time") < pl.col("note_time")).sum(),
+                after_note=(pl.col("time") > pl.col("note_time")).sum(),
+            )
+        ).row(0, named=True)
+        for k, v in nlp.items():
+            p.add("note_nlp", k, v)
+
+    # --- Eras: a start event that carries the era's count.
+    p.add_rows(
+        "eras",
+        _collect(
+            # By table: builds before 0.7 code eras without the CONDITION_ERA// and DRUG_ERA// prefixes.
+            lf.filter(pl.col("table_name").is_in(list(ERA_TABLES)))
+            .group_by(pl.col("table_name").alias("prefix"), _suffix())
+            .agg(
+                events=pl.len(), with_count=pl.col("numeric_value").is_not_null().sum()
+            )
+            .unpivot(index=["prefix", "suffix"], variable_name="what", value_name="n")
+        ),
+    )
+    return p
+
+
+def _read_splits(meds_dir: Path) -> pl.LazyFrame | None:
+    fp = meds_dir / "metadata" / "subject_splits.parquet"
+    if not fp.is_file():
+        return None
+    return pl.scan_parquet(fp).select("subject_id", "split")
+
+
+def check_shards(meds_dir: Path, files: Sequence[Path]) -> Partial:
+    """The merged partial counts of `files`."""
+    splits = _read_splits(meds_dir)
+    total = Partial()
+    for i, fp in enumerate(files, 1):
+        logger.info(f"postcheck: shard {i}/{len(files)}: {fp.relative_to(meds_dir)}")
+        total.merge(check_shard(fp, meds_dir, splits))
+    return total
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# The report: the checks and the profile, from merged counts and metadata/.
+
+
+def suppress(n: float, min_cell: int) -> int | str:
+    n = int(n)
+    return f"<{min_cell}" if 0 < n < min_cell else n
+
+
+def _share(a: float, b: float) -> float | None:
+    return round(a / b, 4) if b else None
+
+
+def _type_concept_names(omop_dir: Path | None, ids: set[int]) -> dict[str, int]:
+    """`vocabulary_id//concept_code` -> concept_id of `ids`, from the OMOP concept table, if given."""
+    if omop_dir is None or not ids:
+        return {}
+    candidates = [*omop_dir.glob("concept.*"), *omop_dir.glob("concept/*")]
+    files = [
+        f
+        for f in candidates
+        if f.suffix in (".parquet", ".csv") or f.name.endswith(".csv.gz")
+    ]
+    if not files:
+        logger.warning(
+            "postcheck: no concept table in --omop-dir; record types are matched by concept_id// only"
+        )
+        return {}
+    if files[0].suffix == ".parquet" or files[0].is_dir():
+        lf = pl.scan_parquet([f for f in files if f.suffix == ".parquet"])
+    else:
+        lf = pl.scan_csv(files[0], infer_schema=False)
+    names = {c.lower(): c for c in lf.collect_schema().names()}
+    df = _collect(
+        lf.select(
+            pl.col(names["concept_id"]).cast(pl.Int64).alias("concept_id"),
+            pl.col(names["vocabulary_id"]).cast(pl.String).alias("vocabulary_id"),
+            pl.col(names["concept_code"]).cast(pl.String).alias("concept_code"),
+        ).filter(pl.col("concept_id").is_in(list(ids)))
+    )
+    return {f"{v}//{c}": i for i, v, c in df.iter_rows()}
+
+
+def _guarded(value: str | None, ids: set[int], names: dict[str, int]) -> bool:
+    if value is None:
+        return False
+    if value.startswith("concept_id//"):
+        tail = value.removeprefix("concept_id//")
+        return tail.isdigit() and int(tail) in ids
+    return names.get(value) in ids
+
+
+def _check(
+    cid: str, title: str, status: str, explanation: str, **detail: Any
+) -> dict[str, Any]:
+    return {
+        "id": cid,
+        "title": title,
+        "status": status,
+        "explanation": explanation,
+        **detail,
+    }
+
+
+def report(
+    p: Partial,
+    meds_dir: Path,
+    omop_dir: Path | None = None,
+    min_cell: int = 11,
+    top_codes: int = 20,
+) -> dict[str, Any]:
+    """The checks (`pass`, `warn`, `fail`, `info`, `skipped`) and the profile, from the merged counts."""
+    c = p.counts
+    dataset_fp = meds_dir / "metadata" / "dataset.json"
+    dataset = json.loads(dataset_fp.read_text()) if dataset_fp.is_file() else {}
+    settings = dataset.get("omop_meds", {})
+    S = lambda n: suppress(n, min_cell)  # noqa: E731
+    checks: list[dict[str, Any]] = []
+
+    table_rows: dict[str, dict[str, float]] = defaultdict(dict)
+    for k, v in c["tables"].items():
+        t, what = _unkey(k)
+        table_rows[t][what] = v
+    n_events = sum(r.get("n", 0) for r in table_rows.values())
+
+    # Layout.
+    order = c["order"]
+    bad_order = order.get("subject_decreases", 0) + order.get("time_decreases", 0)
+    checks.append(
+        _check(
+            "sorted",
+            "Shards are sorted by subject and time",
+            "fail" if bad_order else "pass",
+            "MEDS shards are sorted by subject_id, then time (untimed events first). Tools that read events in order "
+            "would otherwise see later events first.",
+            out_of_order=S(bad_order),
+        )
+    )
+    split_rows: dict[str, dict[str, float]] = defaultdict(dict)
+    for k, v in c["splits"].items():
+        s, what = _unkey(k)
+        split_rows[s or ""][what] = v
+    splits_fp = meds_dir / "metadata" / "subject_splits.parquet"
+    membership = c.get("split_membership", {})
+    status, detail = "skipped", {}
+    if splits_fp.is_file():
+        sp = pl.read_parquet(splits_fp, columns=["subject_id", "split"])
+        dup = sp.height - sp["subject_id"].n_unique()
+        expected = dict(
+            sp.group_by("split")
+            .agg(
+                subjects=pl.len(),
+                checksum=pl.col("subject_id").hash(7).cast(pl.UInt64).sum() % 2**61,
+            )
+            .select("split", pl.struct("subjects", "checksum"))
+            .iter_rows()
+        )
+        # A subject in two shards of one split, or one in the data but not the splits, changes the checksum.
+        mismatched = (
+            sorted(
+                s
+                for s, row in split_rows.items()
+                if s in expected
+                and (
+                    int(row.get("subjects", 0)) != expected[s]["subjects"]
+                    or int(row.get("subject_checksum", 0)) % 2**61
+                    != expected[s]["checksum"]
+                )
+            )
+            if not p.shards or len(p.shards) == len(shard_files(meds_dir))
+            else []
+        )
+        bad = (
+            dup
+            + membership.get("missing", 0)
+            + membership.get("other_split", 0)
+            + len(mismatched)
+        )
+        status = "fail" if bad else "pass"
+        detail = {
+            "subjects_in_more_than_one_split": S(dup),
+            "subjects_not_in_subject_splits": S(membership.get("missing", 0)),
+            "subjects_in_another_splits_shard": S(membership.get("other_split", 0)),
+            "splits_whose_subjects_differ_from_subject_splits": mismatched,
+        }
+    checks.append(
+        _check(
+            "splits",
+            "No subject is in more than one split",
+            status,
+            "A subject in two splits (or two shards) leaks its events between training and evaluation.",
+            **detail,
+        )
+    )
+
+    # Untimed events.
+    untimed = {
+        tuple(_unkey(k)): v
+        for k, v in c["untimed"].items()
+        if _unkey(k)[1] not in STATIC_PREFIXES
+    }
+    checks.append(
+        _check(
+            "untimed",
+            "Only the static demographics are untimed",
+            "fail" if untimed else "pass",
+            "An untimed (static) event is visible at every prediction time; anything but gender, race and "
+            "ethnicity known only later would leak.",
+            untimed_by_table_and_prefix={
+                _key(*k).replace(SEP, " / "): S(v) for k, v in untimed.items()
+            },
+        )
+    )
+
+    # Visits.
+    iv: dict[str, dict[str, float]] = defaultdict(dict)
+    for k, v in c["intervals"].items():
+        t, what = _unkey(k)
+        iv[t][what] = v
+    bad = {t: r.get("end_before_start", 0) for t, r in iv.items()}
+    checks.append(
+        _check(
+            "visit_end_before_start",
+            "No visit or segment ends before it starts",
+            "fail" if any(bad.values()) else ("pass" if iv else "skipped"),
+            "A //end before its //start reveals the stay's length (and discharge) at admission.",
+            **{
+                t: {
+                    "intervals": S(r.get("n", 0)),
+                    "end_before_start": S(r.get("end_before_start", 0)),
+                    "without_end": S(r.get("no_end", 0)),
+                }
+                for t, r in iv.items()
+            },
+        )
+    )
+    ctx: dict[str, dict[str, float]] = defaultdict(dict)
+    for k, v in c["context"].items():
+        prefix, what = _unkey(k)
+        ctx[prefix][what] = v
+    early = sum(r.get("before", 0) for r in ctx.values())
+    off = sum(r.get("after", 0) for r in ctx.values())
+    checks.append(
+        _check(
+            "context_at_anchor",
+            "Admission sources at the start, discharge destinations at the end",
+            "fail" if early else ("warn" if off else ("pass" if ctx else "skipped")),
+            "ADMITTED_FROM must not precede its visit's start, DISCHARGED_TO must not precede its end (where it "
+            "is known); earlier, they leak the visit's outcome.",
+            **{
+                prefix: {
+                    "events": S(r.get("n", 0)),
+                    "before_anchor": S(r.get("before", 0)),
+                    "after_anchor": S(r.get("after", 0)),
+                    "visit_not_found": S(r.get("unanchored", 0)),
+                }
+                for prefix, r in ctx.items()
+            },
+        )
+    )
+
+    # Billing guard: rows of the guard's types inside their stay.
+    timing: dict[tuple, dict[str, float]] = defaultdict(
+        lambda: dict.fromkeys(TIMING_CLASSES, 0)
+    )
+    for k, v in c["visit_timing"].items():
+        t, rtype, status_, cls = _unkey(k)
+        timing[(t, rtype, status_)][cls] += v
+    rules = settings.get("known_at_visit_end") or {}
+    ids = {int(i) for i in rules.get("type_concept_id", [])}
+    status_ids = {int(i) for i in rules.get("condition_status_concept_id", [])}
+    names = _type_concept_names(omop_dir, ids | status_ids)
+    early_guarded: dict[str, dict[str, Any]] = {}
+    for (t, rtype, cstatus), cls in timing.items():
+        if _guarded(rtype, ids, names) or (
+            t == "condition_occurrence" and _guarded(cstatus, status_ids, names)
+        ):
+            inside = cls["before_start"] + cls["during"]
+            if inside:
+                label = f"{t} / {rtype}" + (f" / {cstatus}" if cstatus else "")
+                early_guarded[label] = {
+                    "inside_stay": S(inside),
+                    "share": _share(inside, sum(cls.values())),
+                }
+    guard_on = settings.get("billing_leak_guard")
+    resolvable = bool(names) or any(
+        r and r.startswith("concept_id//") for (_, r, _) in timing
+    )
+    checks.append(
+        _check(
+            "billing_guard",
+            "Rows known only at their visit's end are not dated inside the stay",
+            (
+                "skipped"
+                if not guard_on
+                else (
+                    "fail"
+                    if early_guarded
+                    else ("pass" if resolvable or not ids else "skipped")
+                )
+            ),
+            "With billing_leak_guard on, billing and claim records and discharge diagnoses are moved to their "
+            "visit's end. Skipped when the guard was off (see record_type_timing) or when record types cannot be "
+            "matched to the guard's concept ids (pass --omop-dir for the concept table).",
+            billing_leak_guard=guard_on,
+            guarded_rows_inside_their_stay=early_guarded,
+        )
+    )
+
+    # Context and NLP: at their anchors.
+    dc = c["death_cause"]
+    checks.append(
+        _check(
+            "death_cause_at_death",
+            "Causes of death at the death",
+            "fail"
+            if dc.get("before")
+            else (
+                "warn"
+                if dc.get("after") or dc.get("no_death")
+                else ("pass" if dc.get("n") else "skipped")
+            ),
+            "A cause of death before MEDS_DEATH announces the death.",
+            events=S(dc.get("n", 0)),
+            before_death=S(dc.get("before", 0)),
+            after_death=S(dc.get("after", 0)),
+            without_death=S(dc.get("no_death", 0)),
+        )
+    )
+    nlp = c.get("note_nlp", {})
+    checks.append(
+        _check(
+            "note_nlp_at_note",
+            "NLP terms at their note's time",
+            "fail"
+            if nlp.get("before_note")
+            else (
+                "warn"
+                if nlp.get("after_note") or nlp.get("no_note")
+                else ("pass" if nlp.get("n") else "skipped")
+            ),
+            "A term extracted from a note must not be known before the note.",
+            events=S(nlp.get("n", 0)),
+            before_note=S(nlp.get("before_note", 0)),
+            after_note=S(nlp.get("after_note", 0)),
+            note_not_found=S(nlp.get("no_note", 0)),
+        )
+    )
+
+    # Eras.
+    eras: dict[str, dict[str, float]] = defaultdict(dict)
+    for k, v in c["eras"].items():
+        prefix, suffix, what = _unkey(k)
+        eras[f"{prefix}//{suffix}"][what] = v
+    counted_starts = {
+        k: r.get("with_count", 0) for k, r in eras.items() if k.endswith("//start")
+    }
+    checks.append(
+        _check(
+            "era_values",
+            "Era starts do not carry what is known only at the era's end",
+            "warn" if any(counted_starts.values()) else ("pass" if eras else "skipped"),
+            "An era's occurrence or exposure count (numeric_value) is known only when the era ends, and an era is "
+            "known to have ended only after its persistence window (30 days in the OHDSI build) has passed without "
+            "a new occurrence. Exclude era events, or their values, from features at times inside the era.",
+            **{
+                k: {
+                    "events": S(r.get("events", 0)),
+                    "with_count": S(r.get("with_count", 0)),
+                }
+                for k, r in eras.items()
+            },
+        )
+    )
+
+    # Birth, death, observation periods, release date.
+    life: dict[str, dict[str, float]] = defaultdict(dict)
+    for k, v in c["life"].items():
+        t, what = _unkey(k)
+        life[t][what] = v
+    before_birth = sum(r.get("before_birth", 0) for r in life.values())
+    after_death = sum(r.get("after_death_30d", 0) for r in life.values())
+    checks.append(
+        _check(
+            "life",
+            "Events between birth and death",
+            "warn" if before_birth or after_death else "pass",
+            "Events before birth are data errors; events more than 30 days after death (claims and billing can "
+            "trail it) reveal the death to a model that sees them, e.g. in a mortality task's history.",
+            **{
+                t: {k: S(v) for k, v in r.items()}
+                for t, r in life.items()
+                if any(r.values())
+            },
+        )
+    )
+    op: dict[str, dict[str, float]] = defaultdict(dict)
+    for k, v in c["observation_periods"].items():
+        t, what = _unkey(k)
+        op[t][what] = v
+    checks.append(
+        _check(
+            "observation_periods",
+            "Events inside the observation periods",
+            "info" if "observation_period" in table_rows else "skipped",
+            "Events outside every observation period of their subject (from the first period start to the last "
+            "end); a cohort built on observation periods misses or mistimes them.",
+            **{
+                t: {
+                    **{k: S(v) for k, v in r.items()},
+                    "share_outside": _share(
+                        r.get("before_first", 0) + r.get("after_last", 0),
+                        table_rows[t].get("n", 0),
+                    ),
+                }
+                for t, r in op.items()
+                if any(r.values())
+            },
+        )
+    )
+    release = settings.get("source_release_date") or settings.get("cdm_release_date")
+    late = {}
+    if release:
+        cut = datetime.fromisoformat(str(release)[:10]).year
+        for k, v in c["years"].items():
+            t, year = _unkey(k)
+            if year is not None and int(year) > cut:
+                late[t] = late.get(t, 0) + v
+    checks.append(
+        _check(
+            "after_release",
+            "No events after the source's release year",
+            "warn" if late else ("pass" if release else "skipped"),
+            "Events after the data cut-off are future-dated or shifted wrongly.",
+            release=release,
+            events_after_release_year={t: S(v) for t, v in late.items()},
+        )
+    )
+
+    # Timing of events with a visit, per table and record type: informative, the basis of the guard check.
+    rt_timing: dict[str, dict[str, Any]] = {}
+    for (t, rtype, _), cls in sorted(
+        timing.items(), key=lambda kv: -sum(kv[1].values())
+    ):
+        key = f"{t} / {rtype}"
+        acc = rt_timing.setdefault(key, dict.fromkeys(TIMING_CLASSES, 0))
+        for k, v in cls.items():
+            acc[k] += v
+    record_type_timing = {}
+    for key, cls in rt_timing.items():
+        n = sum(cls.values())
+        if n < min_cell:
+            continue
+        record_type_timing[key] = {
+            "events": n,
+            **{f"share_{k}": _share(v, n) for k, v in cls.items() if v},
+        }
+    prev = c.get("preceding_visit", {})
+    checks.append(
+        _check(
+            "preceding_visit",
+            "The previous visit never starts after the visit",
+            "fail"
+            if prev.get("starts_later")
+            else ("pass" if prev.get("n") else "skipped"),
+            "preceding_visit_occurrence_id is an ID, not a time window: the previous visit can still be running "
+            "(ends_after_start). Joining on it can reach events after the current admission.",
+            visits=S(prev.get("n", 0)),
+            previous_not_found=S(prev.get("missing", 0)),
+            previous_starts_later=S(prev.get("starts_later", 0)),
+            previous_same_start=S(prev.get("same_start", 0)),
+            previous_ends_after_start=S(prev.get("ends_after_start", 0)),
+            share_overlapping=_share(prev.get("ends_after_start", 0), prev.get("n", 0)),
+        )
+    )
+    checks.append(
+        _check(
+            "record_type_timing",
+            "Where events with a visit lie relative to it, per record type",
+            "info",
+            "Shares of each table's events (by record type) dated before the visit's start, during it, at its end, "
+            "after it (within a day) or more than a day after. Billing-like types dated 'during' would leak "
+            "discharge information into the stay; events far outside their visit show that visit IDs are not "
+            "time windows.",
+            by_table_and_record_type=record_type_timing,
+        )
+    )
+
+    # Codes covered by codes.parquet.
+    codes_in_data = {_unkey(k)[1] for k in c["codes"]}
+    codes_fp = meds_dir / "metadata" / "codes.parquet"
+    if codes_fp.is_file():
+        meta = pl.read_parquet(codes_fp, columns=["code", "description"])
+        missing = codes_in_data - set(meta["code"])
+        undescribed = codes_in_data & set(
+            meta.filter(pl.col("description").is_null())["code"]
+        )
+        checks.append(
+            _check(
+                "codes_metadata",
+                "Every code is in codes.parquet",
+                "warn" if missing else "pass",
+                "Codes missing from metadata/codes.parquet have no description or parents.",
+                codes=len(codes_in_data),
+                missing=len(missing),
+                without_description=len(undescribed),
+                share_without_description=_share(len(undescribed), len(codes_in_data)),
+            )
+        )
+
+    profile = _profile(c, table_rows, split_rows, p, n_events, min_cell, top_codes)
+    worst = max(
+        (
+            ("info", "skipped", "pass", "warn", "fail").index(x["status"])
+            for x in checks
+        ),
+        default=0,
+    )
+    return {
+        "dataset": {
+            k: dataset.get(k)
+            for k in (
+                "dataset_name",
+                "dataset_version",
+                "etl_name",
+                "etl_version",
+                "meds_version",
+            )
+        },
+        "settings": {
+            k: settings.get(k)
+            for k in (
+                "omop_version",
+                "midnight_is_unknown_time",
+                "billing_leak_guard",
+                "record_type",
+                "prefer_source",
+            )
+            if k in settings
+        },
+        "shards": len(p.shards),
+        "status": ("info", "skipped", "pass", "warn", "fail")[worst],
+        "checks": checks,
+        "profile": profile,
+    }
+
+
+def _profile(
+    c, table_rows, split_rows, p, n_events, min_cell, top_codes
+) -> dict[str, Any]:
+    S = lambda n: suppress(n, min_cell)  # noqa: E731
+    tables = {}
+    for t, r in sorted(table_rows.items(), key=lambda kv: -kv[1].get("n", 0)):
+        n = r.get("n", 0)
+        numeric = r.get("numeric", 0)
+        mean = r.get("num_sum", 0) / numeric if numeric else None
+        var = r.get("num_sumsq", 0) / numeric - mean**2 if numeric else None
+        lo, hi = p.mins.get(_key("year", t)), p.maxs.get(_key("year", t))
+        tables[t] = {
+            "events": S(n),
+            "share_of_events": _share(n, n_events),
+            "subjects_summed_over_shards": S(r.get("subjects", 0)),
+            "share_untimed": _share(r.get("untimed", 0), n),
+            "share_at_00:00:00": _share(r.get("midnight", 0), n),
+            "share_at_23:59:59": _share(r.get("end_of_day", 0), n),
+            "years": None if lo is None else f"{int(lo)}-{int(hi)}",
+            "numeric_value": {
+                "share_filled": _share(numeric, n),
+                **(
+                    {
+                        "mean": round(mean, 4),
+                        "std": round(max(var, 0) ** 0.5, 4),
+                    }
+                    if numeric and numeric >= min_cell
+                    else {}
+                ),
+            },
+            "share_filled": {
+                k.removeprefix("filled:"): _share(v, n)
+                for k, v in sorted(r.items())
+                if k.startswith("filled:") and v
+            },
+        }
+    years: dict[str, dict[str, Any]] = defaultdict(dict)
+    for k, v in c["years"].items():
+        t, y = _unkey(k)
+        years[t][y] = v
+    midnights = {}
+    for k, v in c["midnights"].items():
+        t, suffix = _unkey(k)
+        at = c["midnights_at_00"].get(k, 0)
+        if at:
+            midnights[f"{t} {suffix}"] = {
+                "timed": S(v),
+                "share_at_00:00:00": _share(at, v),
+            }
+    codes_by_table: dict[str, list[tuple[str, float]]] = defaultdict(list)
+    for k, v in c["codes"].items():
+        t, code = _unkey(k)
+        codes_by_table[t].append((code, v))
+    units: dict[str, dict[str, float]] = defaultdict(dict)
+    for k, v in c["units"].items():
+        code, unit = _unkey(k)
+        units[code][unit] = v
+    multi = {code: u for code, u in units.items() if len(u) > 1}
+    record_types: dict[str, dict[str, Any]] = defaultdict(dict)
+    for k, v in c["record_types"].items():
+        t, rtype = _unkey(k)
+        record_types[t][rtype or "<none>"] = v
+    buckets = {int(_unkey(k)[0]): v for k, v in c["events_per_subject"].items()}
+    return {
+        "events": n_events,
+        "splits": {
+            s or "<root>": {k: S(v) for k, v in r.items() if k != "subject_checksum"}
+            for s, r in sorted(split_rows.items())
+        },
+        "events_per_subject": {
+            f"{2**b}-{2 ** (b + 1) - 1}": S(v) for b, v in sorted(buckets.items())
+        },
+        "tables": tables,
+        "years": {
+            t: {y: S(v) for y, v in sorted(ys.items()) if v >= min_cell}
+            for t, ys in years.items()
+        },
+        "midnights_by_table_and_suffix": midnights,
+        "codes": {
+            t: {
+                "distinct": len(cs),
+                **(
+                    {
+                        "top": {
+                            code: S(v)
+                            for code, v in sorted(cs, key=lambda x: -x[1])[:top_codes]
+                            if v >= min_cell
+                        }
+                    }
+                    if top_codes
+                    else {}
+                ),
+            }
+            for t, cs in codes_by_table.items()
+        },
+        "units": {
+            "codes_with_values": len(units),
+            "codes_with_more_than_one_unit": len(multi),
+            "share_of_valued_codes_with_more_than_one_unit": _share(
+                len(multi), len(units)
+            ),
+            "largest": {
+                code: {
+                    (u or "<none>"): S(v)
+                    for u, v in sorted(us.items(), key=lambda x: -x[1])
+                }
+                for code, us in sorted(
+                    multi.items(), key=lambda kv: -sum(kv[1].values())
+                )[: top_codes or 0]
+                if sum(us.values()) >= min_cell
+            },
+        },
+        "record_types": {
+            t: {
+                rt: {"events": S(v), "share": _share(v, sum(rs.values()))}
+                for rt, v in sorted(rs.items(), key=lambda x: -x[1])
+            }
+            for t, rs in record_types.items()
+        },
+    }
+
+
+def postcheck(
+    meds_dir: Path,
+    omop_dir: Path | None = None,
+    min_cell: int = 11,
+    top_codes: int = 20,
+) -> dict[str, Any]:
+    """Check every shard of `meds_dir` and report."""
+    files = shard_files(meds_dir)
+    if not files:
+        raise FileNotFoundError(f"no data/**/*.parquet under {meds_dir}")
+    return report(
+        check_shards(meds_dir, files), meds_dir, omop_dir, min_cell, top_codes
+    )
+
+
+def failures(report_: dict[str, Any]) -> list[str]:
+    """The ids of the failed checks."""
+    return [x["id"] for x in report_["checks"] if x["status"] == "fail"]
+
+
+def _format(report_: dict[str, Any]) -> str:
+    import yaml
+
+    lines = [f"status: {report_['status']} ({report_['shards']} shards)"]
+    for x in report_["checks"]:
+        lines.append(f"  [{x['status'].upper():7}] {x['id']}: {x['title']}")
+    return (
+        "\n".join(lines) + "\n\n" + yaml.safe_dump(report_, sort_keys=False, width=120)
+    )
+
+
+def _part(spec: str) -> tuple[int, int]:
+    i, n = (int(x) for x in spec.split("/"))
+    if not 0 <= i < n:
+        raise argparse.ArgumentTypeError("--part is i/n with 0 <= i < n")
+    return i, n
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        prog="omop-meds-postcheck",
+        description="Check a MEDS dataset built by OMOP_MEDS for temporal leakage and profile it. Read-only; "
+        "prints aggregates only.",
+    )
+    sub = parser.add_subparsers(dest="command")
+    run = sub.add_parser("run", help="check shards (the default)")
+    merge = sub.add_parser(
+        "merge", help="combine partial files of `run --partial-out` into a report"
+    )
+    for sp in (run, merge):
+        sp.add_argument(
+            "--meds-dir",
+            type=Path,
+            required=True,
+            help="the dataset (with data/ and metadata/)",
+        )
+        sp.add_argument(
+            "--omop-dir",
+            type=Path,
+            help="the OMOP input, to name the guard's type concepts",
+        )
+        sp.add_argument("--json", type=Path, help="write the report as JSON here")
+        sp.add_argument(
+            "--min-cell",
+            type=int,
+            default=11,
+            help="counts below this are shown as '<N' (11)",
+        )
+        sp.add_argument(
+            "--top-codes",
+            type=int,
+            default=20,
+            help="most frequent codes per table (0: none)",
+        )
+        sp.add_argument(
+            "--strict", action="store_true", help="exit with status 1 if a check fails"
+        )
+    run.add_argument(
+        "--part",
+        type=_part,
+        help="i/n: check only every n-th shard from the i-th (array tasks)",
+    )
+    run.add_argument(
+        "--partial-out",
+        type=Path,
+        help="write the partial counts here instead of a report",
+    )
+    merge.add_argument("partials", nargs="+", type=Path)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] not in ("run", "merge", "-h", "--help"):
+        argv = ["run", *argv]
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    if args.command == "merge":
+        total = Partial()
+        for fp in args.partials:
+            total.merge(Partial.from_json(json.loads(fp.read_text())))
+        expected = len(shard_files(args.meds_dir))
+        if len(set(total.shards)) != len(total.shards):
+            raise SystemExit("a shard is in more than one partial file")
+        if len(total.shards) != expected:
+            logger.warning(
+                f"postcheck: the partials hold {len(total.shards)} of {expected} shards"
+            )
+    else:
+        files = shard_files(args.meds_dir)
+        if args.part:
+            i, n = args.part
+            files = files[i::n]
+        total = check_shards(args.meds_dir, files)
+        if args.partial_out:
+            args.partial_out.write_text(json.dumps(total.to_json()))
+            print(f"wrote partial counts of {len(files)} shards to {args.partial_out}")
+            return
+    rep = report(total, args.meds_dir, args.omop_dir, args.min_cell, args.top_codes)
+    if args.json:
+        args.json.write_text(json.dumps(rep, indent=2, default=str))
+    print(_format(rep))
+    if args.strict and failures(rep):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -17,6 +17,7 @@ nav:
   - Convert your OMOP data:
       - convert/index.md
       - Pre-check: convert/precheck.md
+      - Post-check: convert/postcheck.md
       - OMOP CDM versions: convert/omop-versions.md
       - Input files and formats: convert/input-formats.md
       - Missing and vocabulary tables: convert/vocabulary.md

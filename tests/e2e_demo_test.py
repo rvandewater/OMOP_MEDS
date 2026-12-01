@@ -11,6 +11,7 @@ from meds import CodeMetadataSchema
 from omop_run import run_omop
 
 from OMOP_MEDS import __version__
+from OMOP_MEDS.postcheck import failures, postcheck
 from OMOP_MEDS.stages import CODES_METADATA_DEFAULTS, PRE_MEDS_DEFAULTS
 
 DEMO_RESOURCES_DIR = Path(__file__).resolve().parent / "demo_resources"
@@ -253,6 +254,17 @@ def test_local_e2e_demo_codes_metadata_is_valid_and_described(local_demo_cohort:
     assert observation["domain_id"].is_not_null().sum() > 0
     assert observation["concept_class_id"].is_not_null().sum() > 0
     assert codes_table.schema.field("domain_id").type == pa.string()
+
+
+def test_local_e2e_demo_passes_the_postcheck(local_demo_cohort: Path):
+    """The timing rules the conversion promises hold on its output (`omop-meds-postcheck`, run after the fact on
+    real builds), with billing_leak_guard on by default."""
+    report = postcheck(local_demo_cohort, min_cell=0)
+    assert failures(report) == []
+    status = {c["id"]: c["status"] for c in report["checks"]}
+    assert status["billing_guard"] == "pass"
+    assert status["context_at_anchor"] == "pass"
+    assert report["profile"]["events"] == DEMO_N_EVENTS
 
 
 # Downloads from PhysioNet, which is slow and flaky from CI runners: runs on pushes to main, on a schedule

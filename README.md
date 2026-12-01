@@ -143,6 +143,7 @@ Details: [how codes are built](https://rvandewater.github.io/OMOP_MEDS/reference
 | try it and understand the output                 | [Getting started](https://rvandewater.github.io/OMOP_MEDS/getting-started/)                                                                             |
 | convert my OMOP export                           | [Convert your OMOP data](https://rvandewater.github.io/OMOP_MEDS/convert/)                                                                              |
 | check an export and get recommended settings     | [Pre-check](https://rvandewater.github.io/OMOP_MEDS/convert/precheck/)                                                                                  |
+| check a finished dataset for leakage, profile it | [Post-check](https://rvandewater.github.io/OMOP_MEDS/convert/postcheck/)                                                                                |
 | pick the OMOP CDM version                        | [OMOP CDM versions](https://rvandewater.github.io/OMOP_MEDS/convert/omop-versions/)                                                                     |
 | read Parquet, sharded or upper-case exports      | [Input files and formats](https://rvandewater.github.io/OMOP_MEDS/convert/input-formats/)                                                               |
 | convert data without vocabulary tables           | [Missing and vocabulary tables](https://rvandewater.github.io/OMOP_MEDS/convert/vocabulary/)                                                            |

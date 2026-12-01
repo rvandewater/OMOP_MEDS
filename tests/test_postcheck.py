@@ -1,0 +1,426 @@
+"""`omop-meds-postcheck` on a small MEDS dataset: clean, it passes; each leak the conversion guards against, put back
+into the events, fails the check meant for it."""
+
+import json
+from datetime import datetime
+from pathlib import Path
+
+import polars as pl
+import pytest
+
+from OMOP_MEDS.postcheck import (
+    Partial,
+    check_shards,
+    failures,
+    main,
+    postcheck,
+    report,
+    shard_files,
+)
+
+BILLING = "concept_id//32821"
+EHR = "concept_id//32817"
+SCHEMA = {
+    "subject_id": pl.Int64,
+    "time": pl.Datetime("us"),
+    "code": pl.String,
+    "numeric_value": pl.Float32,
+    "unit": pl.String,
+    "visit_occurrence_id": pl.Int64,
+    "link_id": pl.Int64,
+    "preceding_visit_occurrence_id": pl.Int64,
+    "table_name": pl.String,
+    "record_type": pl.String,
+}
+
+
+def ev(subject, time, code, table, **kw):
+    return {
+        "subject_id": subject,
+        "time": time,
+        "code": code,
+        "table_name": table,
+        **kw,
+    }
+
+
+def d(*a):
+    return datetime(*a)
+
+
+def clean_events() -> list[dict]:
+    """Two subjects: an inpatient stay with context, notes, a billed diagnosis at the visit's end, a later visit
+    and a death; and one with a measurement."""
+    return [
+        ev(1, None, "GENDER//F", "person"),
+        ev(1, d(1980, 1, 1), "MEDS_BIRTH", "person_death"),
+        ev(
+            1,
+            d(2020, 1, 1, 10),
+            "Visit//IP//start",
+            "visit_occurrence",
+            visit_occurrence_id=10,
+            record_type=EHR,
+        ),
+        ev(
+            1,
+            d(2020, 1, 1, 10),
+            "ADMITTED_FROM//ER",
+            "visit_occurrence",
+            visit_occurrence_id=10,
+        ),
+        ev(
+            1,
+            d(2020, 1, 2),
+            "SNOMED//1//start",
+            "condition_occurrence",
+            visit_occurrence_id=10,
+            record_type=EHR,
+        ),
+        ev(
+            1,
+            d(2020, 1, 3),
+            "Note//Progress",
+            "note",
+            visit_occurrence_id=10,
+            link_id=5,
+            record_type=EHR,
+        ),
+        ev(
+            1,
+            d(2020, 1, 3),
+            "NOTE_NLP//SNOMED//3",
+            "note_nlp",
+            visit_occurrence_id=10,
+            link_id=5,
+        ),
+        ev(
+            1,
+            d(2020, 1, 5, 12),
+            "Visit//IP//end",
+            "visit_occurrence",
+            visit_occurrence_id=10,
+            record_type=EHR,
+        ),
+        ev(
+            1,
+            d(2020, 1, 5, 12),
+            "DISCHARGED_TO//home",
+            "visit_occurrence",
+            visit_occurrence_id=10,
+        ),
+        # Billed: at the visit's end, as billing_leak_guard places it.
+        ev(
+            1,
+            d(2020, 1, 5, 12),
+            "SNOMED//2//start",
+            "condition_occurrence",
+            visit_occurrence_id=10,
+            record_type=BILLING,
+        ),
+        ev(
+            1,
+            d(2020, 2, 1, 9),
+            "Visit//OP//start",
+            "visit_occurrence",
+            visit_occurrence_id=11,
+            preceding_visit_occurrence_id=10,
+        ),
+        ev(
+            1,
+            d(2020, 2, 1, 10),
+            "Visit//OP//end",
+            "visit_occurrence",
+            visit_occurrence_id=11,
+        ),
+        ev(1, d(2021, 1, 1), "MEDS_DEATH", "person_death"),
+        ev(1, d(2021, 1, 1), "DEATH_CAUSE//I21", "person_death"),
+        ev(2, None, "GENDER//M", "person"),
+        ev(2, d(1990, 1, 1), "MEDS_BIRTH", "person_death"),
+        ev(
+            2,
+            d(2020, 3, 1, 8),
+            "LOINC//718-7",
+            "measurement",
+            numeric_value=13.5,
+            unit="g/dL",
+        ),
+        ev(
+            2,
+            d(2020, 3, 2, 8),
+            "LOINC//718-7",
+            "measurement",
+            numeric_value=135.0,
+            unit="g/L",
+        ),
+    ]
+
+
+SPLITS = {1: "train", 2: "held_out"}
+
+
+def write_dataset(
+    root: Path, events: list[dict], splits: dict[int, str] = SPLITS, sort: bool = True
+) -> Path:
+    df = pl.DataFrame(events, schema=SCHEMA)
+    if sort:
+        df = df.sort("subject_id", "time", nulls_last=False, maintain_order=True)
+    for split in sorted(set(splits.values())):
+        subjects = [s for s, sp in splits.items() if sp == split]
+        (root / "data" / split).mkdir(parents=True, exist_ok=True)
+        df.filter(pl.col("subject_id").is_in(subjects)).write_parquet(
+            root / "data" / split / "0.parquet"
+        )
+    meta = root / "metadata"
+    meta.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {"subject_id": list(SPLITS), "split": list(SPLITS.values())},
+        schema={"subject_id": pl.Int64, "split": pl.String},
+    ).write_parquet(meta / "subject_splits.parquet")
+    pl.DataFrame(
+        {"code": df["code"].unique().sort(), "description": None}
+    ).write_parquet(meta / "codes.parquet")
+    (meta / "dataset.json").write_text(
+        json.dumps(
+            {
+                "dataset_name": "TEST",
+                "etl_name": "OMOP_MEDS",
+                "omop_meds": {
+                    "billing_leak_guard": True,
+                    "known_at_visit_end": {
+                        "type_concept_id": [32821],
+                        "condition_status_concept_id": [],
+                    },
+                    "source_release_date": "2021-06-30",
+                },
+            }
+        )
+    )
+    return root
+
+
+def statuses(rep: dict) -> dict[str, str]:
+    return {c["id"]: c["status"] for c in rep["checks"]}
+
+
+def test_a_clean_dataset_fails_no_check(tmp_path: Path):
+    rep = postcheck(write_dataset(tmp_path, clean_events()), min_cell=0)
+    assert failures(rep) == []
+    s = statuses(rep)
+    for cid in (
+        "sorted",
+        "splits",
+        "untimed",
+        "visit_end_before_start",
+        "context_at_anchor",
+        "billing_guard",
+        "death_cause_at_death",
+        "note_nlp_at_note",
+        "preceding_visit",
+        "after_release",
+        "life",
+        "codes_metadata",
+    ):
+        assert s[cid] == "pass", (cid, s[cid])
+    # The profile: where events come from, and a code whose values come in two units.
+    profile = rep["profile"]
+    assert profile["events"] == len(clean_events())
+    assert profile["tables"]["measurement"]["numeric_value"]["share_filled"] == 1.0
+    assert profile["units"]["codes_with_more_than_one_unit"] == 1
+    assert profile["splits"]["train"]["subjects"] == 1
+    timing = next(c for c in rep["checks"] if c["id"] == "record_type_timing")[
+        "by_table_and_record_type"
+    ]
+    assert timing[f"condition_occurrence / {BILLING}"] == {
+        "events": 1,
+        "share_at_end": 1.0,
+    }
+
+
+def _shift(events, code, time):
+    return [{**e, "time": time} if e["code"] == code else e for e in events]
+
+
+#: name: (a change to the clean events, the check that must fail)
+LEAKS = {
+    "visit ends before it starts": (
+        lambda e: _shift(
+            _shift(e, "Visit//IP//end", d(2020, 1, 1)),
+            "DISCHARGED_TO//home",
+            d(2020, 1, 1),
+        ),
+        "visit_end_before_start",
+    ),
+    "discharge destination before the end": (
+        lambda e: _shift(e, "DISCHARGED_TO//home", d(2020, 1, 2)),
+        "context_at_anchor",
+    ),
+    "admission source before the start": (
+        lambda e: _shift(e, "ADMITTED_FROM//ER", d(2020, 1, 1, 9)),
+        "context_at_anchor",
+    ),
+    "billed diagnosis inside the stay": (
+        lambda e: _shift(e, "SNOMED//2//start", d(2020, 1, 1, 11)),
+        "billing_guard",
+    ),
+    "cause of death before the death": (
+        lambda e: _shift(e, "DEATH_CAUSE//I21", d(2020, 12, 1)),
+        "death_cause_at_death",
+    ),
+    "NLP term before its note": (
+        lambda e: _shift(e, "NOTE_NLP//SNOMED//3", d(2020, 1, 2, 12)),
+        "note_nlp_at_note",
+    ),
+    "untimed diagnosis": (
+        lambda e: _shift(e, "SNOMED//1//start", None),
+        "untimed",
+    ),
+    "previous visit starts later": (
+        lambda e: [
+            {**x, "preceding_visit_occurrence_id": 11, "visit_occurrence_id": 10}
+            if x["code"] == "Visit//IP//start"
+            else x
+            for x in e
+        ],
+        "preceding_visit",
+    ),
+}
+
+
+@pytest.mark.parametrize("leak", LEAKS)
+def test_each_leak_fails_its_check(tmp_path: Path, leak):
+    change, check = LEAKS[leak]
+    rep = postcheck(write_dataset(tmp_path, change(clean_events())), min_cell=0)
+    assert failures(rep) == [check]
+
+
+def test_a_subject_in_two_splits_fails(tmp_path: Path):
+    root = write_dataset(tmp_path, clean_events())
+    # Subject 1's events also in held_out.
+    both = pl.concat(
+        [
+            pl.read_parquet(root / "data" / "held_out" / "0.parquet"),
+            pl.read_parquet(root / "data" / "train" / "0.parquet"),
+        ]
+    ).sort("subject_id", "time", nulls_last=False, maintain_order=True)
+    both.write_parquet(root / "data" / "held_out" / "0.parquet")
+    rep = postcheck(root, min_cell=0)
+    assert failures(rep) == ["splits"]
+    assert (
+        next(c for c in rep["checks"] if c["id"] == "splits")[
+            "subjects_in_another_splits_shard"
+        ]
+        == 1
+    )
+
+
+def test_an_unsorted_shard_fails(tmp_path: Path):
+    events = clean_events()
+    rep = postcheck(write_dataset(tmp_path, events[::-1], sort=False), min_cell=0)
+    assert "sorted" in failures(rep)
+
+
+def test_without_the_guard_rows_inside_the_stay_are_only_reported(tmp_path: Path):
+    root = write_dataset(
+        tmp_path, LEAKS["billed diagnosis inside the stay"][0](clean_events())
+    )
+    fp = root / "metadata" / "dataset.json"
+    dataset = json.loads(fp.read_text())
+    dataset["omop_meds"]["billing_leak_guard"] = False
+    fp.write_text(json.dumps(dataset))
+    rep = postcheck(root, min_cell=0)
+    assert failures(rep) == []
+    assert statuses(rep)["billing_guard"] == "skipped"
+    timing = next(c for c in rep["checks"] if c["id"] == "record_type_timing")[
+        "by_table_and_record_type"
+    ]
+    assert timing[f"condition_occurrence / {BILLING}"]["share_during"] == 1.0
+
+
+def test_era_starts_with_counts_are_flagged(tmp_path: Path):
+    events = [
+        *clean_events(),
+        ev(
+            2,
+            d(2020, 3, 1, 23, 59, 59),
+            "CONDITION_ERA//SNOMED//1//start",
+            "condition_era",
+            numeric_value=3.0,
+        ),
+        ev(
+            2,
+            d(2020, 4, 1, 23, 59, 59),
+            "CONDITION_ERA//SNOMED//1//end",
+            "condition_era",
+            numeric_value=3.0,
+        ),
+    ]
+    rep = postcheck(write_dataset(tmp_path, events), min_cell=0)
+    assert statuses(rep)["era_values"] == "warn"
+
+
+def test_small_counts_are_suppressed(tmp_path: Path):
+    rep = postcheck(
+        write_dataset(
+            tmp_path, LEAKS["discharge destination before the end"][0](clean_events())
+        )
+    )
+    ctx = next(c for c in rep["checks"] if c["id"] == "context_at_anchor")
+    assert ctx["DISCHARGED_TO"]["before_anchor"] == "<11"
+    assert rep["profile"]["tables"]["measurement"]["events"] == "<11"
+
+
+def test_partials_merge_to_the_report_of_one_run(tmp_path: Path, capsys):
+    root = write_dataset(tmp_path / "meds", clean_events())
+    parts = []
+    for i in range(2):
+        out = tmp_path / f"part{i}.json"
+        main(
+            [
+                "run",
+                "--meds-dir",
+                str(root),
+                "--part",
+                f"{i}/2",
+                "--partial-out",
+                str(out),
+            ]
+        )
+        parts.append(out)
+    main(
+        [
+            "merge",
+            "--meds-dir",
+            str(root),
+            "--json",
+            str(tmp_path / "merged.json"),
+            *map(str, parts),
+        ]
+    )
+    main(["--meds-dir", str(root), "--json", str(tmp_path / "one.json")])
+    merged = json.loads((tmp_path / "merged.json").read_text())
+    one = json.loads((tmp_path / "one.json").read_text())
+    assert merged == one
+    # The summary line, of the merged and the single run.
+    assert capsys.readouterr().out.count("status: pass (2 shards)") == 2
+    # A partial holds no subject IDs: counts and a checksum per split.
+    partial = json.loads(parts[0].read_text())
+    assert set(partial) == {"format", "shards", "counts", "mins", "maxs"}
+
+
+def test_strict_exits_nonzero_on_a_failure(tmp_path: Path):
+    root = write_dataset(tmp_path, LEAKS["untimed diagnosis"][0](clean_events()))
+    with pytest.raises(SystemExit) as e:
+        main(["--meds-dir", str(root), "--strict"])
+    assert e.value.code == 1
+
+
+def test_check_shards_reads_one_shard_at_a_time(tmp_path: Path):
+    root = write_dataset(tmp_path, clean_events())
+    files = shard_files(root)
+    merged = Partial()
+    for fp in files:
+        merged.merge(check_shards(root, [fp]))
+    assert report(merged, root, min_cell=0) == report(
+        check_shards(root, files), root, min_cell=0
+    )

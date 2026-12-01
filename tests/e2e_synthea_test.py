@@ -23,6 +23,8 @@ import requests
 from meds import CodeMetadataSchema
 from omop_run import run_omop
 
+from OMOP_MEDS.postcheck import failures, postcheck
+
 pytestmark = pytest.mark.synthea
 
 SYNTHEA_ZIP_URL = (
@@ -261,3 +263,10 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
         "person_death",
         "observation_period",
     }, undescribed.group_by("tables").len().rows()
+
+    # The timing rules the conversion promises hold on its output, as `omop-meds-postcheck` checks real builds.
+    report = postcheck(cohort, min_cell=0)
+    assert failures(report) == [], [
+        c for c in report["checks"] if c["status"] == "fail"
+    ]
+    assert report["profile"]["events"] == N_EVENTS

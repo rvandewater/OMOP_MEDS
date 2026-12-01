@@ -1,0 +1,93 @@
+# Post-check (`omop-meds-postcheck`)
+
+After a conversion, `omop-meds-postcheck` checks the finished MEDS dataset for temporal leakage and profiles it: the
+counterpart of the [pre-check](precheck.md), run on `data/` and `metadata/` rather than on the OMOP input.
+
+```bash
+omop-meds-postcheck --meds-dir $MEDS_DIR [--json report.json] [--omop-dir $OMOP_DIR] [--strict]
+```
+
+It is read-only. It prints a one-line verdict per check, then the report as YAML; `--json` also writes the report as
+JSON, and `--strict` exits with status 1 when a check fails (for a pipeline step after the conversion).
+
+## What it checks
+
+The conversion's tests check these rules on small inputs. The post-check checks them on a real build, from the
+events alone:
+
+| Check                    | Fails (or warns) when                                                                                                                                    | From the tests                                                                                 |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `sorted`                 | a shard is not sorted by subject, then time (untimed events first)                                                                                       | MEDS layout                                                                                    |
+| `splits`                 | a subject is in more than one split or shard, or its split is not the one in `subject_splits.parquet`                                                    | MEDS layout                                                                                    |
+| `untimed`                | an event other than gender, race and ethnicity has no time (it would be visible at every prediction time)                                                | `e2e_synthea_test` (static codes)                                                              |
+| `visit_end_before_start` | a visit or `visit_detail` segment ends before it starts                                                                                                  | `test_end_before_start::test_no_visit_ends_before_it_starts`                                   |
+| `context_at_anchor`      | an admission source precedes its visit's (segment's) start, or a discharge destination its end; warns when one is later                                  | `test_visit_context` (admission source, discharge destination, unknown times)                  |
+| `billing_guard`          | with `billing_leak_guard` on, a row of one of its record types is dated before its visit's end                                                           | `test_record_type_leak_guard` (moves only the guarded rows, uses corrected visit ends)         |
+| `death_cause_at_death`   | a cause of death precedes `MEDS_DEATH`; warns when later or without a death                                                                              | `test_visit_context::test_the_cause_of_death_at_the_death_time`                                |
+| `note_nlp_at_note`       | an NLP term precedes its note (by `link_id`)                                                                                                             | `test_optional_tables::test_nlp_terms_that_exist_are_timed_at_their_note`                      |
+| `preceding_visit`        | the previous visit (`preceding_visit_occurrence_id`) starts after the visit; reports how often it is still running                                       | `test_visit_context::test_the_previous_visit_is_on_the_visit_start`                            |
+| `era_values`             | warns when era start events carry the era's count, which is known only at its end                                                                        | [#91](https://github.com/rvandewater/OMOP_MEDS/issues/91)                                      |
+| `life`                   | warns on events before birth, or more than 30 days after death                                                                                           | new                                                                                            |
+| `after_release`          | warns on events after the year of the source's `source_release_date` (`dataset.json`)                                                                    | new                                                                                            |
+| `codes_metadata`         | warns on codes missing from `codes.parquet`; reports the share without a description                                                                     | `e2e_demo_test::test_local_e2e_demo_codes_metadata_covers_every_code`                          |
+| `record_type_timing`     | information: per table and record type, the shares of events with a visit dated before its start, during it, at its end, within a day after it, or later | [Record type](record-type.md), [visits](visits.md#joining-events-on-their-visit)               |
+| `observation_periods`    | information: per table, events outside the span of their subject's observation periods                                                                   | `test_unknown_midnight::test_observation_periods_hold_every_event_of_their_first_and_last_day` |
+
+`billing_guard` reads the guard's rules from `dataset.json`. A record type is matched to them by its concept ID when
+the export's concept table had no entry for it (`concept_id//32821`); otherwise pass `--omop-dir`, whose concept table
+names the rules' concepts (`Type Concept//OMOP4976894`). Without either, the check is skipped and
+`record_type_timing` still shows where each record type lies.
+
+What a finished dataset cannot show is left to the tests and to the pre-check: whether a note's last edit was used
+(the edit time is not in the output), which midnights were unknown, how many rows the guard moved (the pre-check's
+`visit_end_moves` counts them on the input), and the configuration-level tests (loaders, configs, CLI options).
+
+## The profile
+
+Next to the checks, the report profiles the dataset:
+
+- events per split, and subjects per split;
+- events per subject, in powers of 2;
+- per table: events, share of all events, shares untimed, at 00:00:00 and at 23:59:59 (an unknown time's
+    fallback), years spanned, the share with a `numeric_value` and their mean and standard deviation, and the share
+    of each other column that is filled;
+- events per table and year;
+- per table and start/end suffix, the share at 00:00:00 (see [Date-only and midnight times](times.md));
+- per table, the number of distinct codes and the most frequent ones (`--top-codes`, 20 by default; 0 leaves them
+    out);
+- codes whose values come in more than one unit (see [Units](../getting-started/output.md#units-one-code-values-in-more-than-one-unit));
+- per table, the record types and their shares.
+
+## Privacy
+
+The report holds aggregates only: counts, shares, means, years, and table, column and code names. Counts from 1 to 10
+are shown as `"<11"` (`--min-cell` sets the threshold), and the most frequent codes are listed only with at least that
+many events. It never holds a subject ID, an exact time, a `text_value` or a path. Codes built from source values
+(`<column>_source_value//<text>`) are codes and may be listed: use `--top-codes 0` where those can hold free text.
+
+## Large datasets and clusters
+
+The post-check reads one shard at a time with lazy Polars queries: memory follows the largest shard, not the dataset,
+and every check is within a subject, whose events are all in one shard. Set `POLARS_MAX_THREADS` as for the
+conversion.
+
+On a cluster, each array task checks every n-th shard and writes its partial counts; a last step merges them into the
+report. The merged report is the same as that of one run over every shard. Partial files hold counts, and per split a
+checksum of the subject IDs (to find a subject in two shards) instead of the IDs.
+
+```bash
+#!/bin/bash
+#SBATCH --array=0-15
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=32G
+export POLARS_MAX_THREADS=4
+omop-meds-postcheck run --meds-dir $MEDS_DIR --part ${SLURM_ARRAY_TASK_ID}/16 \
+    --partial-out $WORK/postcheck/part_${SLURM_ARRAY_TASK_ID}.json
+```
+
+```bash
+# After the array: one report.
+omop-meds-postcheck merge --meds-dir $MEDS_DIR --json postcheck.json $WORK/postcheck/part_*.json
+```
+
+`merge` refuses partials that share a shard, and warns when they miss some.
