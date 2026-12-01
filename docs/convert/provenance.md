@@ -78,10 +78,12 @@ Empty values, paths and row counts are not recorded. suMEDS adds a `sumeds_enric
         "visit_occurrence_id",
         "link_id"
       ],
+      "code_modifier_columns": [
+        "unit"
+      ],
       "other_extension_columns": [
         "table_name",
-        "source_block",
-        "unit"
+        "source_block"
       ],
       "omop_meds": {
         "omop_meds_version": "0.6.1",

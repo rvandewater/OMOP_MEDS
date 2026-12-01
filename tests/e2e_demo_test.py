@@ -127,6 +127,9 @@ def test_local_e2e_demo_resources(local_demo_cohort: Path):
     )
     dataset = json.loads(dataset_metadata.read_text())
     assert (dataset["etl_name"], dataset["etl_version"]) == ("OMOP_MEDS", __version__)
+    # The unit modifies the code (MEDS `code_modifier_columns`), so it is no longer an "other" extension column.
+    assert dataset["code_modifier_columns"] == ["unit"]
+    assert "unit" not in dataset["other_extension_columns"]
     settings = dataset["omop_meds"]
     assert settings["omop_meds_version"] == __version__
     assert settings["omop_version"] == "5.3"

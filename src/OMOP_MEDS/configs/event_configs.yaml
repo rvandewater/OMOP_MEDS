@@ -22,6 +22,9 @@ etl:
       visit_detail_id,
       preceding_visit_occurrence_id,
     ]
+  # A value's unit modifies its code: tools that split codes by unit (MEDS-Transforms' code_modifiers=[unit])
+  # read this, so a temperature in °F and in °C gets separate statistics while the code stays one.
+  code_modifier_columns: [unit]
   pre_stages:
     - omop_pre_meds
   post_stages:
