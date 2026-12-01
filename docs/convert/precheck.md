@@ -32,6 +32,16 @@ names and the names of type concepts: never a value from a data table, nor a pat
     diagnoses), how many [`billing_leak_guard`](record-type.md#billing-and-discharge-times-billing_leak_guard)
     moves to that end (on by default; `moved`: dated before it) and leaves (`not_moved`: no visit end, or already at
     or after it), suppressed like the other counts, with a warning when any would move;
+- `end_before_start`: per visit table (`visit_occurrence`, `visit_detail`) with start and end dates and datetimes,
+    the visits that end before they start, as the run counts them: `end_time_before_start` (an end time before the
+    start, typically a 00:00 placeholder on the start date) and `end_date_before_start` (an end date before the
+    start date), suppressed like the other counts. They are counted with midnights kept
+    (`midnight_is_unknown_time: false`, the default) and, when the recommended value differs, with the midnights it
+    nulls nulled first, as a run does: a midnight end nulled as unknown already falls back to the end of its date.
+    It is informational, not a warning: `omop_pre_meds` corrects these visits, an end time before the start to the
+    end of its date (23:59:59), an end date before the start date to the start (see
+    [Ends before their starts](times.md#ends-before-their-starts)), and the [post-check](postcheck.md)'s
+    `visit_end_before_start` checks that none is left in the output;
 - CPUs, RAM (inside a SLURM job, its allocation: `SLURM_CPUS_PER_TASK`, `SLURM_MEM_PER_NODE` or
     `SLURM_MEM_PER_CPU`), and the free disk at the output dir, against a rough estimate of the intermediates
     (about 50 bytes per row of the converted tables: INSPECT's 245M events needed about 12 GB).
