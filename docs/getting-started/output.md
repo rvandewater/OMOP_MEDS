@@ -45,6 +45,21 @@ events.group_by("table_name").len().collect()
 `subject_id`, `time`, `code` and `numeric_value` are the MEDS core columns; the others are extension columns, which
 `dataset.json` lists by role.
 
+### Units: one code, values in more than one unit
+
+A code's values can come in more than one unit, such as a body temperature in °F and in °C. The code stays the same, so that a task or a model can find it by code
+alone; the unit is in `unit`. `dataset.json` declares `unit` a MEDS **code modifier** (`code_modifier_columns`): a
+column that refines its code when values are aggregated.
+
+Split by it where statistics over the values must not mix units. MEDS-Transforms does this with
+`code_modifiers=[unit]`: its `aggregate_code_metadata` then groups by code and unit, and `normalization`,
+`occlude_outliers`, `filter_measurements` and `bin_numeric_values` apply the statistics of each row's own code and
+unit, so that 98.6 °F and 37.0 °C both normalize to a typical temperature. Without it, both units' values share one
+mean and standard deviation.
+
+`unit` is the unit's concept code where the unit concept is known, else the export's `unit_source_value`, so one unit
+can appear as two strings (`mg/dL` and a verbatim `MG/DL`), and rows without a unit form a group of their own.
+
 ## `metadata/codes.parquet`: one row per code
 
 Every code in the data, once, with its OMOP concept:
