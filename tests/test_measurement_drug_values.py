@@ -1,4 +1,5 @@
-"""Lab text results, reference ranges and operators, and drug routes, refills, days supply and stop reasons."""
+"""Lab text results, reference ranges and operators, drug routes, refills, days supply and stop reasons, and era
+counts."""
 
 from pathlib import Path
 
@@ -28,6 +29,12 @@ DRUGS = [
     ("0", "PO", None, "7", None),
     (None, None, None, None, None),
 ]
+#: Condition and drug eras: (concept_id, start date, end date, count of occurrences or exposures).
+CONDITION_ERAS = [
+    ("2000030131", "2100-01-01", "2100-01-20", "3"),
+    ("2000030113", "2100-02-01", "2100-02-03", "5"),
+]
+DRUG_ERAS = [("2000011360", "2100-03-01", "2100-03-31", "4")]
 
 
 def _rows(columns: list[str], rows: list[tuple], **constant: str) -> pl.DataFrame:
@@ -101,6 +108,22 @@ def _stage(raw: Path) -> None:
     )
     _write_export(drugs, CDM["5.4"]["drug_exposure"], raw / "drug_exposure.csv")
 
+    for table, concept_col, count_col, rows in (
+        (
+            "condition_era",
+            "condition_concept_id",
+            "condition_occurrence_count",
+            CONDITION_ERAS,
+        ),
+        ("drug_era", "drug_concept_id", "drug_exposure_count", DRUG_ERAS),
+    ):
+        eras = _rows(
+            [concept_col, f"{table}_start_date", f"{table}_end_date", count_col],
+            rows,
+            person_id=ids["person_id"],
+        ).with_columns(pl.int_range(1, pl.len() + 1).cast(pl.Utf8).alias(f"{table}_id"))
+        _write_export(eras, CDM["5.4"][table], raw / f"{table}.csv")
+
 
 @pytest.fixture(scope="module")
 def events(tmp_path_factory) -> pl.DataFrame:
@@ -172,3 +195,17 @@ def test_drug_details_on_start_and_stop_reason_on_end(events):
     assert starts["text_value"].null_count() == starts.height
     for col in ("route", "refills", "days_supply"):
         assert ends[col].null_count() == ends.height, col
+
+
+@pytest.mark.parametrize(
+    "table, eras", [("condition_era", CONDITION_ERAS), ("drug_era", DRUG_ERAS)]
+)
+def test_era_count_only_on_end(events, table, eras):
+    starts = _table(events, table, "//start")
+    ends = _table(events, table, "//end")
+
+    assert starts.height == ends.height == len(eras)
+    # The count of occurrences or exposures is known only when the era ends: on the start it would tell a model
+    # how many are still to come.
+    assert starts["numeric_value"].null_count() == starts.height
+    assert ends["numeric_value"].to_list() == [float(count) for *_, count in eras]

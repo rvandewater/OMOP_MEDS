@@ -16,6 +16,9 @@ Some codes are different from 0.6, so task definitions and predicates written fo
     [Fallbacks](codes.md#fallbacks-omop_table-and-unk).
 - Gender comes from the standard concept first, so `GENDER//0` no longer appears for exports that leave the source
     concept 0; see [Person codes](codes.md#person-codes).
+- Condition and drug era starts no longer carry the era's count (`condition_occurrence_count`,
+    `drug_exposure_count`) as `numeric_value`: it is known only when the era ends, so it is on the `//end` event
+    only. A task or model that read the count from an era start must read it from the end.
 
 ## From the `OMOP_MEDS` runner
 
