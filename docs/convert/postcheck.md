@@ -15,7 +15,15 @@ JSON, and `--strict` exits with status 1 when a check fails (for a pipeline step
 Each rule is one function in `OMOP_MEDS.postcheck` (`context_counts`, `guarded_inside_stay`, `death_cause_counts`,
 ...). The conversion's tests call these functions on the output of small inputs; the post-check calls them on every
 shard of a real build and adds the counts up. So a rule is defined once, and a change to it is tested where it is
-used. Other rules, e.g. the year of the source's release, are checks of the post-check only.
+used. Other rules, e.g. the year of the source's release, are checks of the post-check only. The tests also read the
+output with the post-check's `read_events` and `visit_intervals`, and a test checks that the code prefixes, tables
+and columns the post-check looks for are the ones the spec writes, so that a renamed code cannot make a check find
+nothing and pass.
+
+The post-check shares what it reads with the conversion, not how it converts: it reads `--omop-dir` with the
+conversion's loader (any layout the conversion accepts) and builds the codes of the guard's concepts with the
+conversion's `join_concept_lookups`, but it never reuses the conversion's timing code (the visit-end correction, the
+guard's move), which would let a bug in it pass its own check.
 
 | Check                    | Fails (or warns) when                                                                                                                                    | Also checked by                                                                                |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
@@ -35,9 +43,9 @@ used. Other rules, e.g. the year of the source's release, are checks of the post
 | `record_type_timing`     | information: per table and record type, the shares of events with a visit dated before its start, during it, at its end, within a day after it, or later | [Record type](record-type.md), [visits](visits.md#joining-events-on-their-visit)               |
 | `observation_periods`    | information: per table, events outside the span of their subject's observation periods                                                                   | `test_unknown_midnight::test_observation_periods_hold_every_event_of_their_first_and_last_day` |
 
-`billing_guard` reads the guard's rules from `dataset.json`. A record type is matched to them by its concept ID when
-the export's concept table had no entry for it (`concept_id//32821`); otherwise pass `--omop-dir`, whose concept table
-names the rules' concepts (`Type Concept//OMOP4976894`). Without either, the check is skipped and
+`billing_guard` reads the guard's rules from `dataset.json` and builds the codes their concepts get as the conversion
+does: `concept_id//32821` for a concept the export's concept table lacks, else, with `--omop-dir`, the concept's
+`vocabulary_id//concept_code` (`Type Concept//OMOP4976894`). Without either, the check is skipped and
 `record_type_timing` still shows where each record type lies.
 
 What a finished dataset cannot show is left to the tests and to the pre-check: whether a note's last edit was used
@@ -62,7 +70,8 @@ Next to the checks, the report profiles the dataset:
 
 ## Privacy: shareable and exact reports
 
-Both reports hold aggregates only: counts, shares, means, years, and table, column and code names. Neither holds a
+The post-check and the [pre-check](precheck.md) suppress small counts with the same code (`OMOP_MEDS.disclosure`) and
+take the same `--exact` and `--min-cell` flags. Both reports hold aggregates only: counts, shares, means, years, and table, column and code names. Neither holds a
 subject ID, an exact time, a `text_value` or a path. Its first line says which one it is.
 
 **Shareable (the default).** Meant to be shown outside the data's environment, e.g. in an issue or to a colleague:

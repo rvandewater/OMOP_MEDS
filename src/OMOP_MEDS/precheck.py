@@ -1,8 +1,10 @@
-"""`omop-meds-precheck`: profile an OMOP input and the machine, and recommend settings for a conversion (#63).
+"""`OMOP_MEDS-precheck` (also `omop-meds-precheck`): profile an OMOP input and the machine, and recommend settings
+for a conversion (#63). `OMOP_MEDS-postcheck` checks the finished dataset.
 
 It is read-only: nothing is written into the input (the demo's `2b_` view and the midnight profile go to a
 temporary directory). Its report is aggregate-only: counts, shares, column and table names, and the names of
-type concepts; never a value of a data table, nor a path.
+type concepts; never a value of a data table, nor a path. Small counts are suppressed unless `--exact`
+(`OMOP_MEDS.disclosure`, shared with the post-check).
 
 Hardware changes only performance settings (`POLARS_MAX_THREADS`, batching), never what is in the output; the
 data-driven settings are deterministic for the data. The recommendations are advice: nothing is applied.
@@ -28,6 +30,7 @@ import yaml
 from omop_schema.scan import table_name_from_path
 from pyarrow import parquet as pq
 
+from .disclosure import Disclosure
 from .omop_versions import (
     SUPPORTED_OMOP_VERSIONS,
     get_schema_loader,
@@ -146,51 +149,6 @@ def choose_version(fits: dict[str, list[str]], hint: str | None) -> str:
     return max(order, key=lambda v: (counts[v], v == hint, -order.index(v)))
 
 
-def suppress(n: int) -> int | str:
-    """A count, with 1 to 10 shown as `"<11"` (small-cell suppression).
-
-    Examples:
-        >>> [suppress(n) for n in (0, 1, 10, 11)]
-        [0, '<11', '<11', 11]
-    """
-    return "<11" if 0 < n < 11 else n
-
-
-def suppress_counts(counts: dict[str, int], rows: int) -> dict[str, int | str]:
-    """Disjoint counts of `rows`, with each one that would reveal a count from 1 to 10 suppressed: 1 to 10 as
-    `"<11"`; one whose complement `rows - n` is 1 to 10 as `">{rows - 11}"`; and, if the rest (`rows` minus all
-    the counts) is 1 to 10 and every count is shown, the largest as `">{n + rest - 11}"`. A bound is computed
-    from shown numbers only, so it does not reveal the small count either.
-
-    Examples:
-        >>> suppress_counts({"nulls": 39_999_997}, 40_000_000)
-        {'nulls': '>39999989'}
-        >>> suppress_counts({"nulls": 0, "zeros": 5}, 40)
-        {'nulls': 0, 'zeros': '<11'}
-        >>> suppress_counts({"nulls": 20, "zeros": 17}, 40)  # the rest, 3, is neither null nor 0
-        {'nulls': '>12', 'zeros': 17}
-    """
-    shown = {k: suppress(n) for k, n in counts.items()}
-    for k, n in counts.items():
-        if shown[k] == n and 0 < rows - n < 11:
-            shown[k] = f">{rows - 11}"
-    rest = rows - sum(counts.values())
-    top = max(counts, key=counts.__getitem__)
-    if 0 < rest < 11 and shown == counts and counts[top]:
-        shown[top] = f">{counts[top] + rest - 11}"
-    return shown
-
-
-def _counted(counts: dict[str, int], rows: int) -> dict[str, Any]:
-    """The counts (suppressed) and their shares of `rows`; no share of a suppressed count, which it would reveal."""
-    shown = suppress_counts(counts, rows)
-    out: dict[str, Any] = {}
-    for k, n in counts.items():
-        out[k] = shown[k]
-        out[f"{k}_share"] = round(n / rows, 4) if rows and shown[k] == n else None
-    return out
-
-
 def describe_extension(stats: dict[str, Any]) -> str:
     """The aggregates of an extension column on one line.
 
@@ -236,10 +194,16 @@ def _extension_exprs(i: int, name: str, dtype: pl.DataType) -> list[pl.Expr]:
 
 
 def table_checks(
-    fp: Path, schema: Any, pair: list[str], extension: Sequence[str] = ()
+    fp: Path,
+    schema: Any,
+    pair: list[str],
+    extension: Sequence[str] = (),
+    disclosure: Disclosure | None = None,
 ) -> dict[str, Any]:
     """One streaming aggregate: the rows, the share of concept 0 or null in the standard and source concept
-    columns `pair` (what `prefer_source` chooses between), and counts of the `extension` columns."""
+    columns `pair` (what `prefer_source` chooses between), and counts of the `extension` columns, as
+    `disclosure` (shareable by default) shows them."""
+    d = disclosure or Disclosure()
     lf = load_raw_file(fp, schema)
     names = lf.collect_schema()
     present = [c for c in pair if c in names]
@@ -258,11 +222,7 @@ def table_checks(
         .row(0, named=True)
     )
     rows = row["rows"]
-    # A share whose count would reveal a count from 1 to 10 shows as that suppressed count instead.
-    shares = {}
-    for c in present if rows else []:
-        shown = suppress_counts({c: row[c]}, rows)[c]
-        shares[c] = round(row[c] / rows, 4) if shown == row[c] else shown
+    shares = {c: d.share(row[c], rows) for c in present if rows}
     few = [
         c
         for c, (i, _, _) in ext.items()
@@ -278,17 +238,22 @@ def table_checks(
     stats = {}
     for c, (i, _, dtype) in ext.items():
         counts = {k: row[f"{i}:{k}"] for k in EXTENSION_COUNTS if f"{i}:{k}" in row}
-        d = exact.get(c, row[f"{i}:distinct_approx"])
+        distinct = exact.get(c, row[f"{i}:distinct_approx"])
         # Distinct values bound the non-null rows, and the rest outside the counts, from below: when either is a
-        # hidden 1 to 10, so is the distinct count.
+        # hidden small count, so is the distinct count.
         hidden = any(
-            0 < m < 11 for m in (rows - counts["nulls"], rows - sum(counts.values()))
+            0 < m < d.min_cell
+            for m in (rows - counts["nulls"], rows - sum(counts.values()))
         )
         stats[c] = (
             {"dtype": str(dtype)}
-            | _counted(counts, rows)
+            | d.counted(counts, rows)
             | {
-                "distinct": ("<11" if d < 11 else None) if hidden else d,
+                "distinct": (
+                    (f"<{d.min_cell}" if distinct < d.min_cell else None)
+                    if hidden
+                    else distinct
+                ),
                 "distinct_exact": c in exact,
             }
         )
@@ -318,7 +283,11 @@ def midnight_decisions(
 
 
 def visit_end_moves(
-    root: Path, schema: Any, tables: list[str], rules: dict
+    root: Path,
+    schema: Any,
+    tables: list[str],
+    rules: dict,
+    disclosure: Disclosure | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Per table with rows known only at their visit's end (the `known_at_visit_end` rules), how many
     `billing_leak_guard` would move to that end (`moved`: dated before it) and how many it would leave (dated at or
@@ -350,7 +319,7 @@ def visit_end_moves(
             .row(0)
         )
         if n_known:
-            moves[t] = {"rows": rows} | _counted(
+            moves[t] = {"rows": rows} | (disclosure or Disclosure()).counted(
                 {"moved": n_moved, "not_moved": n_known - n_moved}, rows
             )
     return moves
@@ -440,9 +409,15 @@ def recommend(report: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
 
 
 def precheck(
-    input_dir: Path, output_dir: Path | None = None, omop_version: str | None = None
+    input_dir: Path,
+    output_dir: Path | None = None,
+    omop_version: str | None = None,
+    exact: bool = False,
+    min_cell: int = 11,
 ) -> dict[str, Any]:
-    """The pre-check report of the OMOP tables in `input_dir` (see the module docstring)."""
+    """The pre-check report of the OMOP tables in `input_dir` (see the module docstring): shareable, or with
+    `exact` every count (see `Disclosure`)."""
+    d = Disclosure(exact, min_cell)
     found = find_omop_root(input_dir)
     with tempfile.TemporaryDirectory() as tmp:
         root = unprefixed_view(found, Path(tmp) / "view")
@@ -498,6 +473,7 @@ def precheck(
                     schema,
                     pair,
                     tables[t].get("non_cdm_columns", []),
+                    d,
                 )
             except (pl.exceptions.PolarsError, OSError, ValueError) as e:
                 # The type only: a message may quote a value.
@@ -506,7 +482,7 @@ def precheck(
                 )
         decisions = midnight_decisions(root, schema, converted, Path(tmp))
         rules = load_pre_meds_config(chosen)[1].get("known_at_visit_end") or {}
-        moves = visit_end_moves(root, schema, converted, dict(rules))
+        moves = visit_end_moves(root, schema, converted, dict(rules), d)
         if any(m["moved"] for m in moves.values()):
             warnings.append(
                 "Rows known only at their visit's end (billing and claim records, discharge diagnoses) are dated "
@@ -521,6 +497,7 @@ def precheck(
             )
         rows = [tables[t]["rows"] for t in converted]
         report = {
+            "disclosure": d.describe(),
             "omop_version": {
                 "chosen": chosen,
                 "given": omop_version,
@@ -577,7 +554,7 @@ def format_report(
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
-        prog="omop-meds-precheck",
+        prog="OMOP_MEDS-precheck",
         description="Profile an OMOP input and this machine, and recommend OMOP_MEDS settings. "
         "Read-only; prints aggregates only.",
     )
@@ -589,9 +566,22 @@ def main(argv: list[str] | None = None) -> None:
         "--omop-version", help="the CDM version, if known (else guessed)"
     )
     parser.add_argument("--json", type=Path, help="also write the report as JSON here")
+    parser.add_argument(
+        "--exact",
+        action="store_true",
+        help="exact counts, without small-cell suppression; keep the report where the data is",
+    )
+    parser.add_argument(
+        "--min-cell",
+        type=int,
+        default=11,
+        help="smallest count a shareable report shows (default 11)",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
-    report = precheck(args.input_dir, args.output_dir, args.omop_version)
+    report = precheck(
+        args.input_dir, args.output_dir, args.omop_version, args.exact, args.min_cell
+    )
     if args.json:
         args.json.write_text(json.dumps(report, indent=2))
     print(format_report(report, args.input_dir, args.output_dir))

@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import polars as pl
+from OMOP_MEDS.postcheck import read_events
 import pytest
 from omop_run import run_omop
 from test_omop_versions import CDM
@@ -75,13 +76,7 @@ def runs(tmp_path_factory):
         "skip_stages=[sumeds_enrich]",
         "overrides=['++stage_cfg.visit_specialty_on_all_events=true']",
     )
-    events = {
-        run: pl.concat(
-            pl.read_parquet(fp)
-            for fp in sorted((tmp / run / "data").rglob("*.parquet"))
-        )
-        for run in ("on", "off", "all")
-    }
+    events = {run: read_events(tmp / run) for run in ("on", "off", "all")}
     return visits, events, pl.read_parquet(tmp / "on/metadata/codes.parquet")
 
 

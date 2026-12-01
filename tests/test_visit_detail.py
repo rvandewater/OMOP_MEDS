@@ -9,6 +9,7 @@ from omop_run import run_omop
 from test_omop_versions import CDM, _stage_demo_as
 
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS
+from OMOP_MEDS.postcheck import read_events
 
 ICU = "VISIT_DETAIL//Visit//OMOP4822460"
 CONCEPTS = {
@@ -119,9 +120,7 @@ def test_visit_detail_segments_become_start_and_end_events(tmp_path: Path, versi
         "skip_stages=[sumeds_enrich]",
         env={"OMOP_VERSION": version},
     )
-    events = pl.concat(
-        [pl.read_parquet(fp) for fp in sorted((cohort / "data").rglob("*.parquet"))]
-    )
+    events = read_events(cohort)
 
     details = events.filter(pl.col("table_name") == "visit_detail")
     starts = details.filter(pl.col("code").str.ends_with("//start"))

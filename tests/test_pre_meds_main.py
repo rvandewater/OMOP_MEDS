@@ -19,6 +19,7 @@ from OMOP_MEDS.omop_versions import load_pre_meds_tables
 from OMOP_MEDS.pre_meds import main as pre_meds_main
 from OMOP_MEDS.pre_meds_data_loader import load_raw_file
 from OMOP_MEDS.stages import PRE_MEDS_STAGE, pre_meds_config
+from OMOP_MEDS.postcheck import read_events
 
 DEMO_RESOURCES_DIR = Path(__file__).resolve().parent / "demo_resources"
 SCHEMA_5_3 = get_schema_loader(5.3)
@@ -503,9 +504,7 @@ def test_table_without_known_subjects_is_skipped(raw: Path, tmp_path: Path, capl
 
 
 def _meds_events(root: Path) -> pl.DataFrame:
-    return pl.concat(
-        [pl.read_parquet(f) for f in sorted((root / "data").rglob("*.parquet"))]
-    )
+    return read_events(root)
 
 
 def test_batched_pre_meds_output_converts_like_unbatched(tmp_path: Path):

@@ -11,6 +11,7 @@ from test_omop_versions import _stage_demo_as
 from OMOP_MEDS.pre_meds import main as pre_meds_main
 from OMOP_MEDS.pre_meds_utils import SPECIALTY_COLUMNS
 from OMOP_MEDS.stages import pre_meds_config
+from OMOP_MEDS.postcheck import read_events
 
 VERSION = "5.4"
 
@@ -22,9 +23,7 @@ def _stage_without_visits(raw: Path) -> Path:
 
 
 def _events(out: Path) -> pl.DataFrame:
-    return pl.concat(
-        pl.read_parquet(fp) for fp in sorted((out / "data").rglob("*.parquet"))
-    )
+    return read_events(out)
 
 
 @pytest.fixture(scope="module")

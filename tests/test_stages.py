@@ -29,6 +29,7 @@ import OMOP_MEDS.pre_meds
 from OMOP_MEDS import EVENT_CFG, PRE_MEDS_COMMON_CFG, __version__
 from OMOP_MEDS.omop_versions import load_pre_meds_tables
 from OMOP_MEDS.pre_meds import main as pre_meds_main
+from OMOP_MEDS.postcheck import read_events
 from OMOP_MEDS.stages import (
     CDM_METADATA_MAX_CHARS,
     CDM_METADATA_MAX_ROWS,
@@ -58,9 +59,7 @@ def plain_cohort(tmp_path_factory, raw: Path) -> Path:
 
 
 def _events(cohort: Path) -> pl.DataFrame:
-    df = pl.concat(
-        [pl.read_parquet(fp) for fp in sorted((cohort / "data").rglob("*.parquet"))]
-    )
+    df = read_events(cohort)
     return df.sort(df.columns, nulls_last=True)
 
 

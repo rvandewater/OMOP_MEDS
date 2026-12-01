@@ -156,7 +156,8 @@ def test_precheck_given_version_and_cli(synthetic: Path, tmp_path: Path, capsys)
 
 def test_precheck_extension_columns(synthetic: Path, tmp_path: Path, capsys):
     """Counts and shares of extension columns, of converted and other tables, with 1 to 10 shown as "<11", a
-    count whose complement is 1 to 10 as ">rows-11", and exact distinct counts of few categories."""
+    count whose complement is 1 to 10 as ">rows-11" (a share as "all but <11 rows"), and exact distinct counts
+    of few categories."""
     # care_site, a CSV with upper-case headers: 15 null, 12 empty (quoted or blank), 3 "0", 30 values.
     values = [""] * 15 + ['""'] * 6 + ["  "] * 6 + ["0"] * 3 + [SECRET] * 30
     (synthetic / "care_site.csv").write_text(
@@ -218,7 +219,7 @@ def test_precheck_extension_columns(synthetic: Path, tmp_path: Path, capsys):
         "distinct_exact": True,
     }
     assert visits["zero_or_null_concepts"] == {
-        "visit_concept_id": ">39",
+        "visit_concept_id": "all but <11 rows",
         "visit_source_concept_id": 1.0,
     }
     location = tables["location"]["extension_columns"]
@@ -268,7 +269,7 @@ def test_precheck_extension_columns(synthetic: Path, tmp_path: Path, capsys):
         "      xtn_rare: String, nulls >29, empty 0 (0.0), zero_strings 0 (0.0), <11 distinct"
         in out
     )
-    assert "visit_concept_id: '>39'" in out
+    assert "visit_concept_id: all but <11 rows" in out
     assert SECRET not in out and SECRET not in json_fp.read_text()
 
 

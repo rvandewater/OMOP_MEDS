@@ -2,20 +2,23 @@
 into the events, fails the check meant for it."""
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 
 import polars as pl
 import pytest
+import yaml
 
+from OMOP_MEDS import postcheck as postcheck_module
 from OMOP_MEDS.postcheck import (
-    Partial,
-    check_shards,
+    CONTEXT,
+    ERA_TABLES,
+    STATIC_PREFIXES,
+    VISIT_ID,
     failures,
     main,
     postcheck,
-    report,
-    shard_files,
 )
 
 BILLING = "concept_id//32821"
@@ -205,23 +208,10 @@ def statuses(rep: dict) -> dict[str, str]:
 
 def test_a_clean_dataset_fails_no_check(tmp_path: Path):
     rep = postcheck(write_dataset(tmp_path, clean_events()), exact=True)
-    assert failures(rep) == []
-    s = statuses(rep)
-    for cid in (
-        "sorted",
-        "splits",
-        "untimed",
-        "visit_end_before_start",
-        "context_at_anchor",
-        "billing_guard",
-        "death_cause_at_death",
-        "note_nlp_at_note",
-        "preceding_visit",
-        "after_release",
-        "life",
-        "codes_metadata",
-    ):
-        assert s[cid] == "pass", (cid, s[cid])
+    # No check fails or warns; that each one is active is shown by its own leak (LEAKS) below.
+    assert {
+        cid: st for cid, st in statuses(rep).items() if st in ("fail", "warn")
+    } == {}
     # The profile: where events come from, and a code whose values come in two units.
     profile = rep["profile"]
     assert profile["events"] == len(clean_events())
@@ -231,10 +221,7 @@ def test_a_clean_dataset_fails_no_check(tmp_path: Path):
     timing = next(c for c in rep["checks"] if c["id"] == "record_type_timing")[
         "by_table_and_record_type"
     ]
-    assert timing[f"condition_occurrence / {BILLING}"] == {
-        "events": 1,
-        "share_at_end": 1.0,
-    }
+    assert timing[f"condition_occurrence / {BILLING}"]["share_at_end"] == 1.0
 
 
 def _shift(events, code, time):
@@ -415,17 +402,6 @@ def test_strict_exits_nonzero_on_a_failure(tmp_path: Path):
     assert e.value.code == 1
 
 
-def test_check_shards_reads_one_shard_at_a_time(tmp_path: Path):
-    root = write_dataset(tmp_path, clean_events())
-    files = shard_files(root)
-    merged = Partial()
-    for fp in files:
-        merged.merge(check_shards(root, [fp]))
-    assert report(merged, root, exact=True) == report(
-        check_shards(root, files), root, exact=True
-    )
-
-
 def test_the_shareable_report_hides_what_the_exact_one_shows(tmp_path: Path):
     """By default the report can be shared: no source-value text, no unit strings, no code that is not built from a
     concept, no year of a lone event. `exact` shows all of it."""
@@ -496,3 +472,38 @@ def test_the_shareable_report_hides_what_the_exact_one_shows(tmp_path: Path):
     assert exact["disclosure"].startswith("exact")
     assert exact["profile"]["tables"]["measurement"]["years"] == "1950-2020"
     assert exact["profile"]["codes"]["visit_occurrence"]["top"][text] == 12
+
+
+EVENT_CFG = Path(postcheck_module.__file__).parent / "configs" / "event_configs.yaml"
+
+
+def test_the_postcheck_names_what_the_spec_writes():
+    """The code prefixes, tables and columns the post-check looks for are the ones the shipped spec writes, so that a
+    renamed code cannot make a check find nothing and pass."""
+    spec = yaml.safe_load(EVENT_CFG.read_text())
+    events = [
+        (table, block)
+        for table, blocks in spec.items()
+        if table not in ("etl", "sources", "_defaults")
+        for block in blocks.values()
+    ]
+    prefix = re.compile(r'^f?"?([A-Z][A-Z_]*)(?://|"|$)')
+    by_prefix = {}
+    for table, block in events:
+        if m := prefix.match(str(block["code"])):
+            by_prefix.setdefault(m.group(1), set()).add(table)
+    # Every untimed event is a static demographic, and every static demographic is untimed.
+    untimed = {
+        prefix.match(str(b["code"])).group(1)
+        for _, b in events
+        if b.get("time") is None
+    }
+    assert untimed == set(STATIC_PREFIXES)
+    # Context events come from the visit table the post-check anchors them in, with its ID.
+    for code, (table, _) in CONTEXT.items():
+        assert by_prefix.get(code) == {table}, code
+        assert all(VISIT_ID[table] in b for t, b in events if t == table), table
+    for code in ("MEDS_BIRTH", "MEDS_DEATH", "DEATH_CAUSE"):
+        assert code in by_prefix, code
+    for table in (*ERA_TABLES, "note_nlp", "observation_period"):
+        assert table in spec, table

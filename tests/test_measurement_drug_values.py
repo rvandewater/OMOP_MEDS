@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import polars as pl
+from OMOP_MEDS.postcheck import read_events
 import pytest
 from omop_run import run_omop
 from test_concept_values import CONCEPTS
@@ -112,9 +113,7 @@ def events(tmp_path_factory) -> pl.DataFrame:
         "skip_stages=[sumeds_enrich]",
         env={"OMOP_VERSION": "5.4"},
     )
-    return pl.concat(
-        pl.read_parquet(fp) for fp in sorted((tmp / "out" / "data").rglob("*.parquet"))
-    )
+    return read_events(tmp / "out")
 
 
 def _table(events: pl.DataFrame, table: str, suffix: str = "") -> pl.DataFrame:

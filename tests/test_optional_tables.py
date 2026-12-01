@@ -15,7 +15,7 @@ from omop_run import run_omop
 from test_omop_versions import CDM, _stage_demo_as
 
 from OMOP_MEDS.pre_meds import OPTIONAL_TABLES
-from OMOP_MEDS.postcheck import note_nlp_counts
+from OMOP_MEDS.postcheck import note_nlp_counts, read_events
 from OMOP_MEDS.pre_meds import main as pre_meds_main
 from OMOP_MEDS.stages import pre_meds_config
 
@@ -160,10 +160,7 @@ def _stage(version: str, raw: Path) -> Path:
 
 
 def _events(out: Path) -> pl.DataFrame:
-    return pl.concat(
-        [pl.read_parquet(fp) for fp in sorted((out / "data").rglob("*.parquet"))],
-        how="diagonal_relaxed",
-    )
+    return read_events(out)
 
 
 def _provenance(out: Path) -> dict:

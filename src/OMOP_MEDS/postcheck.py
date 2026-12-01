@@ -20,19 +20,27 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import re
 import sys
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+import tempfile
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 
+from .disclosure import Disclosure
+from .omop_versions import get_schema_loader
+from .pre_meds import find_omop_root, unprefixed_view
+from .pre_meds_data_loader import load_raw_file
+from .pre_meds_utils import get_table_path, join_concept_lookups
+
 logger = logging.getLogger(__name__)
 
 PARTIAL_FORMAT = 1
+#: The schema the concept table is read in; it is the same in every supported CDM version.
+DEFAULT_SCHEMA = "5.4"
 #: Codes whose events carry no time: the static demographics (`person`).
 STATIC_PREFIXES = ("GENDER", "RACE", "ETHNICITY")
 VISIT_TABLES = ("visit_occurrence", "visit_detail")
@@ -132,6 +140,14 @@ def shard_files(meds_dir: Path) -> list[Path]:
     return sorted((meds_dir / "data").rglob("*.parquet"))
 
 
+def read_events(meds_dir: Path) -> pl.DataFrame:
+    """Every event of the dataset in `meds_dir` in one frame, for small datasets such as the tests' (the post-check
+    itself reads one shard at a time)."""
+    return pl.concat(
+        [pl.read_parquet(fp) for fp in shard_files(meds_dir)], how="diagonal_relaxed"
+    )
+
+
 def _col(schema: pl.Schema, name: str, dtype: pl.DataType = pl.String) -> pl.Expr:
     return pl.col(name) if name in schema else pl.lit(None, dtype).alias(name)
 
@@ -148,13 +164,20 @@ def visit_intervals(
     events: pl.LazyFrame, table: str = "visit_occurrence"
 ) -> pl.LazyFrame:
     """Each visit's (or `visit_detail` segment's) start and end, from its //start and //end events: `subject_id`,
-    its ID column, `start`, `end`."""
+    its ID column (a segment's visit too), `start`, `end`."""
     vid = VISIT_ID[table]
     side = pl.col("code").str.extract(r"//(start|end)$")
+    visit = (
+        [pl.col("visit_occurrence_id").first()]
+        if vid != "visit_occurrence_id"
+        and "visit_occurrence_id" in events.collect_schema()
+        else []
+    )
     return (
         events.filter((pl.col("table_name") == table) & side.is_not_null())
         .group_by("subject_id", vid)
         .agg(
+            *visit,
             start=pl.col("time").filter(side == "start").min(),
             end=pl.col("time").filter(side == "end").max(),
         )
@@ -268,23 +291,56 @@ def visit_timing(
     )
 
 
+def guard_codes(
+    rules: Mapping[str, Iterable[int]], concept_df: pl.LazyFrame | None = None
+) -> dict[str, set[str]]:
+    """The `record_type` and `condition_status` codes of `billing_leak_guard`'s `rules` (`known_at_visit_end`),
+    built as the conversion builds them (`join_concept_lookups`): `vocabulary_id//concept_code` for a concept in
+    `concept_df` (the OMOP concept table), `concept_id//<id>` for one missing from it.
+
+    Examples:
+        >>> concept = pl.LazyFrame({"concept_id": [32821], "vocabulary_id": ["Type Concept"],
+        ...                         "concept_code": ["OMOP4976890"]})
+        >>> codes = guard_codes({"type_concept_id": [32821, 32019]}, concept)
+        >>> sorted(codes["record_type"]), codes["condition_status"]
+        (['Type Concept//OMOP4976890', 'concept_id//32019', 'concept_id//32821'], set())
+    """
+    out = {}
+    for column, key in (
+        ("type_concept_id", "record_type"),
+        ("condition_status_concept_id", "condition_status"),
+    ):
+        ids = [int(i) for i in rules.get(column, [])]
+        # Without the concept, the conversion keeps the ID.
+        codes = {f"concept_id//{i}" for i in ids}
+        if ids and concept_df is not None:
+            lookup = pl.LazyFrame(
+                {"guard_concept_id": ids}, schema={"guard_concept_id": pl.Int64}
+            )
+            built = join_concept_lookups(
+                lookup, concept_df, {"guard_concept_id": "code"}
+            )
+            codes |= set(
+                _collect(built.select("guard_code"))["guard_code"].drop_nulls()
+            )
+        out[key] = codes
+    return out
+
+
 def guarded_inside_stay(
     timing: Iterable[tuple[str, str | None, str | None, str, float]],
-    rules: dict[str, Iterable[int]],
-    names: dict[str, int] | None = None,
+    codes: Mapping[str, set[str]],
 ) -> dict[tuple[str, str | None, str | None], dict[str, float]]:
-    """Of `visit_timing` rows (table, record type, condition status, timing, n): the groups of `billing_leak_guard`'s
-    `rules` (`known_at_visit_end`) with events dated before their visit's end (`inside`), and their `n`. Record types
-    are matched to the rules' concept IDs as `concept_id//<id>`, or through `names` (`vocabulary_id//concept_code`
-    -> concept ID)."""
-    ids = {int(i) for i in rules.get("type_concept_id", [])}
-    status_ids = {int(i) for i in rules.get("condition_status_concept_id", [])}
-    names = names or {}
+    """Of `visit_timing` rows (table, record type, condition status, timing, n): the groups whose record type, or
+    condition status, is one of `billing_leak_guard`'s (`guard_codes`) with events dated before their visit's end
+    (`inside`), and their `n`."""
+    types, statuses = (
+        codes.get("record_type", set()),
+        codes.get("condition_status", set()),
+    )
     groups: dict[tuple, dict[str, float]] = defaultdict(lambda: {"inside": 0, "n": 0})
     for table, rtype, cstatus, cls, n in timing:
-        if _guarded(rtype, ids, names) or (
-            table == "condition_occurrence" and _guarded(cstatus, status_ids, names)
-        ):
+        if rtype in types or (table == "condition_occurrence" and cstatus in statuses):
             g = groups[(table, rtype, cstatus)]
             g["n"] += n
             if cls in ("before_start", "during"):
@@ -624,117 +680,23 @@ def check_shards(meds_dir: Path, files: Sequence[Path]) -> Partial:
 # The report: the checks and the profile, from merged counts and metadata/.
 
 
-def suppress(n: float, min_cell: int) -> int | str:
-    n = int(n)
-    return f"<{min_cell}" if 0 < n < min_cell else n
-
-
-def _share(a: float, b: float) -> float | None:
-    return round(a / b, 4) if b else None
-
-
-#: Text a code, record type or status can carry from the export: `<column>_source_value//<text>`.
-SOURCE_TEXT = re.compile(r"(_source_value)//.*$")
-
-
-class Disclosure:
-    """What the report shows of the counts: everything (`exact`, to read where the data is), or what can be shared.
-
-    Shareable: counts from 1 to `min_cell - 1` are shown as `"<min_cell"`; a share whose rows (or whose complement,
-    or whose whole) are fewer than `min_cell` is shown as such, so that it cannot give back a suppressed count;
-    years are listed, and the span of a table given, only from years with at least `min_cell` events; the text of
-    source values in codes, record types and statuses is replaced by `<text>`; only codes built from a concept
-    (described in `codes.parquet`) are listed by name; units are counted but not named.
-
-    Examples:
-        >>> d = Disclosure(exact=False)
-        >>> d.count(5), d.count(12), d.share(5, 1000), d.share(995, 1000), d.share(500, 1000), d.share(1, 4)
-        ('<11', 12, '<11 rows', 'all but <11 rows', 0.5, '<11 rows')
-        >>> d.label("record_type_source_value//Dr. X's billing")
-        'record_type_source_value//<text>'
-        >>> e = Disclosure(exact=True)
-        >>> e.count(5), e.share(5, 1000), e.label("x_source_value//y")
-        (5, 0.005, 'x_source_value//y')
-    """
-
-    def __init__(
-        self, exact: bool = False, min_cell: int = 11, described: set[str] | None = None
-    ) -> None:
-        self.exact = exact
-        self.min_cell = 0 if exact else min_cell
-        self.described = described or set()
-
-    def count(self, n: float) -> int | str:
-        return suppress(n, self.min_cell)
-
-    def share(self, a: float, b: float) -> float | str | None:
-        if not b:
-            return None
-        m = self.min_cell
-        if b < m or 0 < a < m:
-            return f"<{m} rows"
-        if 0 < b - a < m:
-            return f"all but <{m} rows"
-        return round(a / b, 4)
-
-    def label(self, text: str | None) -> str | None:
-        return (
-            text if self.exact or text is None else SOURCE_TEXT.sub(r"\1//<text>", text)
-        )
-
-    def listable(self, code: str) -> bool:
-        return self.exact or code in self.described
-
-    def describe(self) -> str:
-        if self.exact:
-            return (
-                "exact: exact counts, source-value text, all codes and unit strings. Keep it where the data is; "
-                "do not share it or paste it into outside services. Without --exact, the report is shareable."
+def omop_guard_codes(
+    omop_dir: Path | None, rules: Mapping[str, Iterable[int]]
+) -> tuple[dict[str, set[str]], bool]:
+    """`guard_codes` with the concept table of the OMOP input in `omop_dir`, read as the conversion reads it (any
+    layout it accepts); and whether that table was found."""
+    if omop_dir is None or not rules:
+        return guard_codes(rules), False
+    with tempfile.TemporaryDirectory() as tmp:
+        root = unprefixed_view(find_omop_root(omop_dir), Path(tmp) / "view")
+        fp = get_table_path(root, "concept")
+        concept = load_raw_file(fp, get_schema_loader(DEFAULT_SCHEMA)) if fp else None
+        if concept is None:
+            logger.warning(
+                "postcheck: no concept table in --omop-dir; record types are matched by concept_id// only"
             )
-        return (
-            f"shareable: counts 1-{self.min_cell - 1} shown as '<{self.min_cell}', shares of fewer than "
-            f"{self.min_cell} rows hidden, years only with {self.min_cell}+ events, source-value text replaced by "
-            "<text>, only concept-built codes named, units not named. Check your data use agreement before sharing."
-        )
-
-
-def _type_concept_names(omop_dir: Path | None, ids: set[int]) -> dict[str, int]:
-    """`vocabulary_id//concept_code` -> concept_id of `ids`, from the OMOP concept table, if given."""
-    if omop_dir is None or not ids:
-        return {}
-    candidates = [*omop_dir.glob("concept.*"), *omop_dir.glob("concept/*")]
-    files = [
-        f
-        for f in candidates
-        if f.suffix in (".parquet", ".csv") or f.name.endswith(".csv.gz")
-    ]
-    if not files:
-        logger.warning(
-            "postcheck: no concept table in --omop-dir; record types are matched by concept_id// only"
-        )
-        return {}
-    if files[0].suffix == ".parquet" or files[0].is_dir():
-        lf = pl.scan_parquet([f for f in files if f.suffix == ".parquet"])
-    else:
-        lf = pl.scan_csv(files[0], infer_schema=False)
-    names = {c.lower(): c for c in lf.collect_schema().names()}
-    df = _collect(
-        lf.select(
-            pl.col(names["concept_id"]).cast(pl.Int64).alias("concept_id"),
-            pl.col(names["vocabulary_id"]).cast(pl.String).alias("vocabulary_id"),
-            pl.col(names["concept_code"]).cast(pl.String).alias("concept_code"),
-        ).filter(pl.col("concept_id").is_in(list(ids)))
-    )
-    return {f"{v}//{c}": i for i, v, c in df.iter_rows()}
-
-
-def _guarded(value: str | None, ids: set[int], names: dict[str, int]) -> bool:
-    if value is None:
-        return False
-    if value.startswith("concept_id//"):
-        tail = value.removeprefix("concept_id//")
-        return tail.isdigit() and int(tail) in ids
-    return names.get(value) in ids
+            return guard_codes(rules), False
+        return guard_codes(rules, concept), True
 
 
 def _check(
@@ -929,14 +891,12 @@ def report(
         t, rtype, status_, cls = _unkey(k)
         timing[(t, rtype, status_)][cls] += v
     rules = settings.get("known_at_visit_end") or {}
-    ids = {int(i) for i in rules.get("type_concept_id", [])}
-    status_ids = {int(i) for i in rules.get("condition_status_concept_id", [])}
-    names = _type_concept_names(omop_dir, ids | status_ids)
+    codes, concepts_found = omop_guard_codes(omop_dir, rules)
     rows = [
         (t, r, st, cls, n) for (t, r, st), by in timing.items() for cls, n in by.items()
     ]
     early_guarded: dict[str, dict[str, Any]] = {}
-    for (t, rtype, cstatus), g in guarded_inside_stay(rows, rules, names).items():
+    for (t, rtype, cstatus), g in guarded_inside_stay(rows, codes).items():
         label = f"{t} / {d.label(rtype)}" + (
             f" / {d.label(cstatus)}" if cstatus else ""
         )
@@ -945,7 +905,7 @@ def report(
             "share": d.share(g["inside"], g["n"]),
         }
     guard_on = settings.get("billing_leak_guard")
-    resolvable = bool(names) or any(
+    resolvable = concepts_found or any(
         r and r.startswith("concept_id//") for (_, r, _) in timing
     )
     checks.append(
@@ -958,7 +918,7 @@ def report(
                 else (
                     "fail"
                     if early_guarded
-                    else ("pass" if resolvable or not ids else "skipped")
+                    else ("pass" if resolvable or not rules else "skipped")
                 )
             ),
             "With billing_leak_guard on, billing and claim records and discharge diagnoses are moved to their "
@@ -1200,7 +1160,14 @@ def report(
             )
             if k in settings
         },
-        "disclosure": d.describe(),
+        "disclosure": d.describe(
+            [
+                f"years only with {d.min_cell}+ events",
+                "source-value text replaced by <text>",
+                "only concept-built codes named",
+                "units not named",
+            ]
+        ),
         "shards": len(p.shards),
         "status": ("info", "skipped", "pass", "warn", "fail")[worst],
         "checks": checks,

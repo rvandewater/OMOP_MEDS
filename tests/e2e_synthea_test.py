@@ -23,7 +23,13 @@ import requests
 from meds import CodeMetadataSchema
 from omop_run import run_omop
 
-from OMOP_MEDS.postcheck import STATIC_PREFIXES, failures, postcheck, untimed_events
+from OMOP_MEDS.postcheck import (
+    STATIC_PREFIXES,
+    failures,
+    postcheck,
+    read_events,
+    untimed_events,
+)
 
 pytestmark = pytest.mark.synthea
 
@@ -164,9 +170,7 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
     assert dataset["etl_name"] == "OMOP_MEDS"
     assert dataset["omop_meds"]["omop_version"] == omop_version
 
-    data_files = sorted((cohort / "data").rglob("*.parquet"))
-    assert data_files, f"No MEDS data shards under {cohort / 'data'}"
-    events = pl.concat([pl.read_parquet(fp) for fp in data_files]).with_columns(
+    events = read_events(cohort).with_columns(
         pl.col("code").str.split("//").list.first().alias("code_prefix")
     )
 

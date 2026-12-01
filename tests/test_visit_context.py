@@ -10,7 +10,13 @@ from omop_run import run_omop
 from test_omop_versions import CDM
 from test_visit_detail import _stage, _write_export
 
-from OMOP_MEDS.postcheck import context_counts, death_cause_counts
+from OMOP_MEDS.postcheck import (
+    VISIT_ID,
+    context_counts,
+    death_cause_counts,
+    read_events,
+    visit_intervals,
+)
 
 # concept_id: (concept_name, vocabulary_id, concept_code)
 CONCEPTS = {
@@ -159,9 +165,7 @@ def _run(
     if overrides:
         args.append(f"overrides=[{','.join(repr(o) for o in overrides)}]")
     run_omop(tmp / "out", raw, *args, env={"OMOP_VERSION": version})
-    events = pl.concat(
-        pl.read_parquet(fp) for fp in sorted((tmp / "out" / "data").rglob("*.parquet"))
-    )
+    events = read_events(tmp / "out")
     codes = pl.read_parquet(tmp / "out" / "metadata" / "codes.parquet")
     return events, codes, staged
 
@@ -380,23 +384,18 @@ def test_unknown_times_never_place_context_before_it_is_known(unknown_midnights_
     for kind in (context, procedure_ends, deaths):
         assert kind.filter(~end_of_day).height == 0
 
-    def anchors(table: str, suffix: str) -> pl.DataFrame:
-        key = "visit_detail_id" if table == "visit_detail" else "visit_occurrence_id"
-        return events.filter(
-            (pl.col("table_name") == table) & pl.col("code").str.ends_with(suffix)
-        ).select(key, anchor="time")
-
     # The same checks as the post-check's on real builds (OMOP_MEDS.postcheck).
     anchored = context_counts(events.lazy())
     for table, prefix in (("visit_occurrence", ""), ("visit_detail", "VISIT_DETAIL_")):
-        key = "visit_detail_id" if table == "visit_detail" else "visit_occurrence_id"
+        key = VISIT_ID[table]
+        intervals = visit_intervals(events.lazy(), table).collect()
         admitted = context.filter(
             pl.col("code").str.starts_with(f"{prefix}ADMITTED_FROM//")
         )
         discharged = context.filter(
             pl.col("code").str.starts_with(f"{prefix}DISCHARGED_TO//")
         )
-        starts = admitted.join(anchors(table, "//start"), on=key)
+        starts = admitted.join(intervals.select(key, anchor="start"), on=key)
         assert (
             starts.height
             == admitted.height
