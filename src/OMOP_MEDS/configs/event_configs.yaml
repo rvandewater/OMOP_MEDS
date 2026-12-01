@@ -67,7 +67,7 @@ sources:
 # billing record, claim, lab, ...), and `condition_status` a diagnosis's status (admitting, primary, discharge,
 # ...); see docs/convert/record-type.md. Both are known when the row is: but billing and claim rows and
 # discharge-type diagnoses are coded at or after discharge, and often dated at the visit's start. Their times
-# leak, and with them these columns, unless `billing_leak_guard` moves them to the visit's end (off by default).
+# leak, and with them these columns, unless `billing_leak_guard` moves them to the visit's end (on by default).
 _defaults:
   subject_id: $person_id
 

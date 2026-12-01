@@ -133,13 +133,20 @@ def runs(tmp_path_factory) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """The raw visits and the events with `midnight_is_unknown_time` true and with the default (false)."""
     tmp = tmp_path_factory.mktemp("unknown_midnight")
     raw = _stage_with_midnights(tmp / "raw")
+    # Without the billing leak guard, which moves the demo's billed rows and discharge summaries to their visit's
+    # end: these tests are about midnights.
     run_omop(
         tmp / "on",
         raw,
         "skip_stages=[sumeds_enrich]",
-        "overrides=['++stage_cfg.midnight_is_unknown_time=true']",
+        "overrides=['++stage_cfg.midnight_is_unknown_time=true','++stage_cfg.billing_leak_guard=false']",
     )
-    run_omop(tmp / "off", raw, "skip_stages=[sumeds_enrich]")
+    run_omop(
+        tmp / "off",
+        raw,
+        "skip_stages=[sumeds_enrich]",
+        "overrides=['++stage_cfg.billing_leak_guard=false']",
+    )
     visits = pl.read_csv(raw / "visit_occurrence.csv", try_parse_dates=True)
     return visits, _events(tmp / "on"), _events(tmp / "off")
 
@@ -273,11 +280,12 @@ def test_auto_treats_only_the_midnights_of_date_only_type_concepts_as_unknown(tm
         .otherwise("observation_datetime"),
     )
     observations.write_csv(raw / "observation.csv")
+    # Without the billing leak guard, which would move the demo's billed observations to their visit's end.
     run_omop(
         tmp_path / "auto",
         raw,
         "skip_stages=[sumeds_enrich]",
-        "overrides=['++stage_cfg.midnight_is_unknown_time=auto']",
+        "overrides=['++stage_cfg.midnight_is_unknown_time=auto','++stage_cfg.billing_leak_guard=false']",
     )
 
     record = json.loads((tmp_path / "auto/metadata/dataset.json").read_text())[

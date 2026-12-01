@@ -797,17 +797,17 @@ def main(cfg: DictConfig) -> None:
         )
 
     # Rows known only at their visit's end (billing and claim records, discharge diagnoses) are moved there with
-    # `billing_leak_guard`; off by default. The visits' ends are read once, lazily, when first needed.
+    # `billing_leak_guard`; on by default. The visits' ends are read once, lazily, when first needed.
     leak_guard_rules = (
         OmegaConf.to_container(common.get("known_at_visit_end") or {})
-        if cfg.get("billing_leak_guard", False)
+        if cfg.get("billing_leak_guard", True)
         else {}
     )
     if not leak_guard_rules:
-        logger.info(
-            "billing_leak_guard=false (default): billing and claim records and discharge diagnoses keep their "
-            "times, often the visit's start, though they are coded at or after discharge; omop-meds-precheck "
-            "counts the rows the guard would move."
+        logger.warning(
+            "billing_leak_guard is off: billing and claim records and discharge diagnoses keep their times, often "
+            "the visit's start, though they are coded at or after discharge; omop-meds-precheck counts the rows "
+            "the guard would move."
         )
     visit_end_lookup: pl.LazyFrame | bool | None = None
 
@@ -825,8 +825,14 @@ def main(cfg: DictConfig) -> None:
                 )
                 visit_end_lookup = False
                 return table_df
-            # The visits' ends as their end events have them, unknown midnights included.
-            visit_end_lookup = visit_ends(null_midnights(visit_df, "visit_occurrence"))
+            # The visits' ends as their end events have them: unknown midnights nulled and an end before the start
+            # corrected, as for the visit_occurrence rows themselves.
+            visit_end_lookup = visit_ends(
+                correct_end_before_start(
+                    null_midnights(visit_df, "visit_occurrence"),
+                    END_BEFORE_START_TABLES["visit_occurrence"],
+                )
+            )
         return move_to_visit_end(table_df, visit_end_lookup, leak_guard_rules)
 
     def join_event_context(table: str, table_df: pl.LazyFrame) -> pl.LazyFrame:

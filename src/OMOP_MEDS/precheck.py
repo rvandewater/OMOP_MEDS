@@ -39,7 +39,9 @@ from .pre_meds import decide_unknown_midnights, find_omop_root, unprefixed_view
 from .pre_meds_data_loader import ShardedTableDataLoader, load_raw_file
 from .pre_meds_utils import (
     ADMISSION_ID,
+    END_BEFORE_START_TABLES,
     VISIT_TABLES,
+    correct_end_before_start,
     get_table_path,
     known_at_visit_end,
     move_to_visit_end,
@@ -321,11 +323,16 @@ def visit_end_moves(
     """Per table with rows known only at their visit's end (the `known_at_visit_end` rules), how many
     `billing_leak_guard` would move to that end (`moved`: dated before it) and how many it would leave (dated at or
     after it, or without a visit end), as suppressed counts and shares of the table's rows. One streaming
-    aggregate per table, with the code a run uses (`move_to_visit_end`); midnights are taken as they are."""
+    aggregate per table, with the code a run uses (`move_to_visit_end`, with visit ends before their start
+    corrected); midnights are taken as they are."""
     visit_fp = get_table_path(root, "visit_occurrence")
     if not rules or visit_fp is None:
         return {}
-    ends = visit_ends(load_raw_file(visit_fp, schema))
+    ends = visit_ends(
+        correct_end_before_start(
+            load_raw_file(visit_fp, schema), END_BEFORE_START_TABLES["visit_occurrence"]
+        )
+    )
     moves = {}
     for t in tables:
         fp = get_table_path(root, t)
@@ -504,7 +511,8 @@ def precheck(
             warnings.append(
                 "Rows known only at their visit's end (billing and claim records, discharge diagnoses) are dated "
                 f"before it in {sorted(t for t, m in moves.items() if m['moved'])}: they leak into predictions "
-                "during the stay unless ++stage_cfg.billing_leak_guard=true moves them (see visit_end_moves)."
+                "during the stay unless billing_leak_guard (on by default) moves them to that end; keep it on "
+                "(see visit_end_moves)."
             )
         missing_vocab = [t for t in VOCABULARY_TABLES if t not in tables]
         if missing_vocab:

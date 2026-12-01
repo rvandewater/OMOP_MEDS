@@ -109,6 +109,7 @@ def _stage(raw: Path) -> pl.DataFrame:
 def runs(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("leak_guard")
     conditions = _stage(tmp / "raw")
+    # The guard is on by default; "unguarded" turns it off.
     run_omop(
         tmp / "default",
         tmp / "raw",
@@ -116,10 +117,10 @@ def runs(tmp_path_factory):
         env={"OMOP_VERSION": "5.4"},
     )
     run_omop(
-        tmp / "guard",
+        tmp / "unguarded",
         tmp / "raw",
         "skip_stages=[sumeds_enrich]",
-        "overrides=['++stage_cfg.billing_leak_guard=true']",
+        "overrides=['++stage_cfg.billing_leak_guard=false']",
         env={"OMOP_VERSION": "5.4"},
     )
     events = {
@@ -127,11 +128,11 @@ def runs(tmp_path_factory):
             pl.read_parquet(fp)
             for fp in sorted((tmp / run / "data").rglob("*.parquet"))
         )
-        for run in ("default", "guard")
+        for run in ("default", "unguarded")
     }
     datasets = {
         run: json.loads((tmp / run / "metadata" / "dataset.json").read_text())
-        for run in ("default", "guard")
+        for run in ("default", "unguarded")
     }
     return tmp / "raw", conditions, events, datasets
 
@@ -199,17 +200,20 @@ def test_conditions_carry_their_status(runs):
 
 def test_the_guard_moves_only_rows_known_at_their_visits_end(runs):
     _, conditions, events, _ = runs
-    default, guard = events["default"], events["guard"]
+    unguarded, guard = events["unguarded"], events["default"]
     assert conditions["moved"].sum() == N_BILLED + 1
-    visit_ends = default.filter(
+    visit_ends = unguarded.filter(
         (pl.col("table_name") == "visit_occurrence")
         & pl.col("code").str.ends_with("//end")
     ).select("visit_occurrence_id", visit_end="time")
-    known = (pl.col("record_type") == BILLING_RECORD_TYPE) | (
-        pl.col("condition_status") == "Condition Status//TEST_DISCHARGE"
+    known = (
+        (pl.col("record_type") == BILLING_RECORD_TYPE)
+        | (pl.col("condition_status") == "Condition Status//TEST_DISCHARGE")
+        # The demo's discharge notes have the retired Note Type "Discharge summary", missing from its concepts.
+        | (pl.col("record_type") == "concept_id//44814637")
     )
     expected = (
-        default.join(visit_ends, on="visit_occurrence_id", how="left")
+        unguarded.join(visit_ends, on="visit_occurrence_id", how="left")
         .with_columns(
             time=pl.when(known & ~pl.col("table_name").is_in(["visit_occurrence"]))
             .then(pl.max_horizontal("time", "visit_end"))
@@ -217,14 +221,14 @@ def test_the_guard_moves_only_rows_known_at_their_visits_end(runs):
         )
         .drop("visit_end")
     )
-    # Every event of a billing record (the demo has billed observations too) and of a discharge diagnosis is at
-    # or after its visit's end; nothing else moves.
+    # Every event of a billing record (the demo has billed observations too), of a discharge diagnosis and of a
+    # discharge summary is at or after its visit's end; nothing else moves.
     assert expected.sort(pl.all()).equals(guard.select(expected.columns).sort(pl.all()))
-    assert not default.sort(pl.all()).equals(
-        guard.select(default.columns).sort(pl.all())
+    assert not unguarded.sort(pl.all()).equals(
+        guard.select(unguarded.columns).sort(pl.all())
     )
     # Of the conditions, the billed rows with a visit dated before its end, and the discharge diagnosis.
-    moved = default.join(visit_ends, on="visit_occurrence_id").filter(
+    moved = unguarded.join(visit_ends, on="visit_occurrence_id").filter(
         (pl.col("code") == f"{DIABETES}//start")
         & known
         & (pl.col("visit_end") > pl.col("time"))
@@ -238,9 +242,9 @@ def test_the_guard_moves_only_rows_known_at_their_visits_end(runs):
 
 def test_the_guard_and_its_rules_are_recorded(runs):
     _, _, _, datasets = runs
-    assert datasets["default"]["omop_meds"]["billing_leak_guard"] is False
-    assert "known_at_visit_end" not in datasets["default"]["omop_meds"]
-    guard = datasets["guard"]["omop_meds"]
+    assert datasets["unguarded"]["omop_meds"]["billing_leak_guard"] is False
+    assert "known_at_visit_end" not in datasets["unguarded"]["omop_meds"]
+    guard = datasets["default"]["omop_meds"]
     assert guard["billing_leak_guard"] is True and guard["record_type"] is True
     rules = guard["known_at_visit_end"]
     assert int(EHR_BILLING) in rules["type_concept_id"]
@@ -252,10 +256,12 @@ def test_precheck_counts_the_rows_the_guard_would_move(runs):
     report = precheck(raw, omop_version="5.4")
     # 13 moved; 2 billed rows are not (no visit, dated after the visit's end), a count shown as "<11".
     moves = report["visit_end_moves"]
-    # The demo's billed observations would move too.
+    # The demo's billed observations and discharge summaries (retired Note Type 44814637) would move too.
     assert moves["observation"]["moved"] > 0
-    assert moves | {"observation": None} == {
+    assert moves["note"]["moved"] == "<11"
+    assert moves | {"observation": None, "note": None} == {
         "observation": None,
+        "note": None,
         "condition_occurrence": {
             "rows": conditions.height,
             "moved": N_BILLED + 1,
@@ -265,3 +271,131 @@ def test_precheck_counts_the_rows_the_guard_would_move(runs):
         },
     }
     assert any("billing_leak_guard" in w for w in report["warnings"])
+
+
+@pytest.mark.parametrize("version", ["5.3", "5.4", "5.5"])
+def test_the_default_rules_catch_retired_billing_and_claim_types(version):
+    """Exports that still use the per-domain type concepts OHDSI retired in 2020 date billing diagnoses with
+    Condition Type "EHR billing diagnosis" (32019): the default rules move those, the claim positions and the old
+    discharge summaries, but not encounter diagnoses, problem-list entries or cost records."""
+    from datetime import date, datetime
+
+    from omegaconf import OmegaConf
+
+    from OMOP_MEDS.omop_versions import load_pre_meds_config
+    from OMOP_MEDS.pre_meds_utils import move_to_visit_end
+
+    rules = OmegaConf.to_container(
+        load_pre_meds_config(version)[1]["known_at_visit_end"]
+    )
+    types = {
+        32019: True,  # Condition Type: EHR billing diagnosis
+        38000200: True,  # Condition Type: Inpatient header - 1st position
+        45756843: True,  # Condition Type: Carrier claim detail - 1st position
+        38003566: True,  # Condition Type: Medical claim discharge status "Died"
+        32821: True,  # Type Concept: EHR billing record
+        32020: False,  # Condition Type: EHR encounter diagnosis
+        38000245: False,  # Condition Type: EHR problem list entry
+        257: False,  # Procedure Type: Hospitalization Cost Record
+        32817: False,  # Type Concept: EHR
+    }
+    n = len(types)
+    df = pl.LazyFrame(
+        {
+            "i": list(range(n)),
+            "visit_occurrence_id": [1] * n,
+            "condition_type_concept_id": list(types),
+            "condition_start_date": [date(2020, 1, 1)] * n,
+            "condition_start_datetime": [datetime(2020, 1, 1, 9)] * n,
+        }
+    )
+    ends = pl.LazyFrame(
+        {"visit_occurrence_id": [1], "_visit_end": [datetime(2020, 1, 3, 10)]}
+    )
+    moved = (
+        move_to_visit_end(df, ends, rules, moved_col="moved")
+        .sort("i")
+        .collect()["moved"]
+    )
+    assert dict(zip(types, moved.to_list())) == types
+    # Notes: the retired Note Type "Discharge summary" like its successor, EHR discharge summary.
+    assert {32824, 44814637} <= set(rules["type_concept_id"])
+
+
+def test_the_guard_uses_visit_ends_corrected_to_not_precede_their_start(tmp_path: Path):
+    """A visit whose end time precedes its start (a 00:00 placeholder on the start date) ends at 23:59:59 of that
+    date (#103). The guard and the pre-check must read that corrected end: with the raw one, a billed diagnosis
+    timed later on the admission day would count as already after the end and keep its time in the stay."""
+    raw = tmp_path / "raw"
+    _stage_demo_as("5.4", raw)
+    concept = pl.read_csv(raw / "concept.csv", infer_schema=False)
+    pl.concat(
+        [
+            concept,
+            pl.DataFrame(
+                {
+                    "concept_id": ["201826", EHR_BILLING],
+                    "concept_name": ["diabetes", "EHR billing record"],
+                    "domain_id": "Condition",
+                    "vocabulary_id": ["SNOMED", "Type Concept"],
+                    "concept_class_id": "Clinical Finding",
+                    "concept_code": ["44054006", "OMOP4976894"],
+                }
+            ),
+        ],
+        how="diagonal",
+    ).write_csv(raw / "concept.csv")
+    n = 11  # enough that the pre-check's counts are not suppressed
+    visits = pl.read_csv(raw / "visit_occurrence.csv", infer_schema=False)
+    staged = visits.sort("visit_occurrence_id").head(n)["visit_occurrence_id"]
+    is_staged = pl.col("visit_occurrence_id").is_in(staged.implode())
+    visits.with_columns(
+        visit_start_datetime=pl.when(is_staged)
+        .then(pl.col("visit_start_date") + " 10:00:00")
+        .otherwise(pl.col("visit_start_datetime")),
+        visit_end_date=pl.when(is_staged)
+        .then(pl.col("visit_start_date"))
+        .otherwise(pl.col("visit_end_date")),
+        visit_end_datetime=pl.when(is_staged)
+        .then(pl.col("visit_start_date") + " 00:00:00")
+        .otherwise(pl.col("visit_end_datetime")),
+    ).write_csv(raw / "visit_occurrence.csv")
+    conditions = (
+        visits.filter(is_staged)
+        .select("person_id", "visit_occurrence_id", "visit_start_date")
+        .with_columns(
+            condition_occurrence_id=pl.int_range(1, pl.len() + 1).cast(pl.String),
+            condition_concept_id=pl.lit("201826"),
+            condition_type_concept_id=pl.lit(EHR_BILLING),
+            condition_start_date=pl.col("visit_start_date"),
+            condition_start_datetime=pl.col("visit_start_date") + " 12:00:00",
+        )
+        .drop("visit_start_date")
+    )
+    _write_export(
+        conditions, CDM["5.4"]["condition_occurrence"], raw / "condition_occurrence.csv"
+    )
+
+    run_omop(
+        tmp_path / "out",
+        raw,
+        "skip_stages=[sumeds_enrich]",
+        env={"OMOP_VERSION": "5.4"},
+    )
+    events = pl.concat(
+        pl.read_parquet(fp)
+        for fp in sorted((tmp_path / "out" / "data").rglob("*.parquet"))
+    )
+    ends = events.filter(
+        (pl.col("table_name") == "visit_occurrence")
+        & pl.col("code").str.ends_with("//end")
+    ).select("visit_occurrence_id", end="time")
+    starts = _condition_starts(events).select("visit_occurrence_id", "time")
+    moved = starts.join(ends, on="visit_occurrence_id")
+    assert moved.height == n
+    # At the corrected end, 23:59:59 of the admission day, not at 12:00 after the raw 00:00 end.
+    assert moved.select((pl.col("time") == pl.col("end")).all()).item()
+    assert moved.select((pl.col("time").dt.time() == pl.time(23, 59, 59)).all()).item()
+
+    report = precheck(raw, omop_version="5.4")
+    assert report["visit_end_moves"]["condition_occurrence"]["moved"] == n

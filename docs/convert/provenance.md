@@ -64,7 +64,7 @@ beyond what the OMOP_MEDS version implies:
 Empty values, paths and row counts are not recorded. suMEDS adds a `sumeds_enrichment` block (see
 [Was a build enriched?](code-metadata.md#was-a-build-enriched)).
 
-??? example "`dataset.json` of the checked-in demo sample (versions shortened)"
+??? example "`dataset.json` of the checked-in demo sample (versions and lists shortened)"
 
     ```json
     {
@@ -89,7 +89,7 @@ Empty values, paths and row counts are not recorded. suMEDS adds a `sumeds_enric
         "prefer_source": false,
         "midnight_is_unknown_time": false,
         "record_type": true,
-        "billing_leak_guard": false,
+        "billing_leak_guard": true,
         "join_on_visit": false,
         "limit_subjects": 0,
         "tables_converted": [
@@ -115,6 +115,20 @@ Empty values, paths and row counts are not recorded. suMEDS adds a `sumeds_enric
           "seed": 1,
           "n_subjects_per_shard": 10000,
           "external_splits": false
+        },
+        "known_at_visit_end": {
+          "type_concept_id": [
+            32821,
+            32823,
+            32824,
+            32810
+          ],
+          "condition_status_concept_id": [
+            32896,
+            32903,
+            32909,
+            32902
+          ]
         },
         "meds_extract_version": "0.9.2",
         "meds_transforms_version": "0.7.3",

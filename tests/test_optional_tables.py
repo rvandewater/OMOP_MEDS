@@ -238,10 +238,12 @@ def test_nlp_terms_that_exist_are_timed_at_their_note(runs):
         .eq_missing(linked["note_visit_occurrence_id"])
         .all()
     )
-    # Note 1 was last edited after its note_datetime; never the time the NLP ran.
-    assert nlp.filter(pl.col("link_id") == 1)["time"].to_list() == [
-        datetime(2023, 1, 1, 8, 5)
-    ]
+    # Never the time the NLP ran. Note 1 was last edited after its note_datetime (2023-01-01 08:05) and is a
+    # discharge summary, which billing_leak_guard (on by default) moves to its visit's end: its terms follow it.
+    assert nlp.filter(pl.col("link_id") == 1)["time"].item() > datetime(
+        2023, 1, 1, 8, 5
+    )
+    assert not (nlp["time"] == datetime(2024, 6, 1)).any()
     pre_meds = pl.read_parquet(tmp / "on" / "omop_pre_meds" / "note_nlp.parquet")
     assert not {
         "snippet",

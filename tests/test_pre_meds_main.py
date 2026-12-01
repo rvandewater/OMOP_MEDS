@@ -103,11 +103,14 @@ def test_sharded_parquet_notes_keep_their_leakage_safe_last_edit_time(
 ):
     # The last-edit time is an extension column outside the OMOP schema. Parquet shards used to lose it,
     # so notes silently fell back to their creation time.
-    pre_meds_main(_cfg(raw, tmp_path / "csv"))
+    # Without the billing leak guard, which moves the demo's discharge summaries to their visit's end.
+    pre_meds_main(_cfg(raw, tmp_path / "csv", billing_leak_guard=False))
     csv_notes = pl.read_parquet(tmp_path / "csv" / "pre_MEDS" / "note.parquet")
     _shard_as_parquet(raw, "note", 2)
 
-    pre_meds_main(_cfg(raw, tmp_path / "sharded", **overrides))
+    pre_meds_main(
+        _cfg(raw, tmp_path / "sharded", billing_leak_guard=False, **overrides)
+    )
 
     sharded = tmp_path / "sharded" / "pre_MEDS"
     sharded_notes = pl.read_parquet(
