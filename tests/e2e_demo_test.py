@@ -80,6 +80,9 @@ DEMO_EVENT_COLUMNS = {
     # Each event's provenance (its `*_type_concept_id`), and a condition's status.
     "record_type",
     "condition_status",
+    # An observation's qualifier and a procedure's modifier.
+    "qualifier",
+    "modifier",
     # What an episode is about; null without episode=true (the demo has no episode table).
     "episode_object",
     # The event's own provider's specialty and its visit_detail_id (both null in the demo) and, on visit
