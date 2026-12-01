@@ -8,7 +8,8 @@
 # `VOCABULARY//CODE` layout reads without a rule. suMEDS validates them against its versioned ontology packs
 # (ICD-10-CM, ICD-10-PCS, ICD-9-CM, ICD-9 procedures and LOINC), adds the official title where a code has none,
 # and the vocabulary ancestors as `parent_codes`. The code of a concept missing from the `concept` table starts
-# with `OMOP_<table>//`, a vocabulary no pack has, so the packs leave it alone. suMEDS needs a rules file (or
+# with `OMOP_<table>//`, and a code built from a source value (`source_value_fallback`) with `OMOP_<table>_SOURCE//`,
+# vocabularies no pack has, so the packs leave them alone. suMEDS needs a rules file (or
 # Athena) to use the packs at all, hence this file.
 #
 # No hierarchy rule either: a `from_ontology` rule (parents that are codes of the same table) added no parent

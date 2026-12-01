@@ -90,6 +90,14 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     # after discharge but often dated at the visit's start, a leak into every prediction during the stay. On by
     # default; `omop-meds-precheck` counts the rows it moves.
     "billing_leak_guard": True,
+    # Code a row with no concept at all (every concept column 0 or null) by its source value (the table block's
+    # `source_value_cols`, e.g. procedure_source_value) as `OMOP_<table>_SOURCE//<text>`, instead of
+    # `OMOP_<table>//UNK`. Off by default: source values are free text, of high cardinality, and a site may consider
+    # them sensitive. `omop-meds-precheck` reports the rows it would code.
+    "source_value_fallback": False,
+    # With source_value_fallback, a source value that fewer rows without a concept have, over the whole table,
+    # stays UNK: the small-cell threshold of `OMOP_MEDS.disclosure`.
+    "source_value_min_count": 11,
     # Keep only persons with at least one visit.
     "join_on_visit": False,
     # Convert only the first N persons (0: all), for debugging.

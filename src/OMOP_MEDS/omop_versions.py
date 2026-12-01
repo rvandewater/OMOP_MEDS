@@ -35,6 +35,8 @@ TABLE_BLOCK_KEYS = frozenset(
         "concept_cols",
         "concept_lookup_cols",
         "datetime_resolver",
+        # The `*_source_value` columns that code a row without any concept, with `source_value_fallback`.
+        "source_value_cols",
         # `{older CDM name: CDM 5.4 name}`: input columns renamed before the block's columns are read.
         "column_renames",
     }
@@ -80,6 +82,7 @@ def configured_columns(block) -> dict[str, list[str]]:
         "reference_cols": list(block.get("reference_cols") or []),
         "output_data_cols": list(block.get("output_data_cols") or []),
         "concept_lookup_cols": list(block.get("concept_lookup_cols") or {}),
+        "source_value_cols": list(block.get("source_value_cols") or []),
         "datetime_resolver": [
             resolver[k] for k in RESOLVER_COLUMN_KEYS if resolver.get(k)
         ],

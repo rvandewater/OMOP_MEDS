@@ -45,6 +45,7 @@ from .pre_meds_utils import (
     END_BEFORE_START_TABLES,
     VISIT_TABLES,
     correct_end_before_start,
+    count_source_values,
     get_table_path,
     known_at_visit_end,
     move_to_visit_end,
@@ -68,6 +69,8 @@ EXTENSION_COUNTS = ("nulls", "zeros", "empty", "zero_strings")
 #: Extension columns with at most this many distinct values (HyperLogLog estimate) are counted exactly, in a
 #: second streaming pass over only those columns; above it, ID-like columns keep the bounded-memory estimate.
 EXACT_DISTINCT_MAX = 10_000
+#: The share of a table's rows `source_value_fallback` would code above which the pre-check recommends it.
+SOURCE_VALUE_SHARE = 0.05
 
 
 def _data_files(fp: Path) -> list[Path]:
@@ -325,6 +328,72 @@ def visit_end_moves(
     return moves
 
 
+def source_value_fallback(
+    root: Path,
+    schema: Any,
+    pre_meds: Any,
+    tables: list[str],
+    min_count: int = PRE_MEDS_DEFAULTS["source_value_min_count"],
+    disclosure: Disclosure | None = None,
+) -> dict[str, Any]:
+    """What `source_value_fallback` would do, per table with `source_value_cols`: of the rows without any concept
+    that have a source value, how many it would code (`coded`: their value has at least `min_count` such rows) and
+    how many would stay `UNK` (`rare`), as suppressed counts and shares of the table's rows, and the number of
+    distinct values of each. One streaming aggregate per table, with the run's code (`count_source_values`); never a
+    value. `recommended` when it would code more than `SOURCE_VALUE_SHARE` of a table's rows."""
+    d = disclosure or Disclosure()
+    profile: dict[str, Any] = {}
+    recommended = []
+    for t in tables:
+        fp = get_table_path(root, t)
+        block = pre_meds.get(t)
+        if fp is None or block is None or not block.get("source_value_cols"):
+            continue
+        frequent = pl.col("rows") >= min_count
+        try:
+            lf = load_raw_file(fp, schema)
+            counts = count_source_values(
+                lf, list(block.reference_cols), list(block.source_value_cols)
+            )
+            rows, coded, rare, distinct_coded, distinct_rare = (
+                pl.concat(
+                    [
+                        lf.select(pl.len().cast(pl.Int64).alias("a")),
+                        counts.select(
+                            pl.col("rows").filter(frequent).sum().alias("b"),
+                            pl.col("rows").filter(~frequent).sum().alias("c"),
+                            frequent.sum().alias("d"),
+                            (~frequent).sum().alias("e"),
+                        ).cast(pl.Int64),
+                    ],
+                    how="horizontal",
+                )
+                .collect(engine="streaming")
+                .row(0)
+            )
+        except (pl.exceptions.PolarsError, OSError, ValueError):
+            # `table_checks` warns of a table that cannot be read.
+            continue
+        if not coded + rare:
+            continue
+        if coded > SOURCE_VALUE_SHARE * rows:
+            recommended.append(t)
+        profile[t] = (
+            {"rows": rows}
+            | d.counted({"coded": coded, "rare": rare}, rows)
+            | {
+                "distinct_coded": d.count(distinct_coded),
+                "distinct_rare": d.count(distinct_rare),
+            }
+        )
+    return {
+        "min_count": min_count,
+        "tables": profile,
+        "recommended": bool(recommended),
+        "recommended_for": recommended,
+    }
+
+
 def recommend_midnights(decisions: list[dict]) -> dict[str, Any]:
     """`midnight_is_unknown_time` for the data, from the `auto` decisions of the columns and type concepts that
     have midnights: `true` when all of them fill unknown times with midnight, `false` when none does, and
@@ -388,6 +457,15 @@ def recommend(report: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         f"++stage_cfg.midnight_is_unknown_time={report['midnights']['value']}",
     ]
     warnings = list(report["warnings"])
+    fallback = report.get("source_value_fallback") or {}
+    if fallback.get("recommended"):
+        overrides.append("++stage_cfg.source_value_fallback=true")
+        warnings.append(
+            f"Rows without any concept but with a source value are more than {SOURCE_VALUE_SHARE:.0%} of "
+            f"{fallback['recommended_for']}: source_value_fallback=true codes them by their source value instead of "
+            "UNK (recommended below). Source values are free text and may be sensitive: check your data use "
+            "agreement before sharing the output."
+        )
     # Performance only. Threads: as many as the CPUs and the RAM per thread of the one known-good run allow.
     threads = max(1, min(hw["cpus"], hw["ram_bytes"] // RAM_PER_THREAD))
     if hw["ram_bytes"] < KNOWN_GOOD_RAM:
@@ -481,6 +559,9 @@ def precheck(
                     f"{t} could not be read ({type(e).__name__}); a run would fail on it too."
                 )
         decisions = midnight_decisions(root, schema, converted, Path(tmp))
+        fallback = source_value_fallback(
+            root, schema, pre_meds, converted, disclosure=d
+        )
         rules = load_pre_meds_config(chosen)[1].get("known_at_visit_end") or {}
         moves = visit_end_moves(root, schema, converted, dict(rules), d)
         if any(m["moved"] for m in moves.values()):
@@ -513,6 +594,7 @@ def precheck(
             "midnight_decisions": decisions,
             "midnights": recommend_midnights(decisions),
             "visit_end_moves": moves,
+            "source_value_fallback": fallback,
             "intermediate_bytes_estimate": (
                 int(sum(rows) * BYTES_PER_ROW) if None not in rows else None
             ),

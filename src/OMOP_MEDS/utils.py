@@ -79,7 +79,10 @@ def finish_codes_metadata(
     merged = (
         collected.join(links, on="code", how="left")
         .join(_concept_metadata(codes_source), on="concept_id", how="left")
-        .with_columns(_drop_self_parent(pl.col("parent_codes")))
+        .with_columns(
+            _drop_self_parent(pl.col("parent_codes")),
+            pl.coalesce("description", source_value_description(pl.col("code"))),
+        )
         .select(CODES_METADATA_COLUMNS)
         # Group-by and joins return rows in no fixed order; sorted, the same data writes the same file.
         .sort("code")
@@ -91,6 +94,29 @@ def finish_codes_metadata(
         f"{merged['parent_codes'].is_not_null().sum()} with parent codes."
     )
     return codes_dest
+
+
+#: A code `source_value_fallback` built from a source value: `[<PREFIX>//]OMOP_<table>_SOURCE//<text>[//start|//end]`.
+#: The text never holds `//` (`OMOP_MEDS.pre_meds_utils.source_value_text`).
+SOURCE_VALUE_CODE = r"(?:^|//)OMOP_([a-z_]+)_SOURCE//(.*?)(?://(?:start|end))?$"
+
+
+def source_value_description(code: pl.Expr) -> pl.Expr:
+    """The description of a code built from a source value: its text and table; null for any other code.
+
+    Examples:
+        >>> codes = pl.Series(["OMOP_procedure_occurrence_SOURCE//99213 left", "LOINC//718-7",
+        ...                    "VISIT_DETAIL//OMOP_visit_detail_SOURCE//ICU 4//start"])
+        >>> pl.select(source_value_description(pl.lit(codes))).to_series().to_list()
+        ['99213 left (source value of procedure_occurrence, no concept)', None, 'ICU 4 (source value of visit_detail, no concept)']
+    """
+    parts = code.str.extract_groups(SOURCE_VALUE_CODE)
+    table, text = parts.struct.field("1"), parts.struct.field("2")
+    return (
+        pl.when(table.is_not_null())
+        .then(pl.format("{} (source value of {}, no concept)", text, table))
+        .alias("description")
+    )
 
 
 def fill_visit_specialty(cohort_dir: Path) -> int:

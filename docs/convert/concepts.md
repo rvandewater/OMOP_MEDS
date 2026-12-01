@@ -46,13 +46,16 @@ its `<x>_source_concept_id` in `reference_cols` (`condition_occurrence`, `drug_e
 - **`observation_period`**, coded by its type concept;
 - **gender, race and ethnicity**; see [How codes are built](../reference/codes.md).
 
-## Source values are never codes
+## Source values, as a last resort
 
 The CDM's `<x>_source_value` columns hold the verbatim source code as text. The
 [conventions](https://ohdsi.github.io/CommonDataModel/dataModelConventions.html#fields) keep them out of standard
-analytics, and OMOP_MEDS never builds a code from them: a row with neither concept gets a fallback code
-(`OMOP_<table>//UNK`). Some are kept as values, e.g. `unit_source_value` as a unit when the unit concept is
-unknown. To code events by a source value, see the [custom configs tutorial](../tutorials/custom-config.md).
+analytics, and by default OMOP_MEDS builds no event code from them: a row with neither concept gets a fallback code
+(`OMOP_<table>//UNK`). With `source_value_fallback=true` (off by default), such a row is coded by its source value,
+`OMOP_<table>_SOURCE//<text>`, when at least `source_value_min_count` (11) such rows of its table have it; see
+[Source values](../reference/codes.md#source-values-omop_table_source). Source values are free text and may be
+sensitive. Some are kept as values in any case, e.g. `unit_source_value` as a unit when the unit concept is unknown.
+To build other codes from a source value, see the [custom configs tutorial](../tutorials/custom-config.md).
 
 ## Further reading
 

@@ -32,6 +32,13 @@ names and the names of type concepts: never a value from a data table, nor a pat
     diagnoses), how many [`billing_leak_guard`](record-type.md#billing-and-discharge-times-billing_leak_guard)
     moves to that end (on by default; `moved`: dated before it) and leaves (`not_moved`: no visit end, or already at
     or after it), suppressed like the other counts, with a warning when any would move;
+- `source_value_fallback`: per converted table with `source_value_cols`, of its rows with no concept at all but
+    with a source value, how many
+    [`source_value_fallback`](../reference/codes.md#source-values-omop_table_source) would code (`coded`: their
+    value has at least `source_value_min_count`, 11, such rows) and how many would stay `UNK` (`rare`), suppressed
+    like the other counts, and the number of distinct values of each (`distinct_coded`, `distinct_rare`; never a
+    value). One streaming aggregate per table, with the run's own code. When it would code more than 5% of a table's
+    rows, the pre-check recommends the option, with a warning that source values are free text;
 - CPUs, RAM (inside a SLURM job, its allocation: `SLURM_CPUS_PER_TASK`, `SLURM_MEM_PER_NODE` or
     `SLURM_MEM_PER_CPU`), and the free disk at the output dir, against a rough estimate of the intermediates
     (about 50 bytes per row of the converted tables: INSPECT's 245M events needed about 12 GB).
@@ -86,8 +93,8 @@ report (synthetic data):
 The `--json` report has the same counts as fields (`nulls`, `nulls_share`, `zeros`, `empty`, `zero_strings`, ...,
 `distinct`, and `distinct_exact`, false for an estimate).
 
-It ends with the recommended settings as a `meds-extract-run` command. The data decides `omop_version` and
-`midnight_is_unknown_time`, the same on every machine; the machine decides only performance settings, which do
+It ends with the recommended settings as a `meds-extract-run` command. The data decides `omop_version`,
+`midnight_is_unknown_time` and whether to add `source_value_fallback=true`, the same on every machine; the machine decides only performance settings, which do
 not change the output: `POLARS_MAX_THREADS` (one thread per 6 GB of RAM, at most one per CPU: INSPECT converted
 well within 24 GB with 4 threads) and, below 24 GB of RAM, proportionally smaller pre-MEDS batches. The
 recommendations are advice: nothing is applied.

@@ -20,6 +20,15 @@ Some codes are different from 0.6, so task definitions and predicates written fo
     `drug_exposure_count`) as `numeric_value`: it is known only when the era ends, so it is on the `//end` event
     only. A task or model that read the count from an era start must read it from the end.
 
+## Source values instead of `UNK` (opt-in)
+
+0.7.0 can code a row with no concept at all by its source value, `OMOP_<table>_SOURCE//<text>`, instead of
+`OMOP_<table>//UNK` ([#90](https://github.com/rvandewater/OMOP_MEDS/issues/90)). It is off by default, so the
+output does not change. Turned on (`source_value_fallback=true`), it changes the codes of those rows, and so the
+count of the `OMOP_<table>//UNK` codes: a task or model that counted them must count both. See
+[Source values](codes.md#source-values-omop_table_source). A site pre-MEDS config whose table blocks replace the
+packaged ones needs the blocks' new `source_value_cols` for the option to apply to them.
+
 ## From the `OMOP_MEDS` runner
 
 The `OMOP_MEDS` and `MEDS_extract-OMOP` commands are deprecated and will be removed in 0.7.0. They now run

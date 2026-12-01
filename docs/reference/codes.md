@@ -85,10 +85,11 @@ payer concept falls back to its source value, `PAYER//payer_source_value//<text>
 
 ## Fallbacks: `OMOP_<table>//` and `UNK`
 
-| Situation                                            | Code                                       | Example                                                                                                   |
-| ---------------------------------------------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
-| no concept at all: every concept column 0 or null    | `OMOP_<table>//UNK`                        | `OMOP_observation//UNK`, `VISIT_DETAIL//OMOP_visit_detail//UNK//start`                                    |
-| some concept IDs filled, none in the `concept` table | `OMOP_<table>//<first column>:<id>[,<id>]` | `OMOP_measurement//measurement_concept_id:60,61`, `OMOP_measurement//measurement_concept_id:2000000001,0` |
+| Situation                                                                                                              | Code                                       | Example                                                                                                   |
+| ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| some concept IDs filled, none in the `concept` table                                                                   | `OMOP_<table>//<first column>:<id>[,<id>]` | `OMOP_measurement//measurement_concept_id:60,61`, `OMOP_measurement//measurement_concept_id:2000000001,0` |
+| no concept at all, a source value, and [`source_value_fallback`](#source-values-omop_table_source) on (off by default) | `OMOP_<table>_SOURCE//<text>`              | `OMOP_procedure_occurrence_SOURCE//99213`, `VISIT_DETAIL//OMOP_visit_detail_SOURCE//MICU//start`          |
+| no concept at all: every concept column 0 or null                                                                      | `OMOP_<table>//UNK`                        | `OMOP_observation//UNK`, `VISIT_DETAIL//OMOP_visit_detail//UNK//start`                                    |
 
 The fallback code names the table, so codes of different tables never collide, and its column and concept IDs, so
 you can look the concept up later (e.g. in [Athena](https://athena.ohdsi.org)). It lists the IDs of all concept
@@ -108,6 +109,60 @@ an event whose code has a null part, so without the fallback such events would d
 The exception is the provider specialty (`VISIT_SPECIALTY//<specialty>`, `VISIT_DETAIL_SPECIALTY//<specialty>`): a
 visit without one gets no specialty event at all (see [Provider specialty](../convert/visits.md#provider-specialty)).
 So do the [admission, discharge and death cause codes](#admission-discharge-and-death-cause-prefixes).
+
+## Source values: `OMOP_<table>_SOURCE//`
+
+A row with no concept at all, every concept column 0 or null, is `OMOP_<table>//UNK`, even when it has a
+`<x>_source_value`, the code as the source system recorded it. In some exports that is a large share of a table: in
+two Stanford STARR exports about half of all procedures, against at most 3% in the MIMIC-IV demo and Synthea
+([#90](https://github.com/rvandewater/OMOP_MEDS/issues/90)). With `source_value_fallback` on, such a row is coded by
+its source value instead:
+
+```bash
+meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMOP_DIR \
+	"overrides=['++stage_cfg.source_value_fallback=true']"
+```
+
+An event's code is then chosen in this order:
+
+1. the standard (mapped) concept, `<vocabulary_id>//<concept_code>` (the source concept first with
+    [`prefer_source`](../convert/concepts.md));
+2. the source concept;
+3. a concept ID missing from the `concept` table, `OMOP_<table>//<first column>:<id>[,<id>]` (it can still be looked
+    up, see [above](#fallbacks-omop_table-and-unk));
+4. the source value, `OMOP_<table>_SOURCE//<text>`, if at least `source_value_min_count` (11) rows of the table without
+    a concept have that value;
+5. `OMOP_<table>//UNK`.
+
+The source value is the column the table's pre-MEDS block names in `source_value_cols` (e.g. `procedure_source_value`,
+`visit_detail_source_value`, `note_source_value`; see [Pre-MEDS table configs](options.md#pre-meds-table-configs)),
+for every table with a `<x>_source_value` and concept-coded events: `condition_occurrence`, `device_exposure`,
+`drug_exposure`, `measurement`, `note`, `observation`, `procedure_occurrence`, `specimen`, `visit_occurrence`,
+`visit_detail` and, in CDM 5.4 and 5.5, `episode`. Codes keep their table's prefix and suffix, e.g.
+`VISIT_DETAIL//OMOP_visit_detail_SOURCE//MICU//start`, and the two-part `<vocabulary>//<concept>` structure:
+
+- the text is trimmed, and every run of whitespace (newlines and tabs too) becomes one space;
+- every run of `/` becomes one `/`, and slashes at either end are removed, so the text never holds the `//` that
+    separates the parts of a code: `A//B/` becomes `A/B`;
+- a value that is empty after this is no value: the row stays `UNK`.
+
+Two values that differ only in this way give the same code, and are counted together.
+
+!!! warning "Source values are free text"
+
+    Unlike concepts, source values are whatever the source system wrote: local codes, but also names, dates or
+    identifiers (the MIMIC-IV demo's `visit_source_value` holds the subject ID and the visit date). They can have
+    tens of thousands of distinct values, differ from site to site, and a site may consider them sensitive. The
+    option is therefore off, and a value that fewer than `source_value_min_count` rows without a concept have, over
+    the whole table (not per batch), stays `UNK`: 11 by default, the small-cell threshold of the
+    [pre-check and post-check](../convert/postcheck.md#privacy-shareable-and-exact-reports). Set it to `1` to keep every
+    value. Check your data use agreement before you share a dataset built with it.
+
+In `codes.parquet` such a code has no `concept_id`; its description is its text and table, e.g. `99213 (source value of procedure_occurrence, no concept)`. suMEDS has no pack for the `OMOP_<table>_SOURCE` vocabularies, so it leaves
+these codes alone. The shareable [post-check](../convert/postcheck.md#privacy-shareable-and-exact-reports) report never
+names them, and shows their text as `<text>`. The [pre-check](../convert/precheck.md) reports, per table, how many rows
+the option would code and how many values it would use, and recommends it when it would code more than 5% of a
+table's rows. Whether it was on, and `source_value_min_count`, are recorded in `dataset.json`.
 
 ## Person codes
 

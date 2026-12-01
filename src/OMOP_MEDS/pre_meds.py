@@ -2,7 +2,7 @@
 
 import os
 import shutil
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
 
@@ -53,6 +53,8 @@ from .pre_meds_utils import (
     add_record_type,
     move_to_visit_end,
     visit_ends,
+    SOURCE_VALUE,
+    frequent_source_values,
 )
 from .unknown_times import (
     DECISIONS_FILE,
@@ -95,6 +97,8 @@ PROCEDURE_END_COLUMNS = {
 #: Tables converted only when the `omop_pre_meds` option of the same name is on (all off by default). The spec reads
 #: them, so a table that is off, or that the input's CDM version lacks (episode before 5.4), is written without rows.
 OPTIONAL_TABLES = ("payer_plan_period", "note_nlp", "episode")
+#: The directory, in the pre-MEDS output, of the source values `source_value_fallback` may use, one file per table.
+SOURCE_VALUES_DIR = ".source_values"
 
 
 def optional_tables_off(options: Mapping, omop_version: str) -> set[str]:
@@ -381,6 +385,28 @@ def decide_unknown_midnights(
     return rules
 
 
+def write_frequent_source_values(
+    batches: Iterable[pl.LazyFrame],
+    reference_cols: list[str],
+    source_value_cols: list[str],
+    min_count: int,
+    fp: Path,
+    table: str,
+) -> None:
+    """Write to `fp` the source values that at least `min_count` rows of `table` without a concept have
+    (`frequent_source_values`, over all its `batches`), and log how many rows and values fall back. Only counts
+    are logged, never a value."""
+    counts = frequent_source_values(
+        batches, reference_cols, source_value_cols, min_count
+    )
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    counts.select(SOURCE_VALUE).write_parquet(fp)
+    logger.info(
+        f"{table}: {counts['rows'].sum():,} rows without a concept are coded by one of {counts.height:,} source "
+        f"values that at least {min_count} such rows have; rarer ones stay UNK."
+    )
+
+
 def main(cfg: DictConfig) -> None:
     """Converts the raw OMOP tables in `cfg.raw_input_dir` into pre-MEDS tables in `cfg.pre_MEDS_dir`.
 
@@ -422,6 +448,14 @@ def main(cfg: DictConfig) -> None:
             "day; omop-meds-precheck shows whether it does and recommends a setting."
         )
     off_tables = optional_tables_off(cfg, omop_version)
+    # A row without any concept is coded by its source value, when that is frequent enough (#90). Off by default.
+    source_value_fallback = bool(cfg.get("source_value_fallback", False))
+    source_value_min_count = int(cfg.get("source_value_min_count", 11))
+    if source_value_fallback:
+        logger.info(
+            "source_value_fallback=true: rows without any concept are coded by their source value, "
+            f"OMOP_<table>_SOURCE//<text>, if at least {source_value_min_count} such rows of their table have it."
+        )
     # Per table, the rules of `auto` mode; None nulls every midnight (True), and False keeps them all.
     midnight_rules: dict[str, dict] | None = None
     # Each event's provenance, its `*_type_concept_id`, as the `record_type` column (on by default).
@@ -465,6 +499,13 @@ def main(cfg: DictConfig) -> None:
             continue
         all_fps.append(table_path)
 
+    def source_values_fp(table_name: str) -> Path | None:
+        """Where the frequent source values of `table_name` are written before it is converted
+        (`write_frequent_source_values`); None when every value may be used."""
+        if source_value_min_count <= 1:
+            return None
+        return MEDS_input_dir / SOURCE_VALUES_DIR / f"{table_name}.parquet"
+
     def add_preprocessor(
         table_name,
         preprocessor_cfg,
@@ -479,6 +520,8 @@ def main(cfg: DictConfig) -> None:
             table_name=table_name,
             **preprocessor_cfg,
             prefer_source=cfg.prefer_source,
+            source_value_fallback=source_value_fallback,
+            source_values_fp=source_values_fp(table_name),
         )
         if table_name in END_BEFORE_START_TABLES:
             # Inside the midnight nulling below, so that it compares with the start as its event is timed.
@@ -947,6 +990,22 @@ def main(cfg: DictConfig) -> None:
 
         logger.info(f"Starting processing of {tbl_prefix}...")
         st = datetime.now()
+        source_value_cols = list(
+            preprocessors[tbl_prefix].get("source_value_cols") or []
+        )
+        if (
+            source_value_fallback
+            and source_value_cols
+            and (values_fp := source_values_fp(tbl_prefix)) is not None
+        ):
+            write_frequent_source_values(
+                data_loader.iter_table_batches(tbl_prefix, in_fp),
+                list(preprocessors[tbl_prefix].get("reference_cols") or []),
+                source_value_cols,
+                source_value_min_count,
+                values_fp,
+                tbl_prefix,
+            )
         fn = functions[tbl_prefix]
         use_batched_loading = data_loader.should_batch(tbl_prefix, in_fp)
         if use_batched_loading:
@@ -1060,7 +1119,13 @@ def main(cfg: DictConfig) -> None:
             if later:
                 block = load_pre_meds_tables(later[0])[table]
                 block.pop("datetime_resolver", None)
-                fn = join_concept(table, **block, prefer_source=cfg.prefer_source)
+                fn = join_concept(
+                    table,
+                    **block,
+                    prefer_source=cfg.prefer_source,
+                    source_value_fallback=source_value_fallback,
+                    source_values_fp=source_values_fp(table),
+                )
                 table_schema = get_schema_loader(later[0])
         if fn is None:
             columns = list(required[table]) if isinstance(required, Mapping) else []

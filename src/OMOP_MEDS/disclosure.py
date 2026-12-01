@@ -11,8 +11,9 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-#: Text a code, record type or status can carry from the export: `<column>_source_value//<text>`.
-SOURCE_TEXT = re.compile(r"(_source_value)//.*$")
+#: Text a code, record type or status can carry from the export: `<column>_source_value//<text>`, and the codes
+#: `source_value_fallback` builds, `OMOP_<table>_SOURCE//<text>[//start|//end]`.
+SOURCE_TEXT = re.compile(r"(_source_value|_SOURCE)//.*$")
 
 
 class Disclosure:
@@ -20,8 +21,8 @@ class Disclosure:
 
     Shareable: a count from 1 to `min_cell - 1` shows as `"<min_cell"`; a count whose complement would reveal one
     shows as a bound; a share of fewer than `min_cell` rows (or of all but fewer, or of a whole of fewer) shows as
-    such; the text of source values (`<column>_source_value//<text>`) shows as `<text>`; and only codes in
-    `described` (built from a concept) are listed by name.
+    such; the text of source values (`<column>_source_value//<text>`, `OMOP_<table>_SOURCE//<text>`) shows as
+    `<text>`; and only codes in `described` (built from a concept) that hold no source value are listed by name.
 
     Examples:
         >>> d = Disclosure()
@@ -29,6 +30,10 @@ class Disclosure:
         ('<11', 12, '<11 rows', 'all but <11 rows', 0.5, '<11 rows')
         >>> d.label("record_type_source_value//Dr. X's billing")
         'record_type_source_value//<text>'
+        >>> d.label("VISIT_DETAIL//OMOP_visit_detail_SOURCE//Dr. X's ward//start")
+        'VISIT_DETAIL//OMOP_visit_detail_SOURCE//<text>'
+        >>> Disclosure(described={"OMOP_note_SOURCE//x", "LOINC//1"}).listable("OMOP_note_SOURCE//x")
+        False
         >>> e = Disclosure(exact=True)
         >>> e.count(5), e.share(5, 1000), e.label("x_source_value//y"), e.counts({"nulls": 39}, 40)
         (5, 0.005, 'x_source_value//y', {'nulls': 39})
@@ -104,8 +109,9 @@ class Disclosure:
         )
 
     def listable(self, code: str) -> bool:
-        """Whether a code may be named: exact, or built from a concept (`described`)."""
-        return self.exact or code in self.described
+        """Whether a code may be named: exact, or built from a concept (`described`) and holding no source value
+        (`codes.parquet` describes those too)."""
+        return self.exact or (code in self.described and not SOURCE_TEXT.search(code))
 
     def describe(self, also: Sequence[str] = ()) -> str:
         """One line on what the report shows; `also` adds what a report hides beyond the counts."""
