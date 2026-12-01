@@ -292,5 +292,5 @@ def test_e2e(tmp_path: Path):
     assert dataset["dataset_version"].startswith("0.9:")
     # Enriched, or soft-failed (e.g. GitHub unreachable): either way the run succeeds and says so.
     assert dataset["sumeds_enrichment"]["rules"] == "OMOP"
-    events = read_events(local_demo_cohort)
+    events = read_events(cohort)
     assert events["subject_id"].n_unique() == 100
