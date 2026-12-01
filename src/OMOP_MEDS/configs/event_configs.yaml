@@ -290,12 +290,12 @@ condition_occurrence:
     condition_status: $condition_status_code
     table_name: $table_name
 
-# DRUG_ERA prefix: see dose_era.
+# DRUG_ERA prefix: see dose_era. The era's count of drug exposures is known only when it ends, so only the end
+# carries it: on the start it would tell a model how many exposures are still to come (temporal leakage).
 drug_era:
   drug_era:
     code: f"DRUG_ERA//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
     time: ($drug_era_start_date @ 11:59:59 p.m.)
-    numeric_value: $drug_exposure_count
     table_name: $table_name
   drug_era_end:
     code: f"DRUG_ERA//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
@@ -324,12 +324,11 @@ procedure_occurrence:
     record_type: $record_type
     table_name: $table_name
 
-# CONDITION_ERA prefix: see dose_era.
+# CONDITION_ERA prefix: see dose_era. The count of condition occurrences is on the end only, as in drug_era.
 condition_era:
   condition_era:
     code: f"CONDITION_ERA//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
     time: ($condition_era_start_date @ 11:59:59 p.m.)
-    numeric_value: $condition_occurrence_count
     table_name: $table_name
   condition_era_end:
     code: f"CONDITION_ERA//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
