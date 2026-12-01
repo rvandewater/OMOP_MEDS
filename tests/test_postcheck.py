@@ -19,6 +19,7 @@ from OMOP_MEDS.postcheck import (
     failures,
     main,
     postcheck,
+    read_events,
 )
 
 BILLING = "concept_id//32821"
@@ -299,6 +300,27 @@ def test_a_subject_in_two_splits_fails(tmp_path: Path):
         ]
         == 1
     )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(lambda df: df.drop("record_type"), id="column missing"),
+        pytest.param(
+            lambda df: df.with_columns(pl.col("visit_occurrence_id").cast(pl.String)),
+            id="column of another type",
+        ),
+    ],
+)
+def test_shards_with_different_schemas_fail(tmp_path: Path, change):
+    root = write_dataset(tmp_path, clean_events())
+    fp = root / "data" / "held_out" / "0.parquet"
+    change(pl.read_parquet(fp)).write_parquet(fp)
+    rep = postcheck(root)
+    assert failures(rep) == ["shard_schemas"]
+    # The tests' reader refuses such a dataset too.
+    with pytest.raises(pl.exceptions.PolarsError):
+        read_events(root)
 
 
 def test_an_unsorted_shard_fails(tmp_path: Path):

@@ -38,7 +38,7 @@ from .pre_meds_utils import get_table_path, join_concept_lookups
 
 logger = logging.getLogger(__name__)
 
-PARTIAL_FORMAT = 1
+PARTIAL_FORMAT = 2
 #: The schema the concept table is read in; it is the same in every supported CDM version.
 DEFAULT_SCHEMA = "5.4"
 #: Codes whose events carry no time: the static demographics (`person`).
@@ -142,10 +142,9 @@ def shard_files(meds_dir: Path) -> list[Path]:
 
 def read_events(meds_dir: Path) -> pl.DataFrame:
     """Every event of the dataset in `meds_dir` in one frame, for small datasets such as the tests' (the post-check
-    itself reads one shard at a time)."""
-    return pl.concat(
-        [pl.read_parquet(fp) for fp in shard_files(meds_dir)], how="diagonal_relaxed"
-    )
+    itself reads one shard at a time). It fails when shards differ in their columns or types, as the post-check's
+    `shard_schemas` does: MEDS readers expect one schema."""
+    return pl.concat([pl.read_parquet(fp) for fp in shard_files(meds_dir)])
 
 
 def _col(schema: pl.Schema, name: str, dtype: pl.DataType = pl.String) -> pl.Expr:
@@ -502,6 +501,15 @@ def check_shard(fp: Path, meds_dir: Path, splits: pl.LazyFrame | None) -> Partia
     p.shards.append(str(rel))
     lf = pl.scan_parquet(fp)
     schema = lf.collect_schema()
+    # The shard's columns and types as written; every shard must have the same (`shard_schemas`).
+    for name, dtype in schema.items():
+        p.add("schema", _key(name, dtype), 1)
+    # The IDs the checks join on, as integers: a shard that types them otherwise fails `shard_schemas`, and the
+    # other checks still run on it.
+    ids = [
+        c for c in (*VISIT_ID.values(), "preceding_visit_occurrence_id") if c in schema
+    ]
+    lf = lf.with_columns(pl.col(ids).cast(pl.Int64, strict=False))
     if "table_name" not in schema:
         lf = lf.with_columns(pl.lit(None, pl.String).alias("table_name"))
         schema = lf.collect_schema()
@@ -750,6 +758,30 @@ def report(
     # Layout.
     order = c["order"]
     bad_order = order.get("subject_decreases", 0) + order.get("time_decreases", 0)
+    n_shards = len(p.shards)
+    types: dict[str, dict[str, int]] = defaultdict(dict)
+    for k, v in c["schema"].items():
+        column, dtype = _unkey(k)
+        types[column][dtype] = int(v)
+    mismatched = {
+        column: {
+            "types": by_type,
+            "shards_without_it": n_shards - sum(by_type.values()),
+        }
+        for column, by_type in types.items()
+        if len(by_type) > 1 or sum(by_type.values()) < n_shards
+    }
+    checks.append(
+        _check(
+            "shard_schemas",
+            "Every shard has the same columns and types",
+            "fail" if mismatched else "pass",
+            "MEDS readers expect one schema for the dataset: a column missing from some shards, or typed differently "
+            "in them, fails a strict reader or is silently filled or cast by a loose one. Counts are of shards.",
+            columns=sorted(types),
+            mismatched_columns=mismatched,
+        )
+    )
     checks.append(
         _check(
             "sorted",
