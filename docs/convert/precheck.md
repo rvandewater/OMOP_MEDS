@@ -39,6 +39,17 @@ names and the names of type concepts: never a value from a data table, nor a pat
     like the other counts, and the number of distinct values of each (`distinct_coded`, `distinct_rare`; never a
     value). One streaming aggregate per table, with the run's own code. When it would code more than 5% of a table's
     rows, the pre-check recommends the option, with a warning that source values are free text;
+- `source_value_lookup`: per converted table with `source_value_cols`, of its rows with no concept at all but with a
+    source value, the share whose value is exactly the `concept_code` of concepts of one vocabulary of the `concept`
+    table (`one_vocabulary`, and the five largest such vocabularies in `by_vocabulary`), of several vocabularies
+    (`several_vocabularies`, which the lookup leaves alone as ambiguous) and of none (`no_match`), suppressed like
+    the other counts; only vocabulary IDs, never a value or a code. A vocabulary that matches at least 10% of those
+    rows is `suggested`, and is `possibly_chance` when less than 1% of the table's own source concepts (of its
+    concepts, for a table without a source concept column) are of it: short source values can equal codes of an
+    unrelated vocabulary, such as condition source values that are also RxNorm codes. The plausible suggestions
+    are printed as a
+    [`source_value_vocabularies`](../reference/codes.md#source-values-in-a-site-vocabulary-source_value_vocabularies)
+    override to check, not added to the recommended command;
 - CPUs, RAM (inside a SLURM job, its allocation: `SLURM_CPUS_PER_TASK`, `SLURM_MEM_PER_NODE` or
     `SLURM_MEM_PER_CPU`), and the free disk at the output dir, against a rough estimate of the intermediates
     (about 50 bytes per row of the converted tables: INSPECT's 245M events needed about 12 GB).

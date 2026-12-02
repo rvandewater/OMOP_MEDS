@@ -71,6 +71,13 @@ EXTENSION_COUNTS = ("nulls", "zeros", "empty", "zero_strings")
 EXACT_DISTINCT_MAX = 10_000
 #: The share of a table's rows `source_value_fallback` would code above which the pre-check recommends it.
 SOURCE_VALUE_SHARE = 0.05
+#: The share of a table's rows without a concept but with a source value whose value is a code of one vocabulary
+#: alone, above which the pre-check suggests declaring that vocabulary in `source_value_vocabularies`.
+LOOKUP_SHARE = 0.10
+#: A vocabulary of at least this share of a table's own source concepts is one the table plausibly uses.
+OWN_VOCABULARY_SHARE = 0.01
+#: The vocabularies listed per table, by their share of matches.
+LOOKUP_TOP = 5
 
 
 def _data_files(fp: Path) -> list[Path]:
@@ -394,6 +401,132 @@ def source_value_fallback(
     }
 
 
+def source_value_lookup_profile(
+    root: Path,
+    schema: Any,
+    pre_meds: Any,
+    tables: list[str],
+    disclosure: Disclosure | None = None,
+) -> dict[str, Any]:
+    """Which vocabularies the source values of rows without any concept are codes of, to choose
+    `source_value_vocabularies`: per table with `source_value_cols`, of its rows without a concept but with a source
+    value (`source_value_text`), the share whose value is exactly the `concept_code` of concepts of one vocabulary
+    (`one_vocabulary`, and the `LOOKUP_TOP` largest by vocabulary), of several (`several_vocabularies`: ambiguous,
+    never looked up) and of none (`no_match`), as `disclosure` shows them.
+
+    A vocabulary that matches at least `LOOKUP_SHARE` of those rows is `suggested`; it is `possibly_chance` when
+    the table's own concepts (its source concepts, else its concepts) do not use it (less than
+    `OWN_VOCABULARY_SHARE` of them), such as RxNorm codes that happen to equal condition source values. Only
+    vocabulary_ids, counts and shares are reported, never a value or a code. The concept table is read lazily,
+    joined only on the tables' distinct values."""
+    d = disclosure or Disclosure()
+    concept_fp = get_table_path(root, "concept")
+    if concept_fp is None:
+        return {"tables": {}, "suggested_setting": None}
+    concept = load_raw_file(concept_fp, schema).select(
+        pl.col("concept_id").cast(pl.Int64),
+        pl.col("vocabulary_id").cast(pl.String),
+        pl.col("concept_code").cast(pl.String),
+    )
+    profile: dict[str, Any] = {}
+    suggested: dict[str, list[str]] = {}
+    for t in tables:
+        fp = get_table_path(root, t)
+        block = pre_meds.get(t)
+        if fp is None or block is None or not block.get("source_value_cols"):
+            continue
+        ref = list(block.reference_cols)
+        try:
+            lf = load_raw_file(fp, schema)
+            values = count_source_values(
+                lf, ref, list(block.source_value_cols)
+            ).collect(engine="streaming")
+            if not values.height:
+                continue
+            vocabs = (
+                concept.join(
+                    values.lazy().select(pl.col("source_value").alias("concept_code")),
+                    on="concept_code",
+                    how="semi",
+                )
+                .group_by("concept_code")
+                .agg(
+                    pl.col("vocabulary_id").n_unique().alias("n_vocabularies"),
+                    pl.col("vocabulary_id").first(),
+                )
+                .collect(engine="streaming")
+            )
+            own_cols = [ref[-1]] if ref[-1].endswith("_source_concept_id") else ref
+            names = lf.collect_schema().names()
+            own = (
+                pl.concat(
+                    [
+                        lf.select(
+                            pl.col(c).cast(pl.Int64, strict=False).alias("concept_id")
+                        )
+                        for c in own_cols
+                        if c in names
+                    ]
+                )
+                .filter(pl.col("concept_id").fill_null(0) != 0)
+                .join(concept, on="concept_id", how="inner")
+                .group_by("vocabulary_id")
+                .agg(pl.len().alias("rows"))
+                .collect(engine="streaming")
+            )
+        except (pl.exceptions.PolarsError, OSError, ValueError):
+            # `table_checks` warns of a table that cannot be read.
+            continue
+        matched = values.join(
+            vocabs, left_on="source_value", right_on="concept_code", how="left"
+        )
+        total = int(values["rows"].sum())
+        n_one = int(matched.filter(pl.col("n_vocabularies") == 1)["rows"].sum())
+        several = int(matched.filter(pl.col("n_vocabularies") > 1)["rows"].sum())
+        by_vocabulary = (
+            matched.filter(pl.col("n_vocabularies") == 1)
+            .group_by("vocabulary_id")
+            .agg(pl.col("rows").sum())
+            .sort(["rows", "vocabulary_id"], descending=[True, False])
+        )
+        own_total = int(own["rows"].sum()) if own.height else 0
+        own_vocabularies = {
+            v for v, n in own.iter_rows() if n >= OWN_VOCABULARY_SHARE * own_total
+        }
+        table_suggested = [
+            v for v, n in by_vocabulary.iter_rows() if n >= LOOKUP_SHARE * total
+        ]
+        chance = [v for v in table_suggested if v not in own_vocabularies]
+        profile[t] = (
+            {"rows_without_concept_with_source_value": d.count(total)}
+            | d.counted(
+                {
+                    "one_vocabulary": n_one,
+                    "several_vocabularies": several,
+                    "no_match": total - n_one - several,
+                },
+                total,
+            )
+            | {
+                "by_vocabulary": {
+                    v: d.share(n, total)
+                    for v, n in by_vocabulary.head(LOOKUP_TOP).iter_rows()
+                    if d.exact or n >= d.min_cell
+                },
+                "suggested": table_suggested,
+                "possibly_chance": chance,
+            }
+        )
+        if plausible := [v for v in table_suggested if v not in chance]:
+            suggested[t] = plausible
+    setting = (
+        "{" + ",".join(f"{t}:[{','.join(vs)}]" for t, vs in suggested.items()) + "}"
+        if suggested
+        else None
+    )
+    return {"tables": profile, "suggested_setting": setting}
+
+
 def recommend_midnights(decisions: list[dict]) -> dict[str, Any]:
     """`midnight_is_unknown_time` for the data, from the `auto` decisions of the columns and type concepts that
     have midnights: `true` when all of them fill unknown times with midnight, `false` when none does, and
@@ -465,6 +598,22 @@ def recommend(report: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
             f"{fallback['recommended_for']}: source_value_fallback=true codes them by their source value instead of "
             "UNK (recommended below). Source values are free text and may be sensitive: check your data use "
             "agreement before sharing the output."
+        )
+    lookup = report.get("source_value_lookup") or {}
+    if setting := lookup.get("suggested_setting"):
+        warnings.append(
+            "Suggestion: source values of rows without a concept are codes of a vocabulary of the concept table; "
+            "after checking that the vocabularies fit (see source_value_lookup), look them up with "
+            f"\"overrides=['++stage_cfg.source_value_vocabularies={setting}']\"."
+        )
+    if chance := {
+        t: p["possibly_chance"]
+        for t, p in lookup.get("tables", {}).items()
+        if p["possibly_chance"]
+    }:
+        warnings.append(
+            f"Source values match codes of vocabularies their tables' own concepts do not use, possibly by chance: "
+            f"{chance}. They are not suggested."
         )
     # Performance only. Threads: as many as the CPUs and the RAM per thread of the one known-good run allow.
     threads = max(1, min(hw["cpus"], hw["ram_bytes"] // RAM_PER_THREAD))
@@ -562,6 +711,7 @@ def precheck(
         fallback = source_value_fallback(
             root, schema, pre_meds, converted, disclosure=d
         )
+        lookup = source_value_lookup_profile(root, schema, pre_meds, converted, d)
         rules = load_pre_meds_config(chosen)[1].get("known_at_visit_end") or {}
         moves = visit_end_moves(root, schema, converted, dict(rules), d)
         if any(m["moved"] for m in moves.values()):
@@ -595,6 +745,7 @@ def precheck(
             "midnights": recommend_midnights(decisions),
             "visit_end_moves": moves,
             "source_value_fallback": fallback,
+            "source_value_lookup": lookup,
             "intermediate_bytes_estimate": (
                 int(sum(rows) * BYTES_PER_ROW) if None not in rows else None
             ),

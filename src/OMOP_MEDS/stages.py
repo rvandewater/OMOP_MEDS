@@ -98,6 +98,12 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     # With source_value_fallback, a source value that fewer rows without a concept have, over the whole table,
     # stays UNK: the small-cell threshold of `OMOP_MEDS.disclosure`.
     "source_value_min_count": 11,
+    # `{table: [vocabulary_id, ...]}`: a row with no concept at all whose source value is exactly the concept_code of
+    # one concept of these vocabularies (in the dataset's concept table) gets that concept, or, unless
+    # prefer_source, its one standard "Maps to" target. Applies with or without source_value_fallback, before it. E.g.
+    # "overrides=['++stage_cfg.source_value_vocabularies={procedure_occurrence:[SITE_PROC]}']".
+    # `omop-meds-precheck` suggests vocabularies.
+    "source_value_vocabularies": {},
     # Keep only persons with at least one visit.
     "join_on_visit": False,
     # Convert only the first N persons (0: all), for debugging.

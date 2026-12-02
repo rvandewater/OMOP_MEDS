@@ -29,6 +29,11 @@ count of the `OMOP_<table>//UNK` codes: a task or model that counted them must c
 [Source values](codes.md#source-values-omop_table_source). A site pre-MEDS config whose table blocks replace the
 packaged ones needs the blocks' new `source_value_cols` for the option to apply to them.
 
+Likewise opt-in, `source_value_vocabularies` looks the source values of such rows up as codes of vocabularies the
+site declares per table (with their standard "Maps to" target), whether or not `source_value_fallback` is on; see
+[Source values in a site vocabulary](codes.md#source-values-in-a-site-vocabulary-source_value_vocabularies). It
+changes nothing unless set.
+
 ## From the `OMOP_MEDS` runner
 
 The `OMOP_MEDS` and `MEDS_extract-OMOP` commands are deprecated and will be removed in 0.7.0. They now run
