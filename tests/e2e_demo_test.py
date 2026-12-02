@@ -90,6 +90,53 @@ DEMO_EVENT_COLUMNS = {
 }
 
 
+def assert_demo_cohort(
+    cohort: Path, *, source_version: str, enriched: bool
+) -> tuple[dict, pl.DataFrame]:
+    """The checks every conversion of the demo passes: the PhysioNet download (`test_e2e`, on main only) and the
+    checked-in demo resources (on every pull request), so a bug in them shows on pull requests too. The demo
+    resources hold the download's 100 subjects.
+
+    Args:
+        cohort: The MEDS cohort directory the run wrote.
+        source_version: The raw data's version in `dataset_version` (`0.9` for the download, `unknown` without).
+        enriched: Whether the run included the `sumeds_enrich` stage.
+
+    Returns:
+        The cohort's `metadata/dataset.json` and its events, for the caller's own checks.
+    """
+    data_files = list((cohort / "data").rglob("*.parquet"))
+    assert data_files, f"No data files found in {cohort / 'data'}"
+    metadata = cohort / "metadata"
+    for name in ("dataset.json", "codes.parquet", "subject_splits.parquet"):
+        assert (metadata / name).exists(), f"{name} not found in {metadata}"
+    # The spec deletes every stage's working output (pre-MEDS tables included) after a successful run.
+    kept = {p.name for p in cohort.iterdir() if not p.name.startswith(".")}
+    assert kept == {"data", "metadata"}, (
+        f"Intermediate outputs left in {cohort}: {sorted(kept)}"
+    )
+
+    dataset = json.loads((metadata / "dataset.json").read_text())
+    assert (dataset["etl_name"], dataset["etl_version"]) == ("OMOP_MEDS", __version__)
+    assert dataset["dataset_version"] == f"{source_version}:{__version__}"
+    if enriched:
+        # Enriched, or soft-failed (e.g. GitHub unreachable): either way the run succeeds and says so.
+        assert dataset["sumeds_enrichment"]["rules"] == "OMOP"
+    else:
+        assert "sumeds_enrichment" not in dataset
+
+    events = read_events(cohort)
+    # MEDS-Extract's internal `code_components` linkage column must not leak into the final shards.
+    assert set(events.columns) == DEMO_EVENT_COLUMNS
+    assert events["subject_id"].n_unique() == DEMO_N_SUBJECTS
+    assert events["code"].null_count() == 0
+    assert (
+        events.filter(pl.col("code") == "MEDS_BIRTH")["subject_id"].n_unique()
+        == DEMO_N_SUBJECTS
+    )
+    return dataset, events
+
+
 @pytest.fixture(scope="module")
 def local_demo_cohort(tmp_path_factory) -> Path:
     """Run the ETL once over the checked-in demo resources and return the MEDS cohort directory.
@@ -111,21 +158,10 @@ def local_demo_events(local_demo_cohort: Path) -> pl.DataFrame:
 
 def test_local_e2e_demo_resources(local_demo_cohort: Path):
     """Run a local end-to-end smoke test against the checked-in demo resources."""
-    data_path = local_demo_cohort / "data"
-    data_files = list(data_path.glob("**/*.parquet"))
-    all_files = [x for x in data_path.glob("**/*") if x.is_file()]
-
-    assert len(data_files) > 0, f"No data files found in {data_path}; found {all_files}"
-
-    metadata_path = local_demo_cohort / "metadata"
-    all_files = [x for x in metadata_path.glob("**/*") if x.is_file()]
-
-    dataset_metadata = metadata_path / "dataset.json"
-    assert dataset_metadata.exists(), (
-        f"Dataset metadata not found in {metadata_path}; found {all_files}"
+    # The demo input has no cdm_source or vocabulary table, so no release names the build.
+    dataset, _ = assert_demo_cohort(
+        local_demo_cohort, source_version="unknown", enriched=False
     )
-    dataset = json.loads(dataset_metadata.read_text())
-    assert (dataset["etl_name"], dataset["etl_version"]) == ("OMOP_MEDS", __version__)
     # The unit modifies the code (MEDS `code_modifier_columns`), so it is no longer an "other" extension column.
     assert dataset["code_modifier_columns"] == ["unit"]
     assert "unit" not in dataset["other_extension_columns"]
@@ -149,9 +185,7 @@ def test_local_e2e_demo_resources(local_demo_cohort: Path):
     assert not options - settings.keys(), (
         f"options not in dataset.json: {options - settings.keys()}"
     )
-    # The demo input: no cdm_source or vocabulary table (so no release to name the build), the packaged spec
-    # and default split settings; the fixture adds a concept_relationship table.
-    assert dataset["dataset_version"] == f"unknown:{__version__}"
+    # The demo input, the packaged spec and default split settings; the fixture adds a concept_relationship table.
     assert settings["tables_converted"] == [
         "death",
         "note",
@@ -181,35 +215,11 @@ def test_local_e2e_demo_resources(local_demo_cohort: Path):
     assert len(settings["config_sha256"]) == 64
     assert settings.get("install") in (None, "editable", "source")
 
-    codes_metadata = metadata_path / "codes.parquet"
-    assert codes_metadata.exists(), (
-        f"Codes metadata not found in {metadata_path}; found {all_files}"
-    )
-
-    subject_splits = metadata_path / "subject_splits.parquet"
-    assert subject_splits.exists(), (
-        f"Subject splits not found in {metadata_path}; found {all_files}"
-    )
-
-    # The spec deletes every stage's working output (pre-MEDS tables included) after a successful run.
-    kept = {p.name for p in local_demo_cohort.iterdir() if not p.name.startswith(".")}
-    assert kept == {"data", "metadata"}, (
-        f"Intermediate outputs left in {local_demo_cohort}: {sorted(kept)}"
-    )
-
 
 def test_local_e2e_demo_events(local_demo_events: pl.DataFrame):
     events = local_demo_events
 
-    # MEDS-Extract's internal `code_components` linkage column must not leak into the final shards.
-    assert set(events.columns) == DEMO_EVENT_COLUMNS
     assert events.height == DEMO_N_EVENTS
-    assert events["subject_id"].n_unique() == DEMO_N_SUBJECTS
-    assert events["code"].null_count() == 0
-    assert (
-        events.filter(pl.col("code") == "MEDS_BIRTH")["subject_id"].n_unique()
-        == DEMO_N_SUBJECTS
-    )
     assert (
         events.filter(pl.col("code") == "OMOP_observation//UNK").height
         == DEMO_N_UNK_OBSERVATIONS
@@ -282,15 +292,5 @@ def test_e2e(tmp_path: Path):
             f"Command stderr:\n{e.stderr or ''}"
         )
 
-    data_files = list((cohort / "data").rglob("*.parquet"))
-    assert data_files, f"No data files found in {cohort / 'data'}"
-    metadata = cohort / "metadata"
-    for name in ("dataset.json", "codes.parquet", "subject_splits.parquet"):
-        assert (metadata / name).exists(), f"{name} not found in {metadata}"
     # The demo's PhysioNet download, as in the MEDS-Extract download log.
-    dataset = json.loads((metadata / "dataset.json").read_text())
-    assert dataset["dataset_version"].startswith("0.9:")
-    # Enriched, or soft-failed (e.g. GitHub unreachable): either way the run succeeds and says so.
-    assert dataset["sumeds_enrichment"]["rules"] == "OMOP"
-    events = read_events(cohort)
-    assert events["subject_id"].n_unique() == 100
+    assert_demo_cohort(cohort, source_version="0.9", enriched=True)

@@ -48,7 +48,8 @@ class TestEnrichment(EnrichmentContract):
     unenriched_codes = ["mimiciv_meas_chart//225059"]
 
     @pytest.fixture(scope="class")
-    def raw_dir(self, tmp_path_factory) -> Path:
+    @classmethod
+    def raw_dir(cls, tmp_path_factory) -> Path:
         return _stage_local_demo_omop(tmp_path_factory.mktemp("raw") / "raw_input")
 
     def test_enrichment_extends_exactly_the_pack_codes_and_keeps_the_omop_columns(
