@@ -16,7 +16,8 @@ An event's code is `<vocabulary_id>//<concept_code>` of its concept, from the
 | `visit_occurrence` start     | Visit IP, inpatient visit        | `Visit//IP//start`        |
 
 - The concept is the standard (mapped) concept, else the source concept, or the other way round with
-    [`prefer_source`](../convert/concepts.md).
+    [`prefer_source`](../convert/concepts.md); see [How an event's code is chosen](#how-an-events-code-is-chosen)
+    for the complete rule.
 - Tables of intervals give two events, `//start` and `//end`: `visit_occurrence`, `visit_detail`,
     `condition_occurrence`, `drug_exposure`, `device_exposure`, `observation_period` and the three eras. Point
     events (`measurement`, `observation`, `procedure_occurrence`, `specimen`, `note`) have no suffix; a procedure
@@ -83,12 +84,57 @@ their table as a prefix: `PAYER//SOP//1//start`, `NOTE_NLP//SNOMED//25064002`, `
 NLP-extracted SNOMED finding therefore never counts as a coded `observation` or diagnosis. A payer period without a
 payer concept falls back to its source value, `PAYER//payer_source_value//<text>//start`.
 
+## How an event's code is chosen
+
+Every row of an event table gets its code by the first of these steps that applies. The steps never compete: a
+later step applies only to the rows the earlier ones left without a code, so **a source value never overrides a
+concept**.
+
+| Step | Applies to                                                                                                      | Code                                                    | Default |
+| ---- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | ------- |
+| 1    | rows whose standard (mapped) concept, `<x>_concept_id`, is in the `concept` table                               | `<vocabulary_id>//<concept_code>` of that concept       | on      |
+| 2    | rows whose source concept, `<x>_source_concept_id`, is in the `concept` table                                   | `<vocabulary_id>//<concept_code>` of the source concept | on      |
+| 3    | rows with a concept ID, but none in the `concept` table                                                         | `OMOP_<table>//<first column>:<id>[,<id>]`              | on      |
+| 4    | rows with no concept at all whose source value is a code of a vocabulary declared for the table                 | that concept, or its one standard "Maps to" target      | off     |
+| 5    | rows with no concept at all, step 4 aside, whose source value at least `source_value_min_count` such rows share | `OMOP_<table>_SOURCE//<text>`                           | off     |
+| 6    | every other row                                                                                                 | `OMOP_<table>//UNK`                                     | on      |
+
+- **Steps 1 and 2** swap with [`prefer_source`](../convert/concepts.md): the source concept first, the standard one
+    when there is no source concept. Notes have no source concept column: they are coded by their note class, else
+    their note type (`note_class_concept_id`, `note_type_concept_id`), and steps 4 to 6 apply when both are 0 or
+    null. Tables with one concept column (`specimen`, the eras, `observation_period`) have no step 2.
+- **"No concept at all"** (steps 4 to 6) means every concept column of the row (its `reference_cols`) is 0 or null.
+    A concept ID that is missing from the `concept` table is a concept for this rule: step 3 keeps it, so it can
+    still be looked up (see [Fallbacks](#fallbacks-omop_table-and-unk)).
+- **Step 4** applies only to the tables declared in
+    [`source_value_vocabularies`](#source-values-in-a-site-vocabulary-source_value_vocabularies), with or without
+    step 5. The source value must equal the code of exactly one concept of the declared vocabularies; with
+    `prefer_source` the concept itself is kept.
+- **Step 5** needs [`source_value_fallback=true`](#source-values-omop_table_source); a value that step 4 matches is
+    never coded as free text.
+- Every code keeps its table's prefix and suffix, e.g. `VISIT_DETAIL//...//start` or `CONDITION_ERA//...//end`.
+
+For example, with the (invented) site vocabulary `SITE_PROC` declared for procedures, `P1001` a `SITE_PROC` code that
+"Maps to" the standard SNOMED concept 80146002, and `P2002` one without a mapping (all values invented):
+
+| `procedure_concept_id`        | `procedure_source_concept_id` | `procedure_source_value` | Code                                                                                                                    | Step |
+| ----------------------------- | ----------------------------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------------- | ---- |
+| SNOMED 80146002               | 0                             | `P1001`                  | `SNOMED//80146002`, unchanged                                                                                           | 1    |
+| 0                             | CPT4 99213                    | `P1001`                  | `CPT4//99213`                                                                                                           | 2    |
+| 2000000001 (not in `concept`) | 0                             | `P1001`                  | `OMOP_procedure_occurrence//procedure_concept_id:2000000001,0`                                                          | 3    |
+| 0                             | 0                             | `P1001`                  | `SNOMED//80146002`; with `prefer_source=true`, `SITE_PROC//P1001`                                                       | 4    |
+| 0                             | 0                             | `P2002`                  | `SITE_PROC//P2002`                                                                                                      | 4    |
+| 0                             | 0                             | `knee scope`, in 40 rows | `OMOP_procedure_occurrence_SOURCE//knee scope` with `source_value_fallback=true`, else `OMOP_procedure_occurrence//UNK` | 5    |
+| 0                             | 0                             | `knee scop`, in 2 rows   | `OMOP_procedure_occurrence//UNK` (fewer than 11 rows)                                                                   | 6    |
+| 0                             | 0                             | `p1001`                  | not looked up (codes match exactly, case too): step 5 or `UNK`                                                          | 5, 6 |
+
 ## Fallbacks: `OMOP_<table>//` and `UNK`
 
-| Situation                                            | Code                                       | Example                                                                                                   |
-| ---------------------------------------------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
-| no concept at all: every concept column 0 or null    | `OMOP_<table>//UNK`                        | `OMOP_observation//UNK`, `VISIT_DETAIL//OMOP_visit_detail//UNK//start`                                    |
-| some concept IDs filled, none in the `concept` table | `OMOP_<table>//<first column>:<id>[,<id>]` | `OMOP_measurement//measurement_concept_id:60,61`, `OMOP_measurement//measurement_concept_id:2000000001,0` |
+| Situation                                                                                                              | Code                                       | Example                                                                                                   |
+| ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| some concept IDs filled, none in the `concept` table                                                                   | `OMOP_<table>//<first column>:<id>[,<id>]` | `OMOP_measurement//measurement_concept_id:60,61`, `OMOP_measurement//measurement_concept_id:2000000001,0` |
+| no concept at all, a source value, and [`source_value_fallback`](#source-values-omop_table_source) on (off by default) | `OMOP_<table>_SOURCE//<text>`              | `OMOP_procedure_occurrence_SOURCE//99213`, `VISIT_DETAIL//OMOP_visit_detail_SOURCE//MICU//start`          |
+| no concept at all: every concept column 0 or null                                                                      | `OMOP_<table>//UNK`                        | `OMOP_observation//UNK`, `VISIT_DETAIL//OMOP_visit_detail//UNK//start`                                    |
 
 The fallback code names the table, so codes of different tables never collide, and its column and concept IDs, so
 you can look the concept up later (e.g. in [Athena](https://athena.ohdsi.org)). It lists the IDs of all concept
@@ -108,6 +154,94 @@ an event whose code has a null part, so without the fallback such events would d
 The exception is the provider specialty (`VISIT_SPECIALTY//<specialty>`, `VISIT_DETAIL_SPECIALTY//<specialty>`): a
 visit without one gets no specialty event at all (see [Provider specialty](../convert/visits.md#provider-specialty)).
 So do the [admission, discharge and death cause codes](#admission-discharge-and-death-cause-prefixes).
+
+## Source values in a site vocabulary: `source_value_vocabularies`
+
+Some exports keep their site's own codes in the `concept` table, as vocabularies of their own (e.g. a local
+procedure or specialty vocabulary), but leave the concept IDs of many rows 0, with the code only in the source value.
+Declare such a vocabulary per table, and a row with no concept at all whose source value is a code of it gets that
+concept (step 4 [above](#how-an-events-code-is-chosen)):
+
+```bash
+meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMOP_DIR \
+	"overrides=['++stage_cfg.source_value_vocabularies={procedure_occurrence:[SITE_PROC],visit_detail:[SITE_SPEC]}']"
+```
+
+or, in [your copy of the spec](../tutorials/custom-config.md#set-stage-options-for-good):
+
+```yaml
+  - omop_pre_meds:
+      source_value_vocabularies:
+        procedure_occurrence: [SITE_PROC]
+        visit_detail: [SITE_SPEC]
+```
+
+- **Exact and unambiguous.** The source value, cleaned up as [below](#source-values-omop_table_source) (trimmed,
+    whitespace and `/` runs collapsed), must equal a `concept_code` exactly, case included, among the concepts of the
+    declared vocabularies. A code that more than one of those concepts has (in two declared vocabularies, or twice
+    in one) is ambiguous and not looked up. Nothing is looked up in vocabularies that are not declared: in real
+    exports, short source values often equal codes of unrelated vocabularies by chance (condition source values that
+    are also RxNorm codes, for instance).
+- **"Maps to".** A concept found this way is treated like a source concept: without `prefer_source`, if it has
+    exactly one valid "Maps to" target in `concept_relationship` and that target is a standard concept, the row gets
+    the target (e.g. `SNOMED//80146002`); with none or several targets it keeps the declared code
+    (`SITE_PROC//P2002`). With `prefer_source=true` it always keeps the declared code. Without a
+    `concept_relationship` table there is no mapping, which the run logs once.
+- **No minimum count.** The codes are vocabulary codes, not free text, so every match is used, like any concept.
+    The concept's `concept_name` is its description in `codes.parquet`, and the code is linked to its `concept_id`.
+- **Independent of `source_value_fallback`.** The lookup applies to the declared tables whether or not free-text
+    source values are coded; with both, values the lookup matches are never coded as free text.
+- **Checks.** A table name without a source value column in the version's pre-MEDS config (`source_value_cols`)
+    stops the run with an error listing the tables that have one; a declared vocabulary that is not in the `concept`
+    table gives a warning.
+
+The [pre-check](../convert/precheck.md) shows, per table, which vocabularies the source values of rows without a
+concept are codes of, and suggests a setting. The setting is recorded in `dataset.json`.
+
+## Source values: `OMOP_<table>_SOURCE//`
+
+A row with no concept at all, every concept column 0 or null, is `OMOP_<table>//UNK`, even when it has a
+`<x>_source_value`, the code as the source system recorded it. In some exports that is a large share of a table: in
+two Stanford STARR exports about half of all procedures, against at most 3% in the MIMIC-IV demo and Synthea
+([#90](https://github.com/rvandewater/OMOP_MEDS/issues/90)). Where the values are codes of a vocabulary in the
+`concept` table, [look them up](#source-values-in-a-site-vocabulary-source_value_vocabularies). Otherwise, with
+`source_value_fallback` on, such a row is coded by its source value as free text (step 5
+[above](#how-an-events-code-is-chosen)):
+
+```bash
+meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMOP_DIR \
+	"overrides=['++stage_cfg.source_value_fallback=true']"
+```
+
+The source value is the column the table's pre-MEDS block names in `source_value_cols` (e.g. `procedure_source_value`,
+`visit_detail_source_value`, `note_source_value`; see [Pre-MEDS table configs](options.md#pre-meds-table-configs)),
+for every table with a `<x>_source_value` and concept-coded events: `condition_occurrence`, `device_exposure`,
+`drug_exposure`, `measurement`, `note`, `observation`, `procedure_occurrence`, `specimen`, `visit_occurrence`,
+`visit_detail` and, in CDM 5.4 and 5.5, `episode`. Codes keep their table's prefix and suffix, e.g.
+`VISIT_DETAIL//OMOP_visit_detail_SOURCE//MICU//start`, and the two-part `<vocabulary>//<concept>` structure:
+
+- the text is trimmed, and every run of whitespace (newlines and tabs too) becomes one space;
+- every run of `/` becomes one `/`, and slashes at either end are removed, so the text never holds the `//` that
+    separates the parts of a code: `A//B/` becomes `A/B`;
+- a value that is empty after this is no value: the row stays `UNK`.
+
+Two values that differ only in this way give the same code, and are counted together.
+
+!!! warning "Source values are free text"
+
+    Unlike concepts, source values are whatever the source system wrote: local codes, but also names, dates or
+    identifiers (the MIMIC-IV demo's `visit_source_value` holds the subject ID and the visit date). They can have
+    tens of thousands of distinct values, differ from site to site, and a site may consider them sensitive. The
+    option is therefore off, and a value that fewer than `source_value_min_count` rows without a concept have, over
+    the whole table (not per batch), stays `UNK`: 11 by default, the small-cell threshold of the
+    [pre-check and post-check](../convert/postcheck.md#privacy-shareable-and-exact-reports). Set it to `1` to keep every
+    value. Check your data use agreement before you share a dataset built with it.
+
+In `codes.parquet` such a code has no `concept_id`; its description is its text and table, e.g. `99213 (source value of procedure_occurrence, no concept)`. suMEDS has no pack for the `OMOP_<table>_SOURCE` vocabularies, so it leaves
+these codes alone. The shareable [post-check](../convert/postcheck.md#privacy-shareable-and-exact-reports) report never
+names them, and shows their text as `<text>`. The [pre-check](../convert/precheck.md) reports, per table, how many rows
+the option would code and how many values it would use, and recommends it when it would code more than 5% of a
+table's rows. Whether it was on, and `source_value_min_count`, are recorded in `dataset.json`.
 
 ## Person codes
 

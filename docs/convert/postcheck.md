@@ -81,9 +81,11 @@ subject ID, an exact time, a `text_value` or a path. Its first line says which o
 - a share is shown as `"<11 rows"` or `"all but <11 rows"` when its rows, or the rest, are that few, or as
     `"<11 rows"` when the whole is, so that a share cannot give a suppressed count back;
 - a table's years, and the years listed, only count years with at least 11 events: one stray event's year is not shown;
-- the text of a source value in a code, record type or condition status (`<column>_source_value//<text>`) is replaced by
-    `<text>`;
-- only codes built from a concept (described in `codes.parquet`) are listed by name;
+- the text of a source value in a code, record type or condition status (`<column>_source_value//<text>`, and the
+    codes of [`source_value_fallback`](../reference/codes.md#source-values-omop_table_source),
+    `OMOP_<table>_SOURCE//<text>`) is replaced by `<text>`;
+- only codes built from a concept (described in `codes.parquet`) are listed by name, never one built from a source
+    value;
 - units are counted per code, but not named: a unit falls back to the export's `unit_source_value`.
 
 Whether aggregates of a dataset may be shared at all, and with which services, is for its data use agreement to say.

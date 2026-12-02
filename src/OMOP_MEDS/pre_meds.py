@@ -2,7 +2,7 @@
 
 import os
 import shutil
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
 
@@ -52,6 +52,9 @@ from .pre_meds_utils import (
     add_record_type,
     move_to_visit_end,
     visit_ends,
+    SOURCE_VALUE,
+    frequent_source_values,
+    source_value_lookup,
     split_value_at_end,
     VALUE_AT_END_TABLES,
 )
@@ -96,6 +99,8 @@ PROCEDURE_END_COLUMNS = {
 #: Tables converted only when the `omop_pre_meds` option of the same name is on (all off by default). The spec reads
 #: them, so a table that is off, or that the input's CDM version lacks (episode before 5.4), is written without rows.
 OPTIONAL_TABLES = ("payer_plan_period", "note_nlp", "episode")
+#: The directory, in the pre-MEDS output, of the source values `source_value_fallback` may use, one file per table.
+SOURCE_VALUES_DIR = ".source_values"
 
 
 def optional_tables_off(options: Mapping, omop_version: str) -> set[str]:
@@ -382,6 +387,102 @@ def decide_unknown_midnights(
     return rules
 
 
+def write_frequent_source_values(
+    batches: Iterable[pl.LazyFrame],
+    reference_cols: list[str],
+    source_value_cols: list[str],
+    min_count: int,
+    fp: Path,
+    table: str,
+    lookup_fp: Path | None = None,
+) -> None:
+    """Write to `fp` the source values that at least `min_count` rows of `table` without a concept have
+    (`frequent_source_values`, over all its `batches`), and log how many rows and values fall back. Values that
+    are codes of the table's declared vocabularies (the lookup at `lookup_fp`) get their concept instead, so they
+    are left out. Only counts are logged, never a value."""
+    counts = frequent_source_values(
+        batches, reference_cols, source_value_cols, min_count
+    )
+    if lookup_fp is not None and lookup_fp.is_file():
+        counts = counts.join(
+            pl.read_parquet(lookup_fp, columns=[SOURCE_VALUE]),
+            on=SOURCE_VALUE,
+            how="anti",
+        )
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    counts.select(SOURCE_VALUE).write_parquet(fp)
+    logger.info(
+        f"{table}: {counts['rows'].sum():,} rows without a concept are coded by one of {counts.height:,} source "
+        f"values that at least {min_count} such rows have; rarer ones stay UNK."
+    )
+
+
+def source_value_vocabularies(
+    option: Mapping | None, preprocessors: Mapping, omop_version: str
+) -> dict[str, list[str]]:
+    """The `source_value_vocabularies` option as `{table: [vocabulary_id, ...]}`, checked against the tables whose
+    pre-MEDS block has `source_value_cols`. A single vocabulary may be given as a string.
+
+    Raises:
+        ValueError: If a table has no `source_value_cols` in the OMOP version's pre-MEDS config.
+
+    Examples:
+        >>> tables = {"procedure_occurrence": {"source_value_cols": ["procedure_source_value"]}, "drug_era": {}}
+        >>> source_value_vocabularies({"procedure_occurrence": "SITE_PROC"}, tables, "5.4")
+        {'procedure_occurrence': ['SITE_PROC']}
+        >>> source_value_vocabularies({"drug_era": ["RxNorm"]}, tables, "5.4")
+        Traceback (most recent call last):
+            ...
+        ValueError: source_value_vocabularies names ['drug_era'], which have no source value to look up in the OMOP 5.4 pre-MEDS config; tables with one: ['procedure_occurrence']. ...
+    """
+    declared = {
+        str(t): [str(v)] if isinstance(v, str) else [str(x) for x in v or []]
+        for t, v in (option or {}).items()
+    }
+    known = sorted(t for t, b in preprocessors.items() if b.get("source_value_cols"))
+    if unknown := sorted(set(declared) - set(known)):
+        raise ValueError(
+            f"source_value_vocabularies names {unknown}, which have no source value to look up in the OMOP "
+            f"{omop_version} pre-MEDS config; tables with one: {known}. Use the OMOP table names, e.g. "
+            "\"overrides=['++stage_cfg.source_value_vocabularies={procedure_occurrence:[SITE_PROC]}']\"."
+        )
+    return {t: v for t, v in declared.items() if v}
+
+
+def write_source_value_lookups(
+    vocabularies: Mapping[str, list[str]],
+    concept_df: pl.LazyFrame,
+    concept_relationship_df: pl.LazyFrame | None,
+    prefer_source: bool,
+    fp: Callable[[str], Path],
+) -> None:
+    """Write each declared table's `source_value_lookup` to `fp(table)`, and log, per table, how many codes it
+    has and how many map to a standard concept; warn of a declared vocabulary the concept table lacks."""
+    wanted = sorted({v for vs in vocabularies.values() for v in vs})
+    present = set(
+        concept_df.select(pl.col("vocabulary_id").cast(pl.String))
+        .filter(pl.col("vocabulary_id").is_in(wanted))
+        .unique()
+        .collect(engine="streaming")["vocabulary_id"]
+    )
+    for table, vocabs in vocabularies.items():
+        if missing := [v for v in vocabs if v not in present]:
+            logger.warning(
+                f"source_value_vocabularies: the concept table has no concept of {missing} (declared for {table}): "
+                "no source value is looked up there. Check the vocabulary_id spelling."
+            )
+        lookup = source_value_lookup(
+            concept_df, concept_relationship_df, vocabs, prefer_source
+        )
+        fp(table).parent.mkdir(parents=True, exist_ok=True)
+        lookup.write_parquet(fp(table))
+        logger.info(
+            f"{table}: a row without any concept whose source value is one of {lookup.height:,} unambiguous codes "
+            f"of {vocabs} gets that concept ({int(lookup['mapped'].sum()):,} of them via 'Maps to' to a standard "
+            "concept)."
+        )
+
+
 def main(cfg: DictConfig) -> None:
     """Converts the raw OMOP tables in `cfg.raw_input_dir` into pre-MEDS tables in `cfg.pre_MEDS_dir`.
 
@@ -423,6 +524,18 @@ def main(cfg: DictConfig) -> None:
             "day; omop-meds-precheck shows whether it does and recommends a setting."
         )
     off_tables = optional_tables_off(cfg, omop_version)
+    # A row without any concept is coded by its source value, when that is frequent enough (#90). Off by default.
+    source_value_fallback = bool(cfg.get("source_value_fallback", False))
+    source_value_min_count = int(cfg.get("source_value_min_count", 11))
+    # Source values that are codes of a vocabulary the site declares for the table get that concept (#90).
+    lookup_vocabularies = source_value_vocabularies(
+        cfg.get("source_value_vocabularies"), preprocessors, omop_version
+    )
+    if source_value_fallback:
+        logger.info(
+            "source_value_fallback=true: rows without any concept are coded by their source value, "
+            f"OMOP_<table>_SOURCE//<text>, if at least {source_value_min_count} such rows of their table have it."
+        )
     # Per table, the rules of `auto` mode; None nulls every midnight (True), and False keeps them all.
     midnight_rules: dict[str, dict] | None = None
     # Each event's provenance, its `*_type_concept_id`, as the `record_type` column (on by default).
@@ -466,6 +579,25 @@ def main(cfg: DictConfig) -> None:
             continue
         all_fps.append(table_path)
 
+    def source_value_lookup_fp(table_name: str) -> Path:
+        """Where the source value lookup of a table declared in `source_value_vocabularies` is written."""
+        return MEDS_input_dir / SOURCE_VALUES_DIR / f"{table_name}_lookup.parquet"
+
+    def lookup_fp(table_name: str) -> Path | None:
+        """The source value lookup of `table_name`, if it is declared in `source_value_vocabularies`."""
+        return (
+            source_value_lookup_fp(table_name)
+            if table_name in lookup_vocabularies
+            else None
+        )
+
+    def source_values_fp(table_name: str) -> Path | None:
+        """Where the frequent source values of `table_name` are written before it is converted
+        (`write_frequent_source_values`); None when every value may be used."""
+        if source_value_min_count <= 1:
+            return None
+        return MEDS_input_dir / SOURCE_VALUES_DIR / f"{table_name}.parquet"
+
     def add_preprocessor(
         table_name,
         preprocessor_cfg,
@@ -480,6 +612,9 @@ def main(cfg: DictConfig) -> None:
             table_name=table_name,
             **preprocessor_cfg,
             prefer_source=cfg.prefer_source,
+            source_value_fallback=source_value_fallback,
+            source_values_fp=source_values_fp(table_name),
+            source_value_lookup_fp=lookup_fp(table_name),
         )
         if table_name in END_BEFORE_START_TABLES:
             # Inside the midnight nulling below, so that it compares with the start as its event is timed.
@@ -705,6 +840,24 @@ def main(cfg: DictConfig) -> None:
         prefer_source=cfg.prefer_source,
         record_type=record_type,
     )
+    if lookup_vocabularies:
+        relationship = None
+        if get_table_path(OMOP_input_dir, "concept_relationship") is None:
+            logger.info(
+                "No concept_relationship table: source values looked up in source_value_vocabularies keep their "
+                "own concept, without 'Maps to' to a standard one."
+            )
+        elif not cfg.prefer_source:
+            relationship = pl.scan_parquet(
+                MEDS_input_dir / "concept_relationship.parquet"
+            )
+        write_source_value_lookups(
+            lookup_vocabularies,
+            concept_df,
+            relationship,
+            bool(cfg.prefer_source),
+            source_value_lookup_fp,
+        )
 
     # Cache care_site lookup once per run; False means unavailable and skip subsequent attempts.
     care_site_lookup: pl.LazyFrame | bool | None = None
@@ -935,6 +1088,23 @@ def main(cfg: DictConfig) -> None:
 
         logger.info(f"Starting processing of {tbl_prefix}...")
         st = datetime.now()
+        source_value_cols = list(
+            preprocessors[tbl_prefix].get("source_value_cols") or []
+        )
+        if (
+            source_value_fallback
+            and source_value_cols
+            and (values_fp := source_values_fp(tbl_prefix)) is not None
+        ):
+            write_frequent_source_values(
+                data_loader.iter_table_batches(tbl_prefix, in_fp),
+                list(preprocessors[tbl_prefix].get("reference_cols") or []),
+                source_value_cols,
+                source_value_min_count,
+                values_fp,
+                tbl_prefix,
+                lookup_fp(tbl_prefix),
+            )
         fn = functions[tbl_prefix]
         use_batched_loading = data_loader.should_batch(tbl_prefix, in_fp)
         if use_batched_loading:
@@ -1048,7 +1218,14 @@ def main(cfg: DictConfig) -> None:
             if later:
                 block = load_pre_meds_tables(later[0])[table]
                 block.pop("datetime_resolver", None)
-                fn = join_concept(table, **block, prefer_source=cfg.prefer_source)
+                fn = join_concept(
+                    table,
+                    **block,
+                    prefer_source=cfg.prefer_source,
+                    source_value_fallback=source_value_fallback,
+                    source_values_fp=source_values_fp(table),
+                    source_value_lookup_fp=lookup_fp(table),
+                )
                 table_schema = get_schema_loader(later[0])
         if fn is None:
             columns = list(required[table]) if isinstance(required, Mapping) else []

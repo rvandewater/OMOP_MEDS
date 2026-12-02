@@ -32,6 +32,26 @@ names and the names of type concepts: never a value from a data table, nor a pat
     diagnoses), how many [`billing_leak_guard`](record-type.md#billing-and-discharge-times-billing_leak_guard)
     moves to that end (on by default; `moved`: dated before it) and leaves (`not_moved`: no visit end, or already at
     or after it), suppressed like the other counts, with a warning when any would move;
+- `source_value_fallback`: per converted table with `source_value_cols`, of its rows with no concept at all but
+    with a source value, how many
+    [`source_value_fallback`](../reference/codes.md#source-values-omop_table_source) would code (`coded`: their
+    value has at least `source_value_min_count`, 11, such rows) and how many would stay `UNK` (`rare`), suppressed
+    like the other counts, and the number of distinct values of each (`distinct_coded`, `distinct_rare`; never a
+    value). One streaming aggregate per table, with the run's own code. When it would code more than 5% of a table's
+    rows, the pre-check recommends the option, with a warning that source values are free text;
+- `source_value_lookup`: per converted table with `source_value_cols`, of its rows with no concept at all but with a
+    source value, the share whose value is exactly the `concept_code` of concepts of one vocabulary of the `concept`
+    table (`one_vocabulary`, and the five largest such vocabularies in `by_vocabulary`), of several vocabularies
+    (`several_vocabularies`, which the lookup leaves alone as ambiguous) and of none (`no_match`), suppressed like
+    the other counts; only vocabulary IDs, never a value or a code. A vocabulary that matches at least 10% of those
+    rows is `suggested`. It is `possibly_chance` when less than 1% of the concepts in the table's own concept
+    columns are of it and its matched concepts are not the site's own (concept IDs below 2,000,000,000, the OMOP
+    range for local concepts): short source values can equal codes of an unrelated vocabulary, such as condition
+    source values that are also RxNorm codes, while a site vocabulary (local procedure codes, say) is plausible even
+    when no concept column of the table uses it. The plausible suggestions
+    are printed as a
+    [`source_value_vocabularies`](../reference/codes.md#source-values-in-a-site-vocabulary-source_value_vocabularies)
+    override to check, not added to the recommended command;
 - `end_before_start`: per visit table (`visit_occurrence`, `visit_detail`) with start and end dates and datetimes,
     the visits that end before they start, as the run counts them: `end_time_before_start` (an end time before the
     start, typically a 00:00 placeholder on the start date) and `end_date_before_start` (an end date before the
@@ -96,8 +116,8 @@ report (synthetic data):
 The `--json` report has the same counts as fields (`nulls`, `nulls_share`, `zeros`, `empty`, `zero_strings`, ...,
 `distinct`, and `distinct_exact`, false for an estimate).
 
-It ends with the recommended settings as a `meds-extract-run` command. The data decides `omop_version` and
-`midnight_is_unknown_time`, the same on every machine; the machine decides only performance settings, which do
+It ends with the recommended settings as a `meds-extract-run` command. The data decides `omop_version`,
+`midnight_is_unknown_time` and whether to add `source_value_fallback=true`, the same on every machine; the machine decides only performance settings, which do
 not change the output: `POLARS_MAX_THREADS` (one thread per 6 GB of RAM, at most one per CPU: INSPECT converted
 well within 24 GB with 4 threads) and, below 24 GB of RAM, proportionally smaller pre-MEDS batches. The
 recommendations are advice: nothing is applied.

@@ -90,6 +90,20 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     # after discharge but often dated at the visit's start, a leak into every prediction during the stay. On by
     # default; `omop-meds-precheck` counts the rows it moves.
     "billing_leak_guard": True,
+    # Code a row with no concept at all (every concept column 0 or null) by its source value (the table block's
+    # `source_value_cols`, e.g. procedure_source_value) as `OMOP_<table>_SOURCE//<text>`, instead of
+    # `OMOP_<table>//UNK`. Off by default: source values are free text, of high cardinality, and a site may consider
+    # them sensitive. `omop-meds-precheck` reports the rows it would code.
+    "source_value_fallback": False,
+    # With source_value_fallback, a source value that fewer rows without a concept have, over the whole table,
+    # stays UNK: the small-cell threshold of `OMOP_MEDS.disclosure`.
+    "source_value_min_count": 11,
+    # `{table: [vocabulary_id, ...]}`: a row with no concept at all whose source value is exactly the concept_code of
+    # one concept of these vocabularies (in the dataset's concept table) gets that concept, or, unless
+    # prefer_source, its one standard "Maps to" target. Applies with or without source_value_fallback, before it. E.g.
+    # "overrides=['++stage_cfg.source_value_vocabularies={procedure_occurrence:[SITE_PROC]}']".
+    # `omop-meds-precheck` suggests vocabularies.
+    "source_value_vocabularies": {},
     # Keep only persons with at least one visit.
     "join_on_visit": False,
     # Convert only the first N persons (0: all), for debugging.
@@ -271,7 +285,7 @@ def _write_settings(
     version and `tables_to_ignore` as its difference from the default; the input's tables and source and
     vocabulary versions (`_input_provenance`); the tables of the spec written as read; the registered spec
     (`_registered_spec`); the split settings; and a hash of the configs used (`_custom_config`).
-    Empty values are left out, and no paths are recorded.
+    Empty values other than options are left out, and no paths are recorded.
     """
     from . import __version__, dataset_info
     from .omop_versions import (
@@ -322,7 +336,8 @@ def _write_settings(
         for k, v in settings.items()
         if not k.startswith("pre_meds_")
         and k != "tables_to_ignore"
-        and v not in ([], {})
+        # Every option is recorded, an empty one too; other empty values are left out.
+        and (k in PRE_MEDS_DEFAULTS or v not in ([], {}))
     }
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / SETTINGS_FILE).write_text(

@@ -14,6 +14,9 @@
 #     `<x>_concept_code` or `<x>_concept_name` (null for concept 0 or a concept missing from the vocabulary).
 #     `code` adds `<x>_code`: `vocabulary_id//concept_code`, else `<x>_source_value//<text>`, else
 #     `concept_id//<id>` for a concept missing from the vocabulary; and `<x>_code_concept_id`, its concept.
+#   source_value_cols: the `*_source_value` columns whose text codes a row with no concept at all (every
+#     reference_cols 0 or null) as `OMOP_<table>_SOURCE//<text>`, with the omop_pre_meds option
+#     source_value_fallback=true (off by default; see docs/reference/codes.md).
 #   datetime_resolver: builds `preferred_time` from a primary and an optional later (last-edit) timestamp.
 # Output data cols should never contain case_id or patient_id.
 person:
@@ -50,6 +53,7 @@ death:
 
 observation:
   reference_cols: ["observation_concept_id", "observation_source_concept_id"]
+  source_value_cols: ["observation_source_value"]
   output_data_cols: [
       #        "observation_id",
       #        "observation_concept_id",
@@ -89,6 +93,7 @@ observation:
 
 measurement:
   reference_cols: ["measurement_concept_id", "measurement_source_concept_id"]
+  source_value_cols: ["measurement_source_value"]
   output_data_cols: [
       #        "measurement_id",
       #        "measurement_concept_id",
@@ -128,6 +133,7 @@ measurement:
 
 visit_occurrence:
   reference_cols: ["visit_concept_id", "visit_source_concept_id"]
+  source_value_cols: ["visit_source_value"]
   output_data_cols:
     [
       "visit_occurrence_id",
@@ -172,6 +178,7 @@ observation_period:
 
 drug_exposure:
   reference_cols: ["drug_concept_id", "drug_source_concept_id"]
+  source_value_cols: ["drug_source_value"]
   output_data_cols:
     [
       "drug_exposure_id",
@@ -207,11 +214,10 @@ drug_exposure:
       "concept_code_source_concept_id",
       "concept_name_source_concept_id",
     ]
-  # TODO: integrate fallback_values into preferred concept/vocab
-#  fallback_values: ["drug_source_value"]
 
 specimen:
   reference_cols: ["specimen_concept_id"]
+  source_value_cols: ["specimen_source_value"]
   output_data_cols:
     [
       "specimen_id",
@@ -237,6 +243,7 @@ specimen:
 
 device_exposure:
   reference_cols: ["device_concept_id", "device_source_concept_id"]
+  source_value_cols: ["device_source_value"]
   output_data_cols:
     [
       "device_exposure_id",
@@ -290,6 +297,7 @@ note_nlp:
 
 condition_occurrence:
   reference_cols: ["condition_concept_id", "condition_source_concept_id"]
+  source_value_cols: ["condition_source_value"]
   output_data_cols:
     [
       "condition_occurrence_id",
@@ -337,6 +345,7 @@ drug_era:
 # TODO: join with visit
 visit_detail:
   reference_cols: ["visit_detail_concept_id", "visit_detail_source_concept_id"]
+  source_value_cols: ["visit_detail_source_value"]
   output_data_cols:
     [
       "visit_detail_id",
@@ -373,6 +382,7 @@ visit_detail:
 
 procedure_occurrence:
   reference_cols: ["procedure_concept_id", "procedure_source_concept_id"]
+  source_value_cols: ["procedure_source_value"]
   output_data_cols:
     [
       "procedure_occurrence_id",
@@ -407,6 +417,7 @@ procedure_occurrence:
 
 note:
   reference_cols: ["note_class_concept_id", "note_type_concept_id"]
+  source_value_cols: ["note_source_value"]
   output_data_cols:
     [
       "note_id",
@@ -477,6 +488,7 @@ payer_plan_period:
 # converted.
 episode:
   reference_cols: ["episode_concept_id", "episode_source_concept_id"]
+  source_value_cols: ["episode_source_value"]
   output_data_cols:
     [
       "episode_start_date",

@@ -50,6 +50,20 @@ other columns are unchanged by them. A tool that expects the exact column set of
 want a column, drops it, or removes it from its own copy of the spec (see
 [Change an event](../tutorials/custom-config.md#change-an-event)).
 
+## Source values instead of `UNK` (opt-in)
+
+0.7.0 can code a row with no concept at all by its source value, `OMOP_<table>_SOURCE//<text>`, instead of
+`OMOP_<table>//UNK` ([#90](https://github.com/rvandewater/OMOP_MEDS/issues/90)). It is off by default, so the
+output does not change. Turned on (`source_value_fallback=true`), it changes the codes of those rows, and so the
+count of the `OMOP_<table>//UNK` codes: a task or model that counted them must count both. See
+[Source values](codes.md#source-values-omop_table_source). A site pre-MEDS config whose table blocks replace the
+packaged ones needs the blocks' new `source_value_cols` for the option to apply to them.
+
+Likewise opt-in, `source_value_vocabularies` looks the source values of such rows up as codes of vocabularies the
+site declares per table (with their standard "Maps to" target), whether or not `source_value_fallback` is on; see
+[Source values in a site vocabulary](codes.md#source-values-in-a-site-vocabulary-source_value_vocabularies). It
+changes nothing unless set.
+
 ## From the `OMOP_MEDS` runner
 
 The `OMOP_MEDS` and `MEDS_extract-OMOP` commands are deprecated and will be removed in 0.7.0. They now run

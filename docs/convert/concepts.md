@@ -46,13 +46,24 @@ its `<x>_source_concept_id` in `reference_cols` (`condition_occurrence`, `drug_e
 - **`observation_period`**, coded by its type concept;
 - **gender, race and ethnicity**; see [How codes are built](../reference/codes.md).
 
-## Source values are never codes
+## Source values, as a last resort
 
 The CDM's `<x>_source_value` columns hold the verbatim source code as text. The
 [conventions](https://ohdsi.github.io/CommonDataModel/dataModelConventions.html#fields) keep them out of standard
-analytics, and OMOP_MEDS never builds a code from them: a row with neither concept gets a fallback code
-(`OMOP_<table>//UNK`). Some are kept as values, e.g. `unit_source_value` as a unit when the unit concept is
-unknown. To code events by a source value, see the [custom configs tutorial](../tutorials/custom-config.md).
+analytics, and by default OMOP_MEDS builds no event code from them: a row with neither concept gets a fallback code
+(`OMOP_<table>//UNK`). A source value never overrides a concept, but a row without any concept can be coded by it,
+in two opt-in ways:
+
+- where the export keeps its site codes as a vocabulary of the `concept` table, declare it per table in
+    `source_value_vocabularies`: a source value that is exactly a code of it gets that concept (or its standard
+    "Maps to" target); see
+    [Source values in a site vocabulary](../reference/codes.md#source-values-in-a-site-vocabulary-source_value_vocabularies);
+- with `source_value_fallback=true`, the other values become `OMOP_<table>_SOURCE//<text>`, when at least
+    `source_value_min_count` (11) such rows of their table have them; see
+    [Source values](../reference/codes.md#source-values-omop_table_source). These are free text and may be sensitive.
+
+[How an event's code is chosen](../reference/codes.md#how-an-events-code-is-chosen) gives the complete rule. Some are kept as values in any case, e.g. `unit_source_value` as a unit when the unit concept is unknown.
+To build other codes from a source value, see the [custom configs tutorial](../tutorials/custom-config.md).
 
 ## Further reading
 

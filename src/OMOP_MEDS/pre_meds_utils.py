@@ -552,6 +552,363 @@ def get_patient_link(
     )  # We get parquet sink error if we don't collect here
 
 
+#: The column of `count_source_values` and of the frequent source values `join_concept` reads.
+SOURCE_VALUE = "source_value"
+
+
+def source_value_vocabulary(table_name: str) -> str:
+    """The vocabulary of the codes `source_value_fallback` builds from the source values of `table_name`.
+
+    Examples:
+        >>> source_value_vocabulary("procedure_occurrence")
+        'OMOP_procedure_occurrence_SOURCE'
+    """
+    return f"OMOP_{table_name}_SOURCE"
+
+
+def source_value_text(columns: Iterable[str], schema: Mapping[str, Any]) -> pl.Expr:
+    """The first of the `*_source_value` `columns` (of those in `schema`) with text, as a code component.
+
+    Runs of whitespace (newlines and tabs too) become one space and runs of `/` one `/`, and spaces and slashes at
+    either end are removed: the text can then neither hold the `//` that separates the parts of a code nor make
+    one with its neighbours, so `OMOP_<table>_SOURCE//<text>//start` keeps its structure. Null when no column has
+    text left.
+
+    Examples:
+        >>> df = pl.DataFrame({"a": ["  99213 ", "A//B/", " /// ", None, "x\\n y"], "b": [None, None, "kept", "b", None]})
+        >>> df.select(source_value_text(["a", "b", "missing"], df.schema))["a"].to_list()
+        ['99213', 'A/B', 'kept', 'b', 'x y']
+    """
+    texts = [
+        pl.col(c)
+        .cast(pl.String)
+        .str.replace_all(r"\s+", " ")
+        .str.replace_all(r"/{2,}", "/")
+        .str.strip_chars(" /")
+        for c in columns
+        if c in schema
+    ]
+    if not texts:
+        return pl.lit(None, pl.String)
+    return pl.coalesce(pl.when(t != "").then(t) for t in texts)
+
+
+def without_concept(
+    reference_cols: Iterable[str], schema: Mapping[str, Any]
+) -> pl.Expr:
+    """Whether a row has no concept at all: each of its `reference_cols` is 0 or null (or missing from `schema`).
+
+    These are the rows `determine_concept_id` leaves without a code, which `OMOP_<table>//UNK` or, with
+    `source_value_fallback`, their source value codes. A concept ID missing from the `concept` table is no such
+    row: it keeps its ID in `OMOP_<table>//<column>:<id>`.
+
+    Examples:
+        >>> df = pl.DataFrame({"c": [0, None, 5, 0], "s": [None, 0, 0, 7]})
+        >>> df.select(without_concept(["c", "s", "missing"], df.schema))["c"].to_list()
+        [True, True, False, False]
+    """
+    present = [c for c in reference_cols if c in schema]
+    if not present:
+        return pl.lit(True)
+    return pl.all_horizontal(
+        pl.col(c).cast(pl.Int64, strict=False).fill_null(0) == 0 for c in present
+    )
+
+
+def count_source_values(
+    df: pl.LazyFrame, reference_cols: Iterable[str], source_value_cols: Iterable[str]
+) -> pl.LazyFrame:
+    """Per source value (`source_value_text`) of the rows of `df` without a concept (`without_concept`), how many
+    rows have it: the columns `SOURCE_VALUE` and `rows`. Only the rows that would fall back are counted, so `rows`
+    is the number of events its code would get.
+
+    Examples:
+        >>> df = pl.LazyFrame({"c": [0, 0, 0, 5, 0], "v": ["a ", "a", "b", "a", " "]})
+        >>> count_source_values(df, ["c"], ["v"]).sort(SOURCE_VALUE).collect().rows()
+        [('a', 2), ('b', 1)]
+    """
+    schema = df.collect_schema()
+    return (
+        df.filter(without_concept(reference_cols, schema))
+        .select(source_value_text(source_value_cols, schema).alias(SOURCE_VALUE))
+        .drop_nulls()
+        .group_by(SOURCE_VALUE)
+        .agg(pl.len().alias("rows"))
+    )
+
+
+def frequent_source_values(
+    batches: Iterable[pl.LazyFrame],
+    reference_cols: Iterable[str],
+    source_value_cols: Iterable[str],
+    min_count: int,
+) -> pl.DataFrame:
+    """The source values of the rows without a concept that at least `min_count` rows of the whole table have,
+    with their `rows`, from the table's `batches` (one table read in parts, as `ShardedTableDataLoader` yields
+    it). Each batch is counted in one streaming pass and the counts are summed, so memory grows with the number
+    of distinct values, not of rows.
+
+    Examples:
+        >>> parts = [pl.LazyFrame({"c": [0, 0], "v": ["a", "b"]}), pl.LazyFrame({"c": [0, 0], "v": ["a", "c"]})]
+        >>> frequent_source_values(parts, ["c"], ["v"], 2).rows()
+        [('a', 2)]
+    """
+    reference_cols, source_value_cols = list(reference_cols), list(source_value_cols)
+    counts = [
+        count_source_values(b, reference_cols, source_value_cols).collect(
+            engine="streaming"
+        )
+        for b in batches
+    ]
+    schema = {SOURCE_VALUE: pl.String, "rows": pl.UInt32}
+    if not counts:
+        return pl.DataFrame(schema=schema)
+    return (
+        pl.concat(counts)
+        .group_by(SOURCE_VALUE)
+        .agg(pl.col("rows").sum())
+        .filter(pl.col("rows") >= min_count)
+        .sort(SOURCE_VALUE)
+    )
+
+
+def apply_source_value_fallback(
+    df: pl.LazyFrame,
+    table_name: str,
+    source_value_cols: Iterable[str],
+    source_values_fp: Path | None = None,
+) -> pl.LazyFrame:
+    """Code each row of `df` without a concept (`preferred_concept_name` null, see `determine_concept_id`) by its
+    source value: `preferred_vocabulary_name` becomes `OMOP_<table>_SOURCE` and `preferred_concept_name` the text
+    of the first of `source_value_cols` that has any (`source_value_text`). `preferred_concept_id` stays null.
+
+    With `source_values_fp`, only the values listed there (`frequent_source_values`, counted over the whole table)
+    are used, a missing file allowing none; the other rows keep no concept, so they stay `UNK`. Without it, every
+    value is used.
+
+    Examples:
+        >>> df = pl.LazyFrame({"preferred_concept_name": ["1", None, None, None],
+        ...                    "preferred_vocabulary_name": ["V", None, None, None],
+        ...                    "x_source_value": ["s", " a//b ", "  ", None]})
+        >>> apply_source_value_fallback(df, "x", ["x_source_value"]).select(
+        ...     "preferred_vocabulary_name", "preferred_concept_name").collect().rows()
+        [('V', '1'), ('OMOP_x_SOURCE', 'a/b'), (None, None), (None, None)]
+    """
+    schema = df.collect_schema()
+    text = pl.when(pl.col("preferred_concept_name").is_null()).then(
+        source_value_text(source_value_cols, schema)
+    )
+    df = df.with_columns(text.alias("_source_value"))
+    if source_values_fp is not None:
+        allowed = (
+            pl.scan_parquet(source_values_fp)
+            if Path(source_values_fp).is_file()
+            else pl.LazyFrame(schema={SOURCE_VALUE: pl.String})
+        )
+        # The values are unique, so the left join keeps the row count.
+        df = df.join(
+            allowed.select(
+                pl.col(SOURCE_VALUE).alias("_source_value"),
+                pl.lit(True).alias("_frequent"),
+            ),
+            on="_source_value",
+            how="left",
+        ).with_columns(
+            pl.when(pl.col("_frequent"))
+            .then(pl.col("_source_value"))
+            .alias("_source_value")
+        )
+    use = pl.col("_source_value").is_not_null()
+    return df.with_columns(
+        pl.when(use)
+        .then(pl.lit(source_value_vocabulary(table_name)))
+        .otherwise(pl.col("preferred_vocabulary_name"))
+        .alias("preferred_vocabulary_name"),
+        pl.when(use)
+        .then(pl.col("_source_value"))
+        .otherwise(pl.col("preferred_concept_name").cast(pl.String))
+        .alias("preferred_concept_name"),
+    ).drop("_source_value", "_frequent", strict=False)
+
+
+#: The columns of a source value lookup (`source_value_lookup`): the code a source value matches (`SOURCE_VALUE`),
+#: the concept the row gets (after "Maps to"), and whether "Maps to" chose it.
+LOOKUP_COLUMNS = {
+    SOURCE_VALUE: pl.String,
+    "vocabulary_id": pl.String,
+    "concept_code": pl.String,
+    "concept_id": pl.Int64,
+    "mapped": pl.Boolean,
+}
+
+
+def source_value_lookup(
+    concept_df: pl.LazyFrame,
+    concept_relationship_df: pl.LazyFrame | None,
+    vocabularies: Iterable[str],
+    prefer_source: bool = False,
+) -> pl.DataFrame:
+    """The concept codes of `vocabularies` that a source value can be looked up as (`source_value_vocabularies`),
+    with the concept a row whose source value is such a code gets (`LOOKUP_COLUMNS`).
+
+    A code is looked up only if exactly one concept of `vocabularies` has it: a code of two concepts (in two of the
+    vocabularies, or twice in one) is ambiguous, and left out. The concept is then treated like a source concept:
+    unless `prefer_source`, a concept with exactly one "Maps to" target (a valid relationship) that is a standard
+    concept in `concept_df` is replaced by that target (`mapped`); with none or several, or without
+    `concept_relationship_df`, it is kept. Only the declared vocabularies' concepts and their relationships are read,
+    and the result has one row per code of them.
+
+    Examples:
+        >>> concept = pl.LazyFrame({
+        ...     "concept_id": [1, 2, 3, 4, 5, 6, 10, 11],
+        ...     "vocabulary_id": ["SITE", "SITE", "SITE", "SITE", "OTHER", "SITE", "SNOMED", "SNOMED"],
+        ...     "concept_code": ["P1", "P2", "P3", "AMB", "AMB", "P4", "S10", "S11"],
+        ...     "standard_concept": [None, None, None, None, None, None, "S", "S"],
+        ... })
+        >>> relationship = pl.LazyFrame({
+        ...     "concept_id_1": [1, 3, 3, 6], "concept_id_2": [10, 10, 11, 10],
+        ...     "relationship_id": ["Maps to"] * 4, "invalid_reason": [None, None, None, "D"],
+        ... })
+        >>> source_value_lookup(concept, relationship, ["SITE", "OTHER"]).sort(SOURCE_VALUE).rows()
+        [('P1', 'SNOMED', 'S10', 10, True), ('P2', 'SITE', 'P2', 2, False), ('P3', 'SITE', 'P3', 3, False), ('P4', 'SITE', 'P4', 6, False)]
+        >>> source_value_lookup(concept, relationship, ["SITE"], prefer_source=True).filter(
+        ...     pl.col(SOURCE_VALUE) == "P1").rows()
+        [('P1', 'SITE', 'P1', 1, False)]
+    """
+    vocabularies = list(vocabularies)
+    names = concept_df.collect_schema().names()
+    concepts = concept_df.select(
+        pl.col("concept_id").cast(pl.Int64),
+        pl.col("vocabulary_id").cast(pl.String),
+        pl.col("concept_code").cast(pl.String),
+        (
+            pl.col("standard_concept").cast(pl.String) == "S"
+            if "standard_concept" in names
+            else pl.lit(False)
+        ).alias("_standard"),
+    )
+    matched = (
+        concepts.filter(pl.col("vocabulary_id").is_in(vocabularies))
+        .unique(["concept_id", "vocabulary_id", "concept_code"])
+        .group_by("concept_code")
+        .agg(pl.col("concept_id", "vocabulary_id").first(), pl.len().alias("_n"))
+        .filter((pl.col("_n") == 1) & pl.col("concept_code").is_not_null())
+        .select(
+            pl.col("concept_code").alias(SOURCE_VALUE),
+            "vocabulary_id",
+            "concept_code",
+            "concept_id",
+        )
+        .collect(engine="streaming")
+    )
+    targets = pl.DataFrame(schema={"concept_id": pl.Int64, "_target": pl.Int64}).lazy()
+    if not prefer_source and concept_relationship_df is not None:
+        rel = concept_relationship_df
+        rel_names = rel.collect_schema().names()
+        valid = (
+            pl.col("invalid_reason").cast(pl.String).fill_null("") == ""
+            if "invalid_reason" in rel_names
+            else pl.lit(True)
+        )
+        targets = (
+            rel.filter((pl.col("relationship_id") == "Maps to") & valid)
+            .select(
+                pl.col("concept_id_1").cast(pl.Int64).alias("concept_id"),
+                pl.col("concept_id_2").cast(pl.Int64).alias("_target"),
+            )
+            .join(matched.lazy().select("concept_id"), on="concept_id", how="semi")
+            .group_by("concept_id")
+            .agg(pl.col("_target").n_unique().alias("_n"), pl.col("_target").first())
+            .filter(pl.col("_n") == 1)
+            .join(
+                concepts.filter(pl.col("_standard")).select(
+                    pl.col("concept_id").alias("_target")
+                ),
+                on="_target",
+                how="semi",
+            )
+            .select("concept_id", "_target")
+        )
+    standard = concepts.select(
+        pl.col("concept_id").alias("_target"),
+        pl.col("vocabulary_id").alias("_target_vocabulary"),
+        pl.col("concept_code").alias("_target_code"),
+    ).unique("_target")
+    mapped = pl.col("_target").is_not_null()
+    return (
+        matched.lazy()
+        .join(targets, on="concept_id", how="left")
+        .join(standard, on="_target", how="left")
+        .select(
+            SOURCE_VALUE,
+            pl.when(mapped)
+            .then("_target_vocabulary")
+            .otherwise("vocabulary_id")
+            .alias("vocabulary_id"),
+            pl.when(mapped)
+            .then("_target_code")
+            .otherwise("concept_code")
+            .alias("concept_code"),
+            pl.when(mapped).then("_target").otherwise("concept_id").alias("concept_id"),
+            mapped.alias("mapped"),
+        )
+        .collect(engine="streaming")
+        .cast(LOOKUP_COLUMNS)
+    )
+
+
+def apply_source_value_lookup(
+    df: pl.LazyFrame, source_value_cols: Iterable[str], lookup_fp: Path
+) -> pl.LazyFrame:
+    """Give each row of `df` without a concept (`preferred_concept_name` null) whose source value
+    (`source_value_text`) is a code of the lookup at `lookup_fp` (`source_value_lookup`) that concept:
+    `preferred_vocabulary_name`, `preferred_concept_name` (its `concept_code`) and `preferred_concept_id`. A row
+    with a concept is never changed, and a missing file looks nothing up.
+
+    Examples:
+        >>> import tempfile
+        >>> df = pl.LazyFrame({"preferred_concept_name": ["C", None, None], "preferred_vocabulary_name": ["V", None, None],
+        ...                    "preferred_concept_id": [7, None, None], "x_source_value": ["P1", " P1 ", "p1"]})
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     fp = Path(d) / "lookup.parquet"
+        ...     pl.DataFrame({SOURCE_VALUE: ["P1"], "vocabulary_id": ["SITE"], "concept_code": ["P1"],
+        ...                   "concept_id": [1], "mapped": [False]}).write_parquet(fp)
+        ...     apply_source_value_lookup(df, ["x_source_value"], fp).sort("x_source_value").collect().rows()
+        [('P1', 'SITE', 1, ' P1 '), ('C', 'V', 7, 'P1'), (None, None, None, 'p1')]
+    """
+    if not Path(lookup_fp).is_file():
+        return df
+    schema = df.collect_schema()
+    lookup = pl.scan_parquet(lookup_fp).select(
+        pl.col(SOURCE_VALUE).alias("_lookup_value"),
+        pl.col("vocabulary_id").alias("_lookup_vocabulary"),
+        pl.col("concept_code").alias("_lookup_code"),
+        pl.col("concept_id").alias("_lookup_concept_id"),
+    )
+    text = pl.when(pl.col("preferred_concept_name").is_null()).then(
+        source_value_text(source_value_cols, schema)
+    )
+    # The codes are unique, so the left join keeps the row count.
+    df = df.with_columns(text.alias("_lookup_value")).join(
+        lookup, on="_lookup_value", how="left"
+    )
+    hit = pl.col("_lookup_code").is_not_null()
+    return df.with_columns(
+        pl.when(hit)
+        .then(pl.col("_lookup_code"))
+        .otherwise(pl.col("preferred_concept_name").cast(pl.String))
+        .alias("preferred_concept_name"),
+        pl.when(hit)
+        .then(pl.col("_lookup_vocabulary"))
+        .otherwise(pl.col("preferred_vocabulary_name").cast(pl.String))
+        .alias("preferred_vocabulary_name"),
+        pl.when(hit)
+        .then(pl.col("_lookup_concept_id"))
+        .otherwise(pl.col("preferred_concept_id").cast(pl.Int64))
+        .alias("preferred_concept_id"),
+    ).drop("_lookup_value", "_lookup_vocabulary", "_lookup_code", "_lookup_concept_id")
+
+
 def join_concept(
     table_name: str,
     reference_cols: str | list[str] | None = None,
@@ -559,6 +916,10 @@ def join_concept(
     concept_cols: list[str] | None = None,
     concept_lookup_cols: dict[str, str] | None = None,
     prefer_source: bool = False,
+    source_value_cols: list[str] | None = None,
+    source_value_fallback: bool = False,
+    source_values_fp: Path | None = None,
+    source_value_lookup_fp: Path | None = None,
 ) -> Callable[[pl.LazyFrame, pl.LazyFrame], pl.LazyFrame]:
     """Returns a function that joins a dataframe to the `patient` table and adds pseudotimes.
     Also raises specified warning strings via the logger for uncertain columns.
@@ -573,6 +934,14 @@ def join_concept(
             concept as the column `<x>_concept_code` or `<x>_concept_name`, or its code as `<x>_code` and
             `<x>_code_concept_id` (see `join_concept_lookups`).
         prefer_source: If True, prefer the source concept over the mapped concept.
+        source_value_cols: the `*_source_value` columns that code a row without any concept when
+            `source_value_fallback` is on (see `apply_source_value_fallback`).
+        source_value_fallback: code a row without any concept by its source value, `OMOP_<table>_SOURCE//<text>`,
+            instead of leaving it to `UNK`.
+        source_values_fp: the source values that may be used (`frequent_source_values`); None allows every value.
+        source_value_lookup_fp: the codes of the vocabularies declared for the table in `source_value_vocabularies`
+            (`source_value_lookup`): a row without any concept whose source value is one gets that concept, before
+            and independently of `source_value_fallback` (`apply_source_value_lookup`).
     Returns:
         Function that expects the raw data stored in the `table_name` table and the joined output of the
         `process_patient_and_admissions` function. Both inputs are expected to be `pl.DataFrame`s.
@@ -674,6 +1043,14 @@ def join_concept(
                 prefer_source=prefer_source
                 and reference_cols[-1].endswith("_source_concept_id"),
             )
+            if source_value_lookup_fp is not None and source_value_cols:
+                df = apply_source_value_lookup(
+                    df, source_value_cols, source_value_lookup_fp
+                )
+            if source_value_fallback and source_value_cols:
+                df = apply_source_value_fallback(
+                    df, table_name, source_value_cols, source_values_fp
+                )
         # df_collected = df.collect()
         selected_cols = [*base_output_cols, *base_concept_cols]
         schema_names = set(df.collect_schema().names())
