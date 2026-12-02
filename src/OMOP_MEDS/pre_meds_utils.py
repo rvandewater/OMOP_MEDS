@@ -922,11 +922,10 @@ def join_concept(
     docs). All args except `table_name` come from the table's block of `configs/pre_MEDS/omop_<version>.yaml`.
 
     Args:
-        table_name: name of the table that should be joined
-        output_data_cols: list of all data columns included in the output
-        reference_cols: list of all columns that link to the concept_id
-        concept_cols: list of all columns that are included in the concept table and
-        should be added to the output
+        table_name: The OMOP table.
+        reference_cols: The table's concept ID columns, mapped concept first and source concept last.
+        output_data_cols: The table's columns to keep in the pre-MEDS output.
+        concept_cols: The `concept` table columns to add to the output.
         concept_lookup_cols: `{<x>_concept_id: concept_code | concept_name | code}`; adds that field of the
             concept as the column `<x>_concept_code` or `<x>_concept_name`, or its code as `<x>_code` and
             `<x>_code_concept_id` (see `join_concept_lookups`).
