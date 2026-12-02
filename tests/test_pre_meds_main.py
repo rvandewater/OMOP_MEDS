@@ -390,17 +390,6 @@ def test_unhandled_table_stays_visible_in_logs(raw: Path, tmp_path: Path, caplog
     assert not (tmp_path / "pre_MEDS" / "domain.parquet").exists()
 
 
-def test_tables_on_the_module_ignore_list_are_not_read(
-    raw: Path, tmp_path: Path, monkeypatch
-):
-    monkeypatch.setattr("OMOP_MEDS.pre_meds.IGNORE_TABLES", ["observation"])
-
-    pre_meds_main(_cfg(raw, tmp_path))
-
-    assert not (tmp_path / "pre_MEDS" / "observation.parquet").exists()
-    assert (tmp_path / "pre_MEDS" / "visit_occurrence.parquet").exists()
-
-
 def test_unsupported_omop_version_fails_before_writing_anything(
     raw: Path, tmp_path: Path, monkeypatch
 ):

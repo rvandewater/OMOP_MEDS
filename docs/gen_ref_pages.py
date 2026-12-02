@@ -27,9 +27,6 @@ for path in sorted((SRC / PACKAGE).rglob("*.py")):
     if parts[-1] == "__init__":
         parts = parts[:-1]
         doc_path = doc_path.with_name("index.md")
-    elif parts[-1] == "__main__":
-        # The deprecated `OMOP_MEDS` / `MEDS_extract-OMOP` commands.
-        doc_path = doc_path.with_name("cli.md")
 
     nav[parts] = doc_path.as_posix()
     with mkdocs_gen_files.open(Path("api", doc_path), "w") as fd:

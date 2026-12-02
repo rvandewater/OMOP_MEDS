@@ -29,8 +29,8 @@ etl:
     - omop_pre_meds
   post_stages:
     - omop_codes_metadata
-    # Rules registered by this package (src/OMOP_MEDS/sumeds_rules.yaml). No Athena source (see the
-    # README).
+    # Rules registered by this package (src/OMOP_MEDS/sumeds_rules.yaml). No Athena source (docs:
+    # convert/vocabulary.md).
     - sumeds_enrich:
         rules: OMOP
 
@@ -148,7 +148,7 @@ measurement:
     record_type: $record_type
     table_name: $table_name
 
-# The visit's provider specialty (`visit_specialty`, see the README) is an extension column of the start event
+# The visit's provider specialty (`visit_specialty`, docs: convert/visits.md) is an extension column of the start event
 # and a VISIT_SPECIALTY event at the same time; a visit without one has neither. The previous visit
 # (preceding_visit_occurrence_id) is known at admission.
 #

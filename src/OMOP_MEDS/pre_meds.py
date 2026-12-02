@@ -22,7 +22,7 @@ import polars.selectors as cs
 import pyarrow.parquet as pq
 import logging
 from omegaconf import OmegaConf, DictConfig
-from omop_schema.scan import scan_table
+from omop_schema.scan import scan_table, table_name_from_path
 
 from . import dataset_info, premeds_cfg
 from .omop_versions import (
@@ -71,13 +71,7 @@ from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
 
-# Name of the dataset
-# Column name for admission ID associated with this particular admission
-# Column name for subject ID
-# List of file extensions to be processed
 DATA_FILE_EXTENSIONS = premeds_cfg.raw_data_extensions
-# List of tables to be ignored during processing
-IGNORE_TABLES = []
 #: The tables pre-MEDS writes besides those of its table preprocessors (`set_up_metadata`).
 METADATA_TABLES = ("person_birth_death", "concept", "concept_relationship", "codes")
 #: Event tables whose events carry the specialty of their own provider (`provider_specialty`), besides the
@@ -114,11 +108,6 @@ def optional_tables_off(options: Mapping, omop_version: str) -> set[str]:
     """
     cdm = set(get_schema_loader(omop_version).get_table_names())
     return {t for t in OPTIONAL_TABLES if not options.get(t, False) or t not in cdm}
-
-
-def get_shard_prefix(root: Path, path: Path) -> str:
-    """Return the OMOP table prefix for a file or table directory."""
-    return path.name if path.is_dir() else path.stem.split(".")[0]
 
 
 #: Files of the MIMIC-IV OMOP demo carry this prefix (`2b_concept.csv`).
@@ -353,7 +342,7 @@ def decide_unknown_midnights(
     """
     profiles = {}
     for fp in table_fps:
-        table = get_shard_prefix(OMOP_input_dir, fp)
+        table = table_name_from_path(fp)
         batches = [
             profile_midnights(df) for df in data_loader.iter_table_batches(table, fp)
         ]
@@ -516,7 +505,7 @@ def main(cfg: DictConfig) -> None:
     # The CDM's general conventions fill an unknown time of day with 00:00:00; such times can be nulled so that each
     # event falls back to its date at the end (or, for visit starts, the start) of the day. Off by default; `auto`
     # decides per column and type concept from the data (see `unknown_times`), True nulls every midnight.
-    midnight_is_unknown_time = midnight_mode(cfg.get("midnight_is_unknown_time", False))
+    midnight_is_unknown_time = midnight_mode(cfg["midnight_is_unknown_time"])
     if midnight_is_unknown_time is False:
         logger.info(
             "midnight_is_unknown_time=false (default): times of exactly 00:00:00 are kept. If the source fills unknown "
@@ -525,8 +514,8 @@ def main(cfg: DictConfig) -> None:
         )
     off_tables = optional_tables_off(cfg, omop_version)
     # A row without any concept is coded by its source value, when that is frequent enough (#90). Off by default.
-    source_value_fallback = bool(cfg.get("source_value_fallback", False))
-    source_value_min_count = int(cfg.get("source_value_min_count", 11))
+    source_value_fallback = bool(cfg["source_value_fallback"])
+    source_value_min_count = int(cfg["source_value_min_count"])
     # Source values that are codes of a vocabulary the site declares for the table get that concept (#90).
     lookup_vocabularies = source_value_vocabularies(
         cfg.get("source_value_vocabularies"), preprocessors, omop_version
@@ -539,11 +528,11 @@ def main(cfg: DictConfig) -> None:
     # Per table, the rules of `auto` mode; None nulls every midnight (True), and False keeps them all.
     midnight_rules: dict[str, dict] | None = None
     # Each event's provenance, its `*_type_concept_id`, as the `record_type` column (on by default).
-    record_type = bool(cfg.get("record_type", True))
+    record_type = bool(cfg["record_type"])
     MEDS_input_dir = Path(cfg.pre_MEDS_dir)
     MEDS_input_dir.mkdir(parents=True, exist_ok=True)
     migrate_legacy_batched_outputs(MEDS_input_dir)
-    limit = cfg.get("limit_subjects", 0)
+    limit = cfg["limit_subjects"]
     if limit > 0:
         logger.info(f"Limiting to {limit} subjects for debugging purposes.")
     done_fp = MEDS_input_dir / ".done"
@@ -570,9 +559,6 @@ def main(cfg: DictConfig) -> None:
     all_fps = []
     # Every table of the OMOP version, in the order of its CDM specification.
     for table in schema_loader.get_table_names():
-        if table in IGNORE_TABLES:
-            logger.info(f"Skipping {table} as it is in the ignore list.")
-            continue
         table_path = get_table_path(OMOP_input_dir, table)
         if table_path is None:
             logger.warning(f"No files found for {table}")
@@ -704,13 +690,10 @@ def main(cfg: DictConfig) -> None:
             df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
         ) -> pl.LazyFrame:
             df = base_fn(df, concept_df, person_df)
-            schema = df.collect_schema()
-            # collected = df.collect()
-            time_expr = build_preferred_event_datetime(schema, **resolver_kwargs)
-            df = df.with_columns(time_expr)
-            # collected_new = df.collect()
-            logger.info(df.collect_schema())
-            return df
+            time_expr = build_preferred_event_datetime(
+                df.collect_schema(), **resolver_kwargs
+            )
+            return df.with_columns(time_expr)
 
         return fn
 
@@ -800,19 +783,15 @@ def main(cfg: DictConfig) -> None:
     # Every input column is read: the `output_data_cols` of each table block decide which reach the pre-MEDS
     # output. Extension columns are read on purpose: the notes' last-edit times (`xtn_note_last_edit_*`), which
     # keep notes from leaking into earlier predictions, and the columns of spec joins and site configs.
-    chunked_tables = list(cfg.get("pre_meds_chunked_tables", None))
+    chunked_tables = list(cfg["pre_meds_chunked_tables"])
     data_loader = ShardedTableDataLoader(
         schema_loader=schema_loader,
         chunked_tables=chunked_tables,
-        batching_row_threshold=int(
-            cfg.get("pre_meds_batching_row_threshold", 1_000_000)
-        ),
-        batch_mode=str(cfg.get("pre_meds_batch_mode", "by_rows")),
-        batch_size_shards=int(cfg.get("pre_meds_batch_size_shards", 1)),
-        batch_input_rows=int(cfg.get("pre_meds_batch_input_rows", 10_000_000)),
+        batching_row_threshold=int(cfg["pre_meds_batching_row_threshold"]),
+        batch_mode=str(cfg["pre_meds_batch_mode"]),
+        batch_size_shards=int(cfg["pre_meds_batch_size_shards"]),
+        batch_input_rows=int(cfg["pre_meds_batch_input_rows"]),
     )
-
-    unused_tables = {}
 
     # Decisions of an earlier `auto` run describe that run's tables only.
     (MEDS_input_dir / DECISIONS_FILE).unlink(missing_ok=True)
@@ -823,8 +802,7 @@ def main(cfg: DictConfig) -> None:
             [
                 fp
                 for fp in all_fps
-                if get_shard_prefix(OMOP_input_dir, fp)
-                in {*functions, "death"} - off_tables
+                if table_name_from_path(fp) in {*functions, "death"} - off_tables
             ],
             data_loader,
         )
@@ -938,7 +916,7 @@ def main(cfg: DictConfig) -> None:
     # `billing_leak_guard`; on by default. The visits' ends are read once, lazily, when first needed.
     leak_guard_rules = (
         OmegaConf.to_container(common.get("known_at_visit_end") or {})
-        if cfg.get("billing_leak_guard", True)
+        if cfg["billing_leak_guard"]
         else {}
     )
     if not leak_guard_rules:
@@ -984,14 +962,14 @@ def main(cfg: DictConfig) -> None:
             table_df = maybe_join_specialty(
                 maybe_join_care_site(table_df),
                 {c: c for c in SPECIALTY_COLUMNS},
-                cfg.get("visit_specialty", True),
+                cfg["visit_specialty"],
             )
         else:
             if table in PROVIDER_TABLES:
                 table_df = maybe_join_specialty(
                     table_df,
                     {"visit_specialty": "provider_specialty"},
-                    cfg.get("provider_specialty", True),
+                    cfg["provider_specialty"],
                 )
             table_df = maybe_move_to_visit_end(table_df)
         if table in VALUE_AT_END_TABLES:
@@ -1047,7 +1025,7 @@ def main(cfg: DictConfig) -> None:
     # Special tables are processed separately beforehand
     special_tables = ["person", "death", "concept"]
     for in_fp in all_fps:
-        tbl_prefix = get_shard_prefix(OMOP_input_dir, in_fp)
+        tbl_prefix = table_name_from_path(in_fp)
         out_fp = MEDS_input_dir / f"{tbl_prefix}.parquet"
         # A table written in several batches becomes a directory of parts named after the table: the
         # sub-sharded `<table>/*.parquet` layout MEDS-Extract reads (it does not read `<table>.parquet/`).
@@ -1059,24 +1037,19 @@ def main(cfg: DictConfig) -> None:
                 f"option {tbl_prefix}=true."
             )
             continue
-        if tbl_prefix in unused_tables:
-            logger.warning(
-                f"Skipping {tbl_prefix} as it is not supported in this pipeline."
-            )
-            continue
-        elif tbl_prefix not in functions:
+        if tbl_prefix not in functions:
             if tbl_prefix in special_tables:
                 logger.info(
                     f"Skipping {tbl_prefix} as it has already been processed separately."
                 )
-            elif tbl_prefix in cfg.get("tables_to_ignore", []):
+            elif tbl_prefix in cfg["tables_to_ignore"]:
                 logger.warning(
                     f"{tbl_prefix} will not be processed; this is seen as expected."
                 )
             else:
                 logger.warning(
                     f"No function needed for {tbl_prefix}. "
-                    f"THIS IS COULD BE UNEXPECTED if {tbl_prefix} is in your OMOP source file and configuration."
+                    f"this could be unexpected if {tbl_prefix} is in your OMOP source file and configuration."
                 )
             continue
 
@@ -1183,22 +1156,15 @@ def main(cfg: DictConfig) -> None:
                     f"Skipping {tbl_prefix} as it is empty after preprocessing (potentially due to filtering subjects)."
                 )
                 continue
+            # Only left joins and new columns: the context keeps the rows, so the table is still not empty.
             processed_df = join_event_context(tbl_prefix, processed_df)
-
             processed_df = processed_df.with_columns(table_name=pl.lit(tbl_prefix))
-            if processed_df.limit(1).collect().is_empty():
-                logger.warning(
-                    f"Skipping {tbl_prefix} as it is empty after preprocessing (potentially due to filtering subjects)."
-                )
-                continue
-
-            logger.info(
-                f"{tbl_prefix}: rows before final sink={processed_df.select(pl.len()).collect().item(0, 0)}"
-            )
             processed_df.sink_parquet(out_fp, row_group_size=128_000)
 
+            # The row count from the written file's footer, not from running the plan again.
             logger.info(
-                f"Processed and wrote to {str(out_fp.resolve())} in {datetime.now() - st}"
+                f"Processed and wrote {pq.ParquetFile(out_fp).metadata.num_rows:,} rows to "
+                f"{str(out_fp.resolve())} in {datetime.now() - st}"
             )
         log_end_before_start(tbl_prefix)
 

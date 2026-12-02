@@ -29,6 +29,8 @@ from typing import Any
 from MEDS_transforms.stages import Stage
 from omegaconf import DictConfig, OmegaConf
 
+from .disclosure import MIN_CELL
+
 logger = logging.getLogger(__name__)
 
 PRE_MEDS_STAGE = "omop_pre_meds"
@@ -97,7 +99,7 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     "source_value_fallback": False,
     # With source_value_fallback, a source value that fewer rows without a concept have, over the whole table,
     # stays UNK: the small-cell threshold of `OMOP_MEDS.disclosure`.
-    "source_value_min_count": 11,
+    "source_value_min_count": MIN_CELL,
     # `{table: [vocabulary_id, ...]}`: a row with no concept at all whose source value is exactly the concept_code of
     # one concept of these vocabularies (in the dataset's concept table) gets that concept, or, unless
     # prefer_source, its one standard "Maps to" target. Applies with or without source_value_fallback, before it. E.g.
@@ -141,7 +143,7 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     # Oncology episodes (CDM 5.4+) as `EPISODE//...//start|end` events. Abstracted after the fact: boundaries and
     # numbers can depend on later data.
     "episode": False,
-    # Batched pre-MEDS processing of very large tables (see the README).
+    # Batched pre-MEDS processing of very large tables (docs: convert/large-datasets.md).
     "pre_meds_chunked_tables": ["measurement", "observation", "note", "note_nlp"],
     "pre_meds_batching_row_threshold": 10_000_000,
     "pre_meds_batch_mode": "auto",

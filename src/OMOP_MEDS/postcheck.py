@@ -30,7 +30,7 @@ from typing import Any
 
 import polars as pl
 
-from .disclosure import Disclosure
+from .disclosure import MIN_CELL, Disclosure
 from .omop_versions import get_schema_loader
 from .pre_meds import find_omop_root, unprefixed_view
 from .pre_meds_data_loader import load_raw_file
@@ -723,7 +723,7 @@ def report(
     p: Partial,
     meds_dir: Path,
     omop_dir: Path | None = None,
-    min_cell: int = 11,
+    min_cell: int = MIN_CELL,
     top_codes: int = 20,
     exact: bool = False,
 ) -> dict[str, Any]:
@@ -1357,7 +1357,7 @@ def _profile(
 def postcheck(
     meds_dir: Path,
     omop_dir: Path | None = None,
-    min_cell: int = 11,
+    min_cell: int = MIN_CELL,
     top_codes: int = 20,
     exact: bool = False,
 ) -> dict[str, Any]:
@@ -1423,8 +1423,8 @@ def main(argv: list[str] | None = None) -> None:
         sp.add_argument(
             "--min-cell",
             type=int,
-            default=11,
-            help="shareable reports: counts below this are shown as '<N' (11)",
+            default=MIN_CELL,
+            help=f"shareable reports: counts below this are shown as '<N' ({MIN_CELL})",
         )
         sp.add_argument(
             "--exact",

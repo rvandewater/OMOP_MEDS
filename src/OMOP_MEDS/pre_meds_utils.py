@@ -4,7 +4,6 @@ from typing import Any
 
 import polars as pl
 import polars.selectors as cs
-from polars import Boolean
 from polars._typing import SelectorType
 from typing import Optional
 from loguru import logger
@@ -54,7 +53,6 @@ def cast_to_datetime(schema: Any, column: str, move_to_end_of_day: bool = False)
         return pl.col(column).cast(pl.Datetime(time_unit="us"))
     else:
         return pl.col(column)
-        # raise RuntimeError("Unknown how to handle date type? " + schema[column] + " " + column)
 
 
 def null_unknown_midnight(
@@ -532,14 +530,12 @@ def get_patient_link(
     person_df = person_df.with_columns(gender=gender)
     return (
         person_df.sort(by=date_of_birth)
-        # .with_columns(pl.col(SUBJECT_ID))
         .group_by(SUBJECT_ID)
         .first()
         .join(death_df, on=SUBJECT_ID, how="left")  # Use renamed column
         .select(
             pl.col(SUBJECT_ID),
             date_of_birth.alias("date_of_birth"),
-            # admission_time.alias("first_admitted_at_time"),
             date_of_death.alias("date_of_death"),
             pl.col("gender"),
             pl.col("death_type_concept_id").cast(pl.Int64, strict=False)
@@ -920,10 +916,11 @@ def join_concept(
     source_value_fallback: bool = False,
     source_values_fp: Path | None = None,
     source_value_lookup_fp: Path | None = None,
-) -> Callable[[pl.LazyFrame, pl.LazyFrame], pl.LazyFrame]:
-    """Returns a function that joins a dataframe to the `patient` table and adds pseudotimes.
-    Also raises specified warning strings via the logger for uncertain columns.
-    All args except `table_name` are taken from the table_preprocessors.yaml.
+) -> Callable[[pl.LazyFrame, pl.LazyFrame, pl.LazyFrame], pl.LazyFrame]:
+    """Returns the pre-MEDS function of the table `table_name`: it keeps the rows of the persons to convert and
+    chooses each row's code from its concepts (`determine_concept_id`; see "How an event's code is chosen" in the
+    docs). All args except `table_name` come from the table's block of `configs/pre_MEDS/omop_<version>.yaml`.
+
     Args:
         table_name: name of the table that should be joined
         output_data_cols: list of all data columns included in the output
@@ -943,8 +940,8 @@ def join_concept(
             (`source_value_lookup`): a row without any concept whose source value is one gets that concept, before
             and independently of `source_value_fallback` (`apply_source_value_lookup`).
     Returns:
-        Function that expects the raw data stored in the `table_name` table and the joined output of the
-        `process_patient_and_admissions` function. Both inputs are expected to be `pl.DataFrame`s.
+        A function of the raw `table_name` table, the concept table and the persons to keep (`get_patient_link`),
+        all `pl.LazyFrame`s.
 
     Examples:
         >>> from OMOP_MEDS.pre_meds_data_loader import load_raw_file
@@ -952,7 +949,7 @@ def join_concept(
         >>> from OMOP_MEDS.pre_meds_utils import  join_concept, get_patient_link
         >>> func = join_concept(
         ...     "observation",
-        ...     ["observation_source_concept_id"],  # Add a comma here
+        ...     ["observation_source_concept_id"],
         ...     ["observation_datetime", "observation_type_concept_id", "value_as_number", "value_as_string",
         ...     "value_as_concept_id", "qualifier_concept_id", "unit_concept_id", "visit_occurrence_id",
         ...      "visit_detail_id", "observation_source_value", "observation_source_concept_id"],
@@ -989,26 +986,8 @@ def join_concept(
     def fn(
         df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
     ) -> pl.LazyFrame:
-        f"""Takes the {table_name} table and converts it to a form that includes the original concepts.
-
-        The output of this process is ultimately converted to events via the `{table_name}` key in the
-        `configs/event_configs.yaml` file.
-
-        Args:
-            df: The raw {table_name} data.
-            concept_df: The concepts to join.
-            person_df: The patient data to keep.
-
-        Returns:
-            The processed {table_name} data.
-        """
-        # logger.info(df.collect_schema())
-        # # Join the patient table to the data table, INSPIRE only has subject_id as key
-        # joined = df.join(patient_df.lazy(), on=ADMISSION_ID, how="inner")
-        # collected = df.collect()
+        """The table with each row's chosen code (`preferred_*`), for the spec's events of the table."""
         df = df.with_columns(pl.col(SUBJECT_ID).cast(pl.Int64))
-        # df = df.with_columns("preferred_concept_name", pl.lit(None))
-        # df = df.with_columns("preferred_vocabulary_name", pl.lit(None))
         # Keep only the persons that are in the patient table
         df = df.join(person_df, on=SUBJECT_ID, how="semi")
         df = join_concept_lookups(df, concept_df, concept_lookup_cols)
@@ -1051,7 +1030,6 @@ def join_concept(
                 df = apply_source_value_fallback(
                     df, table_name, source_value_cols, source_values_fp
                 )
-        # df_collected = df.collect()
         selected_cols = [*base_output_cols, *base_concept_cols]
         schema_names = set(df.collect_schema().names())
 
@@ -1555,56 +1533,7 @@ def extract_codes_metadata(
         parent_codes="parent_codes",
     )
 
-    # code_metadata = code_metadata.with_columns(pl.col("name").alias("description"))
-    # result = result.to_dict(as_series=False)
-
-    # Update our running dictionary with the concepts we read in from
-    # the concept table shard
-    # concept_id_map |= dict(zip(result["concept_id"], result["code"]))
-    # concept_name_map |= dict(zip(result["concept_id"], result["name"]))
-
-    # Assuming custom concepts have concept_id > 2000000000 we create a
-    # record for them in `code_metadata` with no parent codes. Such a
-    # custom code could be eg `STANFORD_RACE/Black or African American`
-    # with `concept_id` 2000039197
-    # custom_concepts = (
-    #     concept.filter(concept_id > CUSTOMER_CONCEPT_ID_START)
-    #     .select(concept_id=concept_id, code=code, description=pl.col("concept_name"))
-    #     .to_dict()
-    # )
-    # for i in range(len(custom_concepts["code"])):
-    #     code_metadata[custom_concepts["code"][i]] = {
-    #         "code": custom_concepts["code"][i],
-    #         "description": custom_concepts["description"][i],
-    #         "parent_codes": [],
-    #     }
-
-    # Include map from custom concepts to normalized (ie standard ontology)
-    # parent concepts, where possible, in the code_metadata dictionary
-    # for concept_relationship_file in tqdm(itertools.chain(
-    # *get_table_files(path_to_src_omop_dir, "concept_relationship")),
-    #   total=len(get_table_files(path_to_src_omop_dir, "concept_relationship")[0]) +
-    #   len(get_table_files(path_to_src_omop_dir, "concept_relationship")[1]),
-    #   desc="Generating metadata from OMOP `concept_relationship` table"):
-    #     with load_file(path_to_decompressed_dir, concept_relationship_file) as f:
-    # This table has `concept_id_1`, `concept_id_2`, `relationship_id` columns
-
-    # custom_relationships = (
-    #     concept_relationship.filter(
-    #         concept_id_1 > CUSTOMER_CONCEPT_ID_START,
-    #         pl.col("relationship_id") == "Maps to",
-    #         concept_id_1 != concept_id_2,
-    #     )
-    #     .select(concept_id_1=concept_id_1, concept_id_2=concept_id_2)
-    #     .to_dict(as_series=False)
-    # )
-
-    # for concept_id_1, concept_id_2 in zip(
-    #     custom_relationships["concept_id_1"], custom_relationships["concept_id_2"]
-    # ):
-    #     if concept_id_1 in concept_id_map and concept_id_2 in concept_id_map:
-    #         code_metadata[concept_id_map[concept_id_1]]["parent_codes"].append(concept_id_map[concept_id_2])
-    return code_metadata  # concept_id_map, concept_name_map
+    return code_metadata
 
 
 def determine_concept_id(
@@ -1751,9 +1680,9 @@ def determine_concept_id(
 
 def set_up_metadata(
     MEDS_input_dir: Path,
-    do_overwrite: Boolean,
+    do_overwrite: bool,
     OMOP_input_dir: Path,
-    join_on_visit: Boolean,
+    join_on_visit: bool,
     limit,
     schema_loader: OMOPSchemaBase,
     selector: SelectorType = cs.all(),
@@ -1874,7 +1803,6 @@ def set_up_metadata(
             )
         concept_relationship_df.sink_parquet(concept_relationship_out_fp)
 
-    # patient_df = patient_df.join(visit_df, on=SUBJECT_ID)
     if codes_out_fp.is_file() and do_overwrite:
         logger.info(
             f"Removing existing code metadata {str(codes_out_fp.resolve())} because do_overwrite=True"
