@@ -210,6 +210,65 @@ def correct_end_before_start(df: pl.LazyFrame, prefix: str) -> pl.LazyFrame:
     )
 
 
+#: Values known only when their row's interval ends, by table: (the prefix of the table's
+#: `<prefix>_{start,end}_{date,datetime}` columns, the value's column). `split_value_at_end` gives each table
+#: `<value>_at_start` and `<value>_at_end`, which its start and end events read.
+VALUE_AT_END_TABLES = {"device_exposure": ("device_exposure", "quantity")}
+
+
+def split_value_at_end(df: pl.LazyFrame, prefix: str, value: str) -> pl.LazyFrame:
+    """Put a value known only when its interval ends on the interval's end event, and on its start only when the
+    interval has no later end.
+
+    A device exposure's `quantity`, "the number of individual devices used in the exposure", is known only once the
+    exposure is over: on the `//start` event of an exposure that lasts, it would tell a model how many devices are
+    still to come (temporal leakage). Adds two columns:
+
+    - `<value>_at_end`: the value, for an interval whose end is after its start.
+    - `<value>_at_start`: the value, for an interval without an end, or whose end is not after its start (a
+      zero-length or inverted interval, whose start is the only meaningful event).
+
+    The start and end are compared as their events are timed: `<prefix>_<side>_datetime`, else
+    `<prefix>_<side>_date` at 23:59:59. Run it after every step that changes those times (the midnight rules,
+    `billing_leak_guard`). Each row's value is on exactly one of the two columns; without the value's column,
+    both are null.
+
+    Examples:
+        >>> from datetime import date, datetime
+        >>> df = pl.LazyFrame({
+        ...     "x_start_date": [date(2020, 1, 2)] * 6,
+        ...     "x_start_datetime": [datetime(2020, 1, 2, 10)] * 5 + [None],
+        ...     "x_end_date": [date(2020, 1, 3), None, date(2020, 1, 2), date(2020, 1, 2), date(2020, 1, 2),
+        ...                    date(2020, 1, 2)],
+        ...     "x_end_datetime": [datetime(2020, 1, 3, 9), None, datetime(2020, 1, 2, 10), datetime(2020, 1, 2, 8),
+        ...                        None, None],
+        ...     "quantity": [1, 2, 3, 4, 5, 6],
+        ... })
+        >>> out = split_value_at_end(df, "x", "quantity").collect()
+        >>> out["quantity_at_start"].to_list(), out["quantity_at_end"].to_list()
+        ([None, 2, 3, 4, None, 6], [1, None, None, None, 5, None])
+    """
+    schema = df.collect_schema()
+    at_start, at_end = f"{value}_at_start", f"{value}_at_end"
+    if value not in schema:
+        return df.with_columns(
+            pl.lit(None, pl.Float64).alias(at_start),
+            pl.lit(None, pl.Float64).alias(at_end),
+        )
+    start, end = (
+        build_preferred_event_datetime(
+            schema, f"{prefix}_{side}_datetime", f"{prefix}_{side}_date"
+        )
+        for side in ("start", "end")
+    )
+    # A missing start (the CDM requires one) cannot be compared: the value goes with the end, if there is one.
+    on_end = (end > start).fill_null(start.is_null() & end.is_not_null())
+    return df.with_columns(
+        pl.when(~on_end).then(pl.col(value)).alias(at_start),
+        pl.when(on_end).then(pl.col(value)).alias(at_end),
+    )
+
+
 def build_preferred_event_datetime(
     schema: Any,
     primary_datetime_col: Optional[str] = None,

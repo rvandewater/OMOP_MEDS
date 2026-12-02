@@ -53,6 +53,8 @@ from .pre_meds_utils import (
     add_record_type,
     move_to_visit_end,
     visit_ends,
+    split_value_at_end,
+    VALUE_AT_END_TABLES,
 )
 from .unknown_times import (
     DECISIONS_FILE,
@@ -839,8 +841,8 @@ def main(cfg: DictConfig) -> None:
         """Context the spec reads beyond the table's own columns. Every table gets `record_type`. A visit or
         visit_detail table gets its care site's name and its provider's specialty (`visit_specialty`), the other
         `PROVIDER_TABLES` the specialty of the event's own provider (`provider_specialty`). With
-        `billing_leak_guard`, the rows of the other tables known only at their visit's end are moved there. A CDM 5.3
-        procedure has a null end."""
+        `billing_leak_guard`, the rows of the other tables known only at their visit's end are moved there. A device
+        exposure's quantity goes to its start or its end (`split_value_at_end`). A CDM 5.3 procedure has a null end."""
         table_df = add_record_type(table_df, concept_df if record_type else None)
         if table in care_site_tables:
             table_df = maybe_join_specialty(
@@ -856,6 +858,9 @@ def main(cfg: DictConfig) -> None:
                     cfg.get("provider_specialty", True),
                 )
             table_df = maybe_move_to_visit_end(table_df)
+        if table in VALUE_AT_END_TABLES:
+            # After the leak guard, which can move the start and end.
+            table_df = split_value_at_end(table_df, *VALUE_AT_END_TABLES[table])
         schema = table_df.collect_schema()
         if "visit_detail_id" in schema:
             table_df = table_df.with_columns(pl.col("visit_detail_id").cast(pl.Int64))

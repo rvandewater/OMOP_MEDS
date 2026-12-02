@@ -19,6 +19,11 @@ Some codes are different from 0.6, so task definitions and predicates written fo
 - Condition and drug era starts no longer carry the era's count (`condition_occurrence_count`,
     `drug_exposure_count`) as `numeric_value`: it is known only when the era ends, so it is on the `//end` event
     only. A task or model that read the count from an era start must read it from the end.
+- A device exposure's `quantity` is the `numeric_value` of one event, not both
+    ([#92](https://github.com/rvandewater/OMOP_MEDS/issues/92)): of the `//end` when the exposure ends after it
+    starts (the number of devices used is known only then), else of the `//start`. Sums or counts over device
+    quantities no longer count each exposure twice; a task or model that read the quantity from a device start must
+    read it from the end. See [Device exposures](../convert/values.md#device-exposures).
 
 ## From the `OMOP_MEDS` runner
 
