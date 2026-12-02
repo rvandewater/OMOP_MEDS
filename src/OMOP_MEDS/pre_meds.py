@@ -36,6 +36,7 @@ from .omop_versions import (
     pre_meds_config_path,
 )
 from .pre_meds_utils import (
+    SUBJECT_ID,
     get_table_path,
     join_concept,
     set_up_metadata,
@@ -816,7 +817,6 @@ def main(cfg: DictConfig) -> None:
         join_on_visit=cfg.join_on_visit,
         null_midnights=lambda df: null_midnights(df, "death"),
         prefer_source=cfg.prefer_source,
-        record_type=record_type,
     )
     if lookup_vocabularies:
         relationship = None
@@ -956,8 +956,19 @@ def main(cfg: DictConfig) -> None:
         visit_detail table gets its care site's name and its provider's specialty (`visit_specialty`), the other
         `PROVIDER_TABLES` the specialty of the event's own provider (`provider_specialty`). With
         `billing_leak_guard`, the rows of the other tables known only at their visit's end are moved there. A device
-        exposure's quantity goes to its start or its end (`split_value_at_end`). A CDM 5.3 procedure has a null end."""
+        exposure's quantity goes to its start or its end (`split_value_at_end`). A CDM 5.3 procedure has a null end.
+        `person` gets each person's birth time and gender as the persons kept have them (`get_patient_link`), for
+        the spec's MEDS_BIRTH and GENDER events."""
         table_df = add_record_type(table_df, concept_df if record_type else None)
+        if table == "person":
+            # One row per person: a person with several death rows repeats in the persons kept.
+            table_df = table_df.join(
+                patient_df.select(SUBJECT_ID, "date_of_birth", "gender").unique(
+                    SUBJECT_ID
+                ),
+                on=SUBJECT_ID,
+                how="left",
+            )
         if table in care_site_tables:
             table_df = maybe_join_specialty(
                 maybe_join_care_site(table_df),

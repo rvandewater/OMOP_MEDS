@@ -165,7 +165,7 @@ visit_occurrence:
       provider: {key: provider_id, cols: [specialty_source_value]}
       care_site: {key: care_site_id, cols: [xtn_dept_specialty]}
   visit:
-    # code, time, visit_occurrence_id, table_name as shipped
+    # code, time, visit_occurrence_id as shipped
     text_value: $care_site_name
     provider_specialty: $specialty_source_value
     dept_specialty: $xtn_dept_specialty
