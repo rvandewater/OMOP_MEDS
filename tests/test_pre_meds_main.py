@@ -95,6 +95,48 @@ def test_repeated_runs_keep_note_preferred_time_and_package_config(
     assert _sorted(notes[0]).equals(_sorted(notes[1]))  # row order is not deterministic
 
 
+# --- extension columns -------------------------------------------------------------------------------------
+
+
+def test_extension_columns_reach_the_pre_meds_output_only_when_a_table_block_lists_them(
+    raw: Path, tmp_path: Path, caplog
+):
+    # `metadata_cols_to_drop` was meant to drop xtn_/etl_ columns on loading, but dropped none (#87): the table
+    # blocks' `output_data_cols` decide which columns are kept. A site config that still sets it warns.
+    observation = pl.read_csv(raw / "observation.csv", infer_schema=False)
+    observation.with_columns(
+        XTN_WARD=pl.lit("W1"), XTN_UNUSED=pl.lit("u"), ETL_BATCH=pl.lit("b")
+    ).write_csv(raw / "observation.csv")
+    block = load_pre_meds_tables("5.3").observation
+    block.output_data_cols.append("xtn_ward")
+    site = tmp_path / "site.yaml"
+    drop = {"columns": [], "patterns": ["(?i)xtn_", "(?i)etl_"]}
+    OmegaConf.save({"observation": block, "metadata_cols_to_drop": drop}, site)
+
+    with caplog.at_level(logging.WARNING):
+        pre_meds_main(
+            _cfg(raw, tmp_path, pre_meds_config=str(site), billing_leak_guard=False)
+        )
+
+    out = tmp_path / "pre_MEDS"
+    observations = pl.read_parquet(out / "observation.parquet")
+    assert set(observations["xtn_ward"]) == {"W1"}
+    assert not {"xtn_unused", "etl_batch"} & set(observations.columns)
+    assert "`metadata_cols_to_drop` is deprecated and ignored" in caplog.text
+    # The notes' last-edit time, an xtn_ column, still sets their time.
+    notes = pl.read_parquet(out / "note.parquet")
+    edited = notes.filter(pl.col("xtn_note_last_edit_datetime").is_not_null())
+    assert edited.height > 0
+    assert (
+        edited["preferred_time"]
+        .cast(pl.Datetime("us"))
+        .equals(
+            edited["xtn_note_last_edit_datetime"].str.to_datetime(time_unit="us"),
+            check_names=False,
+        )
+    )
+
+
 # --- batched loading of large tables -----------------------------------------------------------------------
 
 

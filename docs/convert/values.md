@@ -4,8 +4,9 @@ Besides its code, time and number, a [`measurement`](https://ohdsi.github.io/Com
 [`drug_exposure`](https://ohdsi.github.io/CommonDataModel/cdm54.html#drug_exposure),
 [`observation`](https://ohdsi.github.io/CommonDataModel/cdm54.html#observation) or
 [`procedure_occurrence`](https://ohdsi.github.io/CommonDataModel/cdm54.html#procedure_occurrence) row says more about
-the result, the drug, the observation or the procedure. OMOP_MEDS keeps the parts below; the CDM fields have the same
-names in CDM 5.3, 5.4 and 5.5. A field the input leaves empty gives a null.
+the result, the drug, the observation or the procedure; a [device exposure](#device-exposures)'s quantity goes on one
+of its two events. OMOP_MEDS keeps the parts below; the CDM fields have the same names in CDM 5.3, 5.4 and 5.5. A field
+the input leaves empty gives a null.
 
 ## Measurements
 
@@ -63,6 +64,21 @@ Both are [`code` lookups](../reference/options.md#pre-meds-table-configs), like 
 Few exports fill them: at most 0.2% of observation and procedure rows in the datasets surveyed in
 [#94](https://github.com/rvandewater/OMOP_MEDS/issues/94).
 
+## Device exposures
+
+A [`device_exposure`](https://ohdsi.github.io/CommonDataModel/cdm54.html#device_exposure) row gives a `//start` and,
+with an end, an `//end` event. Its `quantity`, "the number of individual devices used in the exposure", is the
+`numeric_value` of one of them only, so each exposure's quantity is counted once:
+
+| Exposure                                     | `numeric_value` = `quantity` on |
+| -------------------------------------------- | ------------------------------- |
+| ends after it starts                         | `//end`                         |
+| has no end, or ends at (or before) its start | `//start`                       |
+
+The start and end are compared as their events are timed: the datetime, else the date at 23:59:59 (see
+[Times](times.md)). An end date on the start's date without an end time is therefore after a timed start, and an
+untimed start and end on the same date are one time.
+
 ## Temporal leakage
 
 Each field sits on the event at whose time it is known:
@@ -70,6 +86,8 @@ Each field sits on the event at whose time it is known:
 - a result's text, operator and reference range are part of the result, known when it is;
 - a drug's route, refills and days supply are known when it is ordered or dispensed: they are on the start event;
 - why a drug was stopped is known only at the stop, so `stop_reason` is on the `//end` event only, never on the start;
+- how many devices an exposure used is known only when it is over, so a device's `quantity` is on the `//end` event
+    of an exposure that lasts; only an exposure without a later end has it on its start;
 - an observation's qualifier is part of the observation, and a procedure's modifier describes the procedure as
     performed: both are known when their row is, and a modifier is on the procedure's `//end` event too, like
     `record_type`.

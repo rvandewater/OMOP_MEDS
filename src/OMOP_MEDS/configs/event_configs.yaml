@@ -236,11 +236,15 @@ specimen:
     record_type: $record_type
     table_name: $table_name
 
+# The number of devices used in an exposure (`quantity`) is known only when the exposure ends, so an exposure that
+# lasts carries it on its end only: on the start it would tell a model how many devices are still to come (temporal
+# leakage). An exposure without an end, or ending at its start, carries it on the start (pre-MEDS
+# `split_value_at_end`), so each exposure's quantity is counted once.
 device_exposure:
   device_exposure:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
     time: $device_exposure_start_datetime ?? ($device_exposure_start_date @ 11:59:59 p.m.)
-    numeric_value: $quantity
+    numeric_value: $quantity_at_start
     visit_occurrence_id: $visit_occurrence_id
     visit_detail_id: $visit_detail_id
     provider_specialty: $provider_specialty
@@ -249,7 +253,7 @@ device_exposure:
   device_exposure_end:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
     time: $device_exposure_end_datetime ?? ($device_exposure_end_date @ 11:59:59 p.m.)
-    numeric_value: $quantity
+    numeric_value: $quantity_at_end
     visit_occurrence_id: $visit_occurrence_id
     visit_detail_id: $visit_detail_id
     provider_specialty: $provider_specialty
