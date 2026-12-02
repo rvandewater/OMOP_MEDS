@@ -1,9 +1,12 @@
-# Lab results and drug details
+# Lab results, drug details, qualifiers and modifiers
 
-Besides its code, time and number, a [`measurement`](https://ohdsi.github.io/CommonDataModel/cdm54.html#measurement)
-or [`drug_exposure`](https://ohdsi.github.io/CommonDataModel/cdm54.html#drug_exposure) row says more about the result
-or the drug; a [device exposure](#device-exposures)'s quantity goes on one of its two events. OMOP_MEDS keeps the
-parts below; the CDM fields have the same names in CDM 5.3, 5.4 and 5.5. A field the input leaves empty gives a null.
+Besides its code, time and number, a [`measurement`](https://ohdsi.github.io/CommonDataModel/cdm54.html#measurement),
+[`drug_exposure`](https://ohdsi.github.io/CommonDataModel/cdm54.html#drug_exposure),
+[`observation`](https://ohdsi.github.io/CommonDataModel/cdm54.html#observation) or
+[`procedure_occurrence`](https://ohdsi.github.io/CommonDataModel/cdm54.html#procedure_occurrence) row says more about
+the result, the drug, the observation or the procedure; a [device exposure](#device-exposures)'s quantity goes on one
+of its two events. OMOP_MEDS keeps the parts below; the CDM fields have the same names in CDM 5.3, 5.4 and 5.5. A field
+the input leaves empty gives a null.
 
 ## Measurements
 
@@ -42,6 +45,25 @@ parts below; the CDM fields have the same names in CDM 5.3, 5.4 and 5.5. A field
     `stop_reason`, drops them from the `drug_exposure` events of its own spec; see
     [Change an event](../tutorials/custom-config.md#change-an-event).
 
+## Observation qualifiers and procedure modifiers
+
+| Output               | Event                                  | From                                                  |
+| -------------------- | -------------------------------------- | ----------------------------------------------------- |
+| `qualifier` (string) | `observation`                          | `qualifier_concept_id`, else `qualifier_source_value` |
+| `modifier` (string)  | `procedure_occurrence` and its `//end` | `modifier_concept_id`, else `modifier_source_value`   |
+
+Both are [`code` lookups](../reference/options.md#pre-meds-table-configs), like `route`: the concept as
+`<vocabulary_id>//<concept_code>`, else `qualifier_source_value//<text>` or `modifier_source_value//<text>`, else
+`concept_id//<id>` for a concept missing from the input's concept table; null for concept 0 without a source value.
+
+- **Qualifiers** add to an observation, e.g. its severity or laterality.
+- **Modifiers** change what a procedure code means, e.g. a CPT/HCPCS modifier such as `50` (bilateral procedure).
+    Many are billing codes: on a billing row they are coded at or after discharge, and they move with the row when
+    [`billing_leak_guard`](record-type.md#billing-and-discharge-times-billing_leak_guard) moves it to the visit's end.
+
+Few exports fill them: at most 0.2% of observation and procedure rows in the datasets surveyed in
+[#94](https://github.com/rvandewater/OMOP_MEDS/issues/94).
+
 ## Device exposures
 
 A [`device_exposure`](https://ohdsi.github.io/CommonDataModel/cdm54.html#device_exposure) row gives a `//start` and,
@@ -63,11 +85,15 @@ Each field sits on the event at whose time it is known:
 
 - a result's text, operator and reference range are part of the result, known when it is;
 - a drug's route, refills and days supply are known when it is ordered or dispensed: they are on the start event;
-- why a drug was stopped is known only at the stop, so `stop_reason` is on the `//end` event only, never on the start.
+- why a drug was stopped is known only at the stop, so `stop_reason` is on the `//end` event only, never on the start;
 - how many devices an exposure used is known only when it is over, so a device's `quantity` is on the `//end` event
-    of an exposure that lasts; only an exposure without a later end has it on its start.
+    of an exposure that lasts; only an exposure without a later end has it on its start;
+- an observation's qualifier is part of the observation, and a procedure's modifier describes the procedure as
+    performed: both are known when their row is, and a modifier is on the procedure's `//end` event too, like
+    `record_type`.
 
 !!! note "Free text"
 
-    `value_source_value` and `stop_reason` are free text from the source. Like other text values, check them before
-    sharing a dataset: a comment field can hold names or other identifying text.
+    `value_source_value` and `stop_reason` are free text from the source, and so is the source value a qualifier or
+    modifier without a concept falls back to. Like other text values, check them before sharing a dataset: a comment
+    field can hold names or other identifying text.

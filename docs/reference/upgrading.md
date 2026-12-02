@@ -40,6 +40,16 @@ notes' last-edit times, are kept, and those no config lists are left out.
     [Keep an extension column](../tutorials/custom-config.md#worked-example-keep-an-extension-column-on-measurement)).
 - `OMOP_MEDS.pre_meds_utils.col_selector`, used only by this rule, is removed.
 
+## New event columns in 0.7.0
+
+The events have more extension columns than in 0.6 (see [MEDS output](../getting-started/output.md)): among them
+`qualifier`, an observation's qualifier, and `modifier`, a procedure's modifier (on its start and `//end` events),
+both as `vocabulary_id//concept_code`; see
+[Qualifiers and modifiers](../convert/values.md#observation-qualifiers-and-procedure-modifiers). Codes, times and the
+other columns are unchanged by them. A tool that expects the exact column set of a 0.6 build, or a site that does not
+want a column, drops it, or removes it from its own copy of the spec (see
+[Change an event](../tutorials/custom-config.md#change-an-event)).
+
 ## From the `OMOP_MEDS` runner
 
 The `OMOP_MEDS` and `MEDS_extract-OMOP` commands are deprecated and will be removed in 0.7.0. They now run

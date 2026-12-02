@@ -110,6 +110,9 @@ person:
 # Events of the tables with their own provider_id carry its specialty in provider_specialty (coded like
 # visit_specialty; known when the event is recorded), and their visit segment in visit_detail_id (null where the
 # export leaves it empty).
+#
+# `qualifier` is the observation's qualifier concept (e.g. a severity) as vocabulary_id//concept_code, else
+# `qualifier_source_value//<text>`: part of the observation, known when it is.
 observation:
   observation:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}"
@@ -121,6 +124,7 @@ observation:
     visit_detail_id: $visit_detail_id
     provider_specialty: $provider_specialty
     record_type: $record_type
+    qualifier: $qualifier_code
     table_name: $table_name
 
 # A result with neither a number nor a value concept keeps its verbatim value, `value_source_value`, as text_value
@@ -309,6 +313,9 @@ drug_era:
 
 # A procedure is a point event without a //start suffix, kept for compatibility. Its end (CDM 5.4+; null in 5.3
 # or where the export leaves it empty, which drops the event) is the same code with //end, timed at the end.
+# `modifier` is the procedure's modifier concept (e.g. a CPT/HCPCS modifier) as vocabulary_id//concept_code, else
+# `modifier_source_value//<text>`; it describes the procedure as performed, so it is on both events, like
+# record_type.
 procedure_occurrence:
   procedure_occurrence:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}"
@@ -318,6 +325,7 @@ procedure_occurrence:
     visit_detail_id: $visit_detail_id
     provider_specialty: $provider_specialty
     record_type: $record_type
+    modifier: $modifier_code
     table_name: $table_name
   procedure_end:
     code: f"{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//end"
@@ -326,6 +334,7 @@ procedure_occurrence:
     visit_detail_id: $visit_detail_id
     provider_specialty: $provider_specialty
     record_type: $record_type
+    modifier: $modifier_code
     table_name: $table_name
 
 # CONDITION_ERA prefix: see dose_era. The count of condition occurrences is on the end only, as in drug_era.
