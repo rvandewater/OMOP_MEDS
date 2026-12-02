@@ -7,9 +7,8 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from helpers import CDM, stage_demo_as, write_export
 from omop_run import run_omop
-from test_omop_versions import CDM, _stage_demo_as
-from test_visit_detail import _write_export
 
 from OMOP_MEDS.pre_meds import main as pre_meds_main
 from OMOP_MEDS.postcheck import (
@@ -42,7 +41,7 @@ BILLING_RECORD_TYPE = "Type Concept//OMOP4976894"
 
 def _stage(raw: Path) -> pl.DataFrame:
     """The demo (OMOP 5.4) plus conditions of its multi-day visits; returns them with their visit's start and end."""
-    _stage_demo_as("5.4", raw)
+    stage_demo_as("5.4", raw)
     concept = pl.read_csv(raw / "concept.csv", infer_schema=False)
     new = pl.DataFrame(
         {
@@ -98,7 +97,7 @@ def _stage(raw: Path) -> pl.DataFrame:
             pl.col("condition_start_datetime") + timedelta(hours=1)
         )
     )
-    _write_export(
+    write_export(
         conditions.with_columns(
             pl.col("condition_start_datetime", "condition_end_datetime").dt.strftime(
                 "%Y-%m-%d %H:%M:%S"
@@ -339,7 +338,7 @@ def test_the_guard_uses_visit_ends_corrected_to_not_precede_their_start(tmp_path
     date (#103). The guard and the pre-check must read that corrected end: with the raw one, a billed diagnosis
     timed later on the admission day would count as already after the end and keep its time in the stay."""
     raw = tmp_path / "raw"
-    _stage_demo_as("5.4", raw)
+    stage_demo_as("5.4", raw)
     concept = pl.read_csv(raw / "concept.csv", infer_schema=False)
     pl.concat(
         [
@@ -384,7 +383,7 @@ def test_the_guard_uses_visit_ends_corrected_to_not_precede_their_start(tmp_path
         )
         .drop("visit_start_date")
     )
-    _write_export(
+    write_export(
         conditions, CDM["5.4"]["condition_occurrence"], raw / "condition_occurrence.csv"
     )
 

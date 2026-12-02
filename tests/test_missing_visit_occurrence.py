@@ -5,8 +5,8 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from helpers import stage_demo_as
 from omop_run import run_omop
-from test_omop_versions import _stage_demo_as
 
 from OMOP_MEDS.pre_meds import main as pre_meds_main
 from OMOP_MEDS.pre_meds_utils import SPECIALTY_COLUMNS
@@ -17,7 +17,7 @@ VERSION = "5.4"
 
 
 def _stage_without_visits(raw: Path) -> Path:
-    _stage_demo_as(VERSION, raw)
+    stage_demo_as(VERSION, raw)
     (raw / "visit_occurrence.csv").unlink()
     return raw
 
@@ -29,7 +29,7 @@ def _events(out: Path) -> pl.DataFrame:
 @pytest.fixture(scope="module")
 def runs(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("missing_visit_occurrence")
-    _stage_demo_as(VERSION, tmp / "with")
+    stage_demo_as(VERSION, tmp / "with")
     shutil.copytree(tmp / "with", tmp / "without")
     (tmp / "without" / "visit_occurrence.csv").unlink()
     # Without the billing leak guard: with visits, it moves billed rows to their visit's end, which a run without

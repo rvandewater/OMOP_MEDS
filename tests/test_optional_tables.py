@@ -11,8 +11,8 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from helpers import CDM, stage_demo_as
 from omop_run import run_omop
-from test_omop_versions import CDM, _stage_demo_as
 
 from OMOP_MEDS.pre_meds import OPTIONAL_TABLES
 from OMOP_MEDS.postcheck import note_nlp_counts, read_events
@@ -46,7 +46,7 @@ def _write(raw: Path, version: str, table: str, rows: list[dict]) -> None:
 
 def _stage(version: str, raw: Path) -> Path:
     """The demo resources of `version`, with payer periods, NLP terms of two notes and (5.4+) an episode."""
-    _stage_demo_as(version, raw)
+    stage_demo_as(version, raw)
     concepts = pl.read_csv(raw / "concept.csv", infer_schema=False)
     extra = pl.DataFrame(
         [tuple(map(str, row)) for row in CONCEPTS],

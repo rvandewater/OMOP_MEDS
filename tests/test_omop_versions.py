@@ -5,12 +5,18 @@ to the official CDM specification, not only against each other: a configured col
 left out, so a wrong field name drops data (with a warning).
 """
 
-import shutil
 from pathlib import Path
 
 import polars as pl
 import pytest
 from omegaconf import OmegaConf
+from helpers import (
+    CDM,
+    CONFIGS,
+    N_SPECIMENS,
+    VISIT_COLUMNS_RENAMED_IN_5_4,
+    stage_demo_as,
+)
 from omop_run import run_omop
 
 from OMOP_MEDS.omop_versions import (
@@ -27,21 +33,6 @@ from OMOP_MEDS import PRE_MEDS_COMMON_CFG
 from OMOP_MEDS.pre_meds import main as pre_meds_main
 from OMOP_MEDS.stages import pre_meds_config
 from OMOP_MEDS.postcheck import read_events
-
-DEMO_RESOURCES_DIR = Path(__file__).resolve().parent / "demo_resources"
-
-
-def _cdm_fields(version: str) -> dict[str, dict[str, object]]:
-    """{table: {field: Arrow type}} of every CDM table of an OMOP version."""
-    schema = get_schema_loader(version)
-    return {table: dict(schema.get_schema(table)) for table in schema.get_table_names()}
-
-
-CDM = {version: _cdm_fields(version) for version in SUPPORTED_OMOP_VERSIONS}
-CONFIGS = {
-    version: OmegaConf.to_container(load_pre_meds_tables(version))
-    for version in SUPPORTED_OMOP_VERSIONS
-}
 
 CONSECUTIVE_VERSIONS = list(zip(SUPPORTED_OMOP_VERSIONS, SUPPORTED_OMOP_VERSIONS[1:]))
 
@@ -269,76 +260,6 @@ def test_a_site_config_with_unknown_tables_or_keys_fails_naming_them(
 
 # --- pre-MEDS and MEDS output per version ------------------------------------------------------------------
 
-# OMOP CDM 5.4 renamed the visit admission and discharge columns (cdm54Changes.html).
-VISIT_COLUMNS_RENAMED_IN_5_4 = {
-    "admitting_source_concept_id": "admitted_from_concept_id",
-    "admitting_source_value": "admitted_from_source_value",
-    "discharge_to_concept_id": "discharged_to_concept_id",
-    "discharge_to_source_value": "discharged_to_source_value",
-}
-N_SPECIMENS = 3
-
-
-def _stage_demo_as(version: str, raw: Path) -> Path:
-    """Write the OMOP 5.3 demo resources, plus a few specimens, in the column layout of `version`."""
-    assert set(VISIT_COLUMNS_RENAMED_IN_5_4) <= set(CDM["5.3"]["visit_occurrence"])
-    assert set(VISIT_COLUMNS_RENAMED_IN_5_4.values()) <= set(
-        CDM["5.4"]["visit_occurrence"]
-    )
-
-    raw.mkdir(parents=True)
-    for fp in DEMO_RESOURCES_DIR.glob("*.csv"):
-        shutil.copy2(fp, raw / fp.name)
-    pl.read_csv(raw / "concept.csv").select(
-        pl.col("concept_id").cast(pl.Int64).alias("concept_id_1"),
-        pl.col("concept_id").cast(pl.Int64).alias("concept_id_2"),
-    ).with_columns(
-        relationship_id=pl.lit("Maps to"),
-        valid_start_date=pl.lit("1970-01-01"),
-        valid_end_date=pl.lit("2099-12-31"),
-        invalid_reason=pl.lit(None, dtype=pl.Utf8),
-    ).write_csv(raw / "concept_relationship.csv")
-
-    visits = pl.read_csv(raw / "visit_occurrence.csv", infer_schema=False)
-    first_visits = (
-        visits.group_by("person_id")
-        .agg(
-            pl.col(
-                "visit_occurrence_id", "visit_start_date", "visit_start_datetime"
-            ).min()
-        )
-        .sort("person_id")
-        .head(N_SPECIMENS)
-    )
-    # Like an OMOP export, with every CDM column of the version, empty where unknown.
-    known = {
-        "specimen_id": pl.int_range(1, pl.len() + 1).cast(pl.Utf8),
-        "person_id": pl.col("person_id"),
-        "specimen_concept_id": pl.lit("4001225"),
-        "specimen_type_concept_id": pl.lit("32817"),
-        "specimen_date": pl.col("visit_start_date"),
-        "specimen_datetime": pl.col("visit_start_datetime"),
-        "quantity": pl.lit("1"),
-        "visit_occurrence_id": pl.col("visit_occurrence_id"),
-    }
-    first_visits.select(
-        known.get(c, pl.lit(None, pl.Utf8)).alias(c) for c in CDM[version]["specimen"]
-    ).write_csv(raw / "specimen.csv")
-
-    if version != "5.3":
-        visits.rename(VISIT_COLUMNS_RENAMED_IN_5_4).write_csv(
-            raw / "visit_occurrence.csv"
-        )
-    if version == "5.5":
-        observations = pl.read_csv(raw / "observation.csv", infer_schema=False)
-        every_10th = pl.int_range(pl.len()) % 10 == 0
-        observations.with_columns(
-            value_as_date=pl.when(every_10th).then(pl.col("observation_date")),
-            unit_source_concept_id=pl.when(every_10th).then(pl.lit("8587")),
-            value_as_source_concept_id=pl.when(every_10th).then(pl.lit("45877994")),
-        ).write_csv(raw / "observation.csv")
-    return raw
-
 
 def _main_cfg(raw: Path, root: Path):
     return pre_meds_config(raw, root / "pre_MEDS", do_overwrite=True)
@@ -350,7 +271,7 @@ def _non_null_counts(df: pl.DataFrame, columns: list[str]) -> dict[str, int]:
 
 @pytest.mark.parametrize("version", SUPPORTED_OMOP_VERSIONS)
 def test_pre_meds_keeps_each_versions_cdm_columns(tmp_path: Path, monkeypatch, version):
-    raw = _stage_demo_as(version, tmp_path / "raw")
+    raw = stage_demo_as(version, tmp_path / "raw")
     monkeypatch.setenv("OMOP_VERSION", version)
 
     pre_meds_main(_main_cfg(raw, tmp_path / "out"))
@@ -394,7 +315,7 @@ def test_the_same_export_in_each_versions_layout_gives_the_same_meds_events(
 ):
     events = {}
     for version in SUPPORTED_OMOP_VERSIONS:
-        raw = _stage_demo_as(version, tmp_path / f"raw_{version}")
+        raw = stage_demo_as(version, tmp_path / f"raw_{version}")
         cohort = tmp_path / f"out_{version}"
         # The stage option, which takes precedence over OMOP_VERSION.
         monkeypatch.setenv("OMOP_VERSION", "5.3")

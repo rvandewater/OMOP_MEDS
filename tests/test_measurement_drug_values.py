@@ -6,10 +6,9 @@ from pathlib import Path
 import polars as pl
 from OMOP_MEDS.postcheck import read_events
 import pytest
+from helpers import CDM, stage_demo_as, write_export
 from omop_run import run_omop
 from test_concept_values import CONCEPTS
-from test_omop_versions import CDM, _stage_demo_as
-from test_visit_detail import _write_export
 
 #: A synthetic operator concept ("<"), and a route concept of the demo's concept table.
 OPERATOR = ("2000900001", "<", "Meas Value Operator", "TEST", "Qualifier Value", "LT")
@@ -46,7 +45,7 @@ def _rows(columns: list[str], rows: list[tuple], **constant: str) -> pl.DataFram
 
 
 def _stage(raw: Path) -> None:
-    _stage_demo_as("5.4", raw)
+    stage_demo_as("5.4", raw)
     concepts = pl.read_csv(raw / "concept.csv", infer_schema=False)
     new = pl.concat(
         [
@@ -84,7 +83,7 @@ def _stage(raw: Path) -> None:
         measurement_datetime=pl.lit(f"{date} 08:00:0")
         + pl.int_range(pl.len()).cast(pl.Utf8),
     )
-    _write_export(measurements, CDM["5.4"]["measurement"], raw / "measurement.csv")
+    write_export(measurements, CDM["5.4"]["measurement"], raw / "measurement.csv")
 
     drugs = _rows(
         [
@@ -107,7 +106,7 @@ def _stage(raw: Path) -> None:
         + pl.int_range(pl.len()).cast(pl.Utf8),
         drug_exposure_end_date=pl.lit(date),
     )
-    _write_export(drugs, CDM["5.4"]["drug_exposure"], raw / "drug_exposure.csv")
+    write_export(drugs, CDM["5.4"]["drug_exposure"], raw / "drug_exposure.csv")
 
     for table, concept_col, count_col, rows in (
         (
@@ -123,7 +122,7 @@ def _stage(raw: Path) -> None:
             rows,
             person_id=ids["person_id"],
         ).with_columns(pl.int_range(1, pl.len() + 1).cast(pl.Utf8).alias(f"{table}_id"))
-        _write_export(eras, CDM["5.4"][table], raw / f"{table}.csv")
+        write_export(eras, CDM["5.4"][table], raw / f"{table}.csv")
 
 
 @pytest.fixture(scope="module")

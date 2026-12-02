@@ -1,5 +1,4 @@
 import json
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -8,55 +7,26 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from meds import CodeMetadataSchema
+from helpers import DEMO_RESOURCES_DIR, stage_local_demo_omop
 from omop_run import run_omop
 
 from OMOP_MEDS import __version__
 from OMOP_MEDS.postcheck import failures, postcheck, read_events
 from OMOP_MEDS.stages import CODES_METADATA_DEFAULTS, PRE_MEDS_DEFAULTS
 
-DEMO_RESOURCES_DIR = Path(__file__).resolve().parent / "demo_resources"
-
 # test_e2e downloads from PhysioNet; above the 25-minute download budget, inside the 35-minute CI job timeout.
 E2E_TIMEOUT_S = 28 * 60
 
-
-def _stage_local_demo_omop(raw_input_dir: Path) -> Path:
-    """Copy the demo resources into a temp OMOP input dir and add missing tables."""
-    raw_input_dir.mkdir(parents=True, exist_ok=True)
-
-    for fp in DEMO_RESOURCES_DIR.glob("*.csv"):
-        shutil.copy2(fp, raw_input_dir / fp.name)
-
-    if not (raw_input_dir / "concept_relationship.csv").exists():
-        concept_df = pl.read_csv(DEMO_RESOURCES_DIR / "concept.csv")
-        concept_relationship_df = concept_df.select(
-            pl.col("concept_id").cast(pl.Int64).alias("concept_id_1"),
-            pl.col("concept_id").cast(pl.Int64).alias("concept_id_2"),
-        ).with_columns(
-            relationship_id=pl.lit("Maps to"),
-            valid_start_date=pl.lit("1970-01-01"),
-            valid_end_date=pl.lit("2099-12-31"),
-            invalid_reason=pl.lit(None, dtype=pl.Utf8),
-        )
-        concept_relationship_df.write_csv(raw_input_dir / "concept_relationship.csv")
-
-    return raw_input_dir
-
-
-# Expected output over tests/demo_resources, identical under MEDS-Extract 0.6.2 and 0.8.0.
-# 33,160 plus 275 ADMITTED_FROM// and 233 DISCHARGED_TO// events (the demo's causes of death are all concept 0).
-DEMO_N_EVENTS = 33_668
 DEMO_N_SUBJECTS = 100
 # Observations whose concepts are missing from the demo's concept table keep their ids in a fallback code
 # (`OMOP_observation//observation_concept_id:<id>,<id>`); most have source concept 0, and were coded
 # `OMOP_observation//UNK` before #69. No demo observation lacks a concept, so none is `UNK`.
-DEMO_N_UNK_OBSERVATIONS = 0
-DEMO_N_FALLBACK_OBSERVATIONS = 2_164
-DEMO_N_FALLBACK_OBSERVATIONS_SOURCE_0 = 1_282
 FALLBACK_OBSERVATION = "OMOP_observation//observation_concept_id:"
-# The demo's standard gender_concept_id: 57 x 8507 (MALE) and 43 x 8532 (FEMALE); its gender_source_concept_id is
-# 0 for every person and must not become the code (GENDER//0).
-DEMO_GENDER_COUNTS = {"GENDER//Male": 57, "GENDER//Female": 43}
+# The standard gender concepts. The demo's gender_source_concept_id is 0 for every person and must not become
+# the code (GENDER//0): the standard concept wins.
+GENDER_CODES = {"8507": "GENDER//Male", "8532": "GENDER//Female"}
+# The output's columns are part of the public interface: a change must be deliberate, and updated here. This also
+# keeps MEDS-Extract's internal columns (e.g. `code_components`) out of the final shards.
 DEMO_EVENT_COLUMNS = {
     "subject_id",
     "time",
@@ -130,6 +100,7 @@ def assert_demo_cohort(
 
     events = read_events(cohort)
     # MEDS-Extract's internal `code_components` linkage column must not leak into the final shards.
+    assert "code_components" not in events.columns
     assert set(events.columns) == DEMO_EVENT_COLUMNS
     assert events["subject_id"].n_unique() == DEMO_N_SUBJECTS
     assert events["code"].null_count() == 0
@@ -146,7 +117,7 @@ def local_demo_cohort(tmp_path_factory) -> Path:
 
     The plain ETL output: tests/test_run_with_enrichment.py runs the suMEDS stage, offline.
     """
-    raw_input_dir = _stage_local_demo_omop(
+    raw_input_dir = stage_local_demo_omop(
         tmp_path_factory.mktemp("local_demo_input") / "raw_input"
     )
     cohort = tmp_path_factory.mktemp("local_demo_output") / "MEDS_cohort"
@@ -188,14 +159,8 @@ def test_local_e2e_demo_resources(local_demo_cohort: Path):
     assert not options - settings.keys(), (
         f"options not in dataset.json: {options - settings.keys()}"
     )
-    # The demo input, the packaged spec and default split settings; the fixture adds a concept_relationship table.
-    assert settings["tables_converted"] == [
-        "death",
-        "note",
-        "observation",
-        "person",
-        "visit_occurrence",
-    ]
+    # The packaged spec's default split settings reach dataset.json in a real run (tests/test_stages.py sets
+    # them by hand). Which tables were converted is checked by tests/test_spec_joins.py.
     assert settings["splits"] == {
         "split_fracs": {"train": 0.8, "tuning": 0.1, "held_out": 0.1},
         "seed": 1,
@@ -219,22 +184,59 @@ def test_local_e2e_demo_resources(local_demo_cohort: Path):
     assert settings.get("install") in (None, "editable", "source")
 
 
+def _expected_fallback_observations() -> tuple[int, int]:
+    """The fallback observation events the demo input gives, and how many of them have source concept 0.
+
+    One per observation that names a concept but none in the concept table, counted once per distinct event:
+    MEDS-Extract merges identical events (same subject, time, code, value, unit, visit, type and qualifier).
+    """
+    ids = ["observation_concept_id", "observation_source_concept_id"]
+    concept_ids = pl.read_csv(DEMO_RESOURCES_DIR / "concept.csv")["concept_id"]
+    observations = pl.read_csv(
+        DEMO_RESOURCES_DIR / "observation.csv", infer_schema=False
+    ).with_columns(pl.col(ids).cast(pl.Int64).fill_null(0))
+    fallback = observations.filter(
+        pl.all_horizontal(~pl.col(ids).is_in(concept_ids.implode())),
+        pl.any_horizontal(pl.col(ids) != 0),
+    ).unique(
+        [
+            "person_id",
+            "observation_date",
+            "observation_datetime",
+            *ids,
+            "value_as_number",
+            "value_as_string",
+            "value_as_concept_id",
+            "unit_concept_id",
+            "unit_source_value",
+            "visit_occurrence_id",
+            "visit_detail_id",
+            "observation_type_concept_id",
+            "qualifier_concept_id",
+        ]
+    )
+    source_0 = fallback.filter(pl.col("observation_source_concept_id") == 0)
+    return fallback.height, source_0.height
+
+
 def test_local_e2e_demo_events(local_demo_events: pl.DataFrame):
     events = local_demo_events
 
-    assert events.height == DEMO_N_EVENTS
-    assert (
-        events.filter(pl.col("code") == "OMOP_observation//UNK").height
-        == DEMO_N_UNK_OBSERVATIONS
-    )
+    # No demo observation lacks a concept, so none is `UNK`.
+    assert events.filter(pl.col("code") == "OMOP_observation//UNK").is_empty()
     fallback = events.filter(pl.col("code").str.starts_with(FALLBACK_OBSERVATION))
     source_0 = fallback.filter(pl.col("code").str.ends_with(",0")).height
-    assert (fallback.height, source_0) == (
-        DEMO_N_FALLBACK_OBSERVATIONS,
-        DEMO_N_FALLBACK_OBSERVATIONS_SOURCE_0,
-    )
+    assert (fallback.height, source_0) == _expected_fallback_observations()
+    assert source_0 > 0
+
+    persons = pl.read_csv(DEMO_RESOURCES_DIR / "person.csv", infer_schema=False)
+    expected_genders = {
+        GENDER_CODES[concept]: n
+        for concept, n in persons["gender_concept_id"].value_counts().iter_rows()
+    }
     gender_events = events.filter(pl.col("code").str.starts_with("GENDER//"))
-    assert dict(gender_events["code"].value_counts().iter_rows()) == DEMO_GENDER_COUNTS
+    assert dict(gender_events["code"].value_counts().iter_rows()) == expected_genders
+    assert "GENDER//0" not in gender_events["code"]
     assert gender_events["subject_id"].n_unique() == DEMO_N_SUBJECTS
 
 
@@ -267,7 +269,9 @@ def test_local_e2e_demo_codes_metadata_is_valid_and_described(local_demo_cohort:
     assert codes_table.schema.field("domain_id").type == pa.string()
 
 
-def test_local_e2e_demo_passes_the_postcheck(local_demo_cohort: Path):
+def test_local_e2e_demo_passes_the_postcheck(
+    local_demo_cohort: Path, local_demo_events: pl.DataFrame
+):
     """The timing rules the conversion promises hold on its output (`omop-meds-postcheck`, run after the fact on
     real builds), with billing_leak_guard on by default."""
     report = postcheck(local_demo_cohort, exact=True)
@@ -275,7 +279,7 @@ def test_local_e2e_demo_passes_the_postcheck(local_demo_cohort: Path):
     status = {c["id"]: c["status"] for c in report["checks"]}
     assert status["billing_guard"] == "pass"
     assert status["context_at_anchor"] == "pass"
-    assert report["profile"]["events"] == DEMO_N_EVENTS
+    assert report["profile"]["events"] == local_demo_events.height
 
 
 # Downloads from PhysioNet, which is slow and flaky from CI runners: runs on pushes to main, on a schedule

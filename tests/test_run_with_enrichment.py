@@ -18,7 +18,7 @@ from pathlib import Path
 import polars as pl
 import pyarrow.parquet as pq
 import pytest
-from e2e_demo_test import _stage_local_demo_omop
+from helpers import stage_local_demo_omop
 from sumeds.cli import enrich_main
 from sumeds.testing.contracts import EnrichmentContract
 
@@ -50,7 +50,7 @@ class TestEnrichment(EnrichmentContract):
     @pytest.fixture(scope="class")
     @classmethod
     def raw_dir(cls, tmp_path_factory) -> Path:
-        return _stage_local_demo_omop(tmp_path_factory.mktemp("raw") / "raw_input")
+        return stage_local_demo_omop(tmp_path_factory.mktemp("raw") / "raw_input")
 
     def test_enrichment_extends_exactly_the_pack_codes_and_keeps_the_omop_columns(
         self, plain_output: Path, enriched_output: Path

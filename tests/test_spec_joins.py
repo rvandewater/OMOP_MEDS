@@ -8,9 +8,8 @@ from pathlib import Path
 import polars as pl
 import pytest
 from omegaconf import OmegaConf
+from helpers import CDM, stage_visit_details, write_export
 from omop_run import run_omop
-from test_omop_versions import CDM
-from test_visit_detail import _stage, _write_export
 
 from OMOP_MEDS import EVENT_CFG
 from OMOP_MEDS.postcheck import read_events
@@ -31,16 +30,16 @@ VISITS = [("1", "10"), ("2", "11"), ("1", None)]
 def runs(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("spec_joins")
     raw = tmp / "raw"
-    _stage("5.4", raw)
+    stage_visit_details("5.4", raw)
     care_site = pl.DataFrame(
         dict(zip(["care_site_id", "care_site_name", XTN], map(list, zip(*CARE_SITES))))
     )
-    _write_export(care_site, [*CDM["5.4"]["care_site"], XTN], raw / "care_site.csv")
+    write_export(care_site, [*CDM["5.4"]["care_site"], XTN], raw / "care_site.csv")
     provider = {
         "provider_id": list(PROVIDERS),
         "specialty_source_value": list(PROVIDERS.values()),
     }
-    _write_export(pl.DataFrame(provider), CDM["5.4"]["provider"], raw / "provider.csv")
+    write_export(pl.DataFrame(provider), CDM["5.4"]["provider"], raw / "provider.csv")
     visits = pl.read_csv(raw / "visit_occurrence.csv", infer_schema=False).sort(
         pl.col("visit_occurrence_id").cast(pl.Int64)
     )

@@ -10,8 +10,8 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from helpers import stage_demo_as
 from omop_run import run_omop
-from test_omop_versions import _stage_demo_as
 
 from OMOP_MEDS.pre_meds_utils import null_unknown_midnight
 from OMOP_MEDS.postcheck import read_events
@@ -77,7 +77,7 @@ def _set(column: str, values: dict[int, str | None]) -> pl.Expr:
 def _stage_with_midnights(raw: Path) -> Path:
     """The demo, with a null and a midnight visit start, a midnight visit end, notes at midnight and an
     observation period per person from the first to the last date of their visits and observations."""
-    _stage_demo_as("5.4", raw)
+    stage_demo_as("5.4", raw)
     visits = pl.read_csv(raw / "visit_occurrence.csv", infer_schema=False)
     visits.with_columns(
         _set(

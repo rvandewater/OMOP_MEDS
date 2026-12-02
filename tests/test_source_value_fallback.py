@@ -10,10 +10,9 @@ import polars as pl
 import pytest
 from dftly import Parser
 from omegaconf import OmegaConf
+from helpers import CDM, stage_demo_as, write_export
 from omop_run import run_omop
 from sumeds.testing import stage_overrides, write_ontology_source
-from test_omop_versions import CDM, _stage_demo_as
-from test_visit_detail import _write_export
 
 from OMOP_MEDS import EVENT_CFG
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS, load_pre_meds_tables
@@ -163,7 +162,7 @@ CODED = {
 
 def _stage(version: str, raw: Path) -> None:
     """The demo in `version`'s layout plus the procedures of `PROCEDURES`, at the start of the first visits."""
-    _stage_demo_as(version, raw)
+    stage_demo_as(version, raw)
     rows = [r for *r, n in PROCEDURES for _ in range(n)]
     visits = (
         pl.read_csv(raw / "visit_occurrence.csv", infer_schema=False)
@@ -182,7 +181,7 @@ def _stage(version: str, raw: Path) -> None:
         procedure_type_concept_id=pl.lit("32817"),
         visit_occurrence_id="visit_occurrence_id",
     )
-    _write_export(
+    write_export(
         procedures,
         CDM[version]["procedure_occurrence"],
         raw / "procedure_occurrence.csv",
