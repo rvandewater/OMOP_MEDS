@@ -108,7 +108,8 @@ as its event is timed (`<x>_start_datetime`, else `<x>_start_date` at 00:00, aft
 | `<x>_end_date` before the start date (an error)  | **the start**: a zero-length visit, rather than a made-up length (`<x>_end_datetime` and `<x>_end_date` both move) |
 | on or after the start, or without `<x>_end_date` | unchanged                                                                                                          |
 
-The run's log counts the rows changed, per table. Every event timed at the visit end moves with it. The OHDSI
+The run's log counts the rows changed, per table, and the [pre-check](precheck.md)'s `end_before_start` counts
+them on the input before a run. Every event timed at the visit end moves with it. The OHDSI
 [Data Quality Dashboard](https://ohdsi.github.io/DataQualityDashboard/) flags such rows with its
 `plausibleStartBeforeEnd` check.
 

@@ -152,7 +152,9 @@ def count_end_before_start(df: pl.LazyFrame, prefix: str) -> tuple[int, int]:
     if not _has_interval_columns(schema, prefix):
         return 0, 0
     _, time_before, date_before = _end_before_start(schema, prefix)
-    counts = df.select(time_before.sum().alias("time"), date_before.sum()).collect()
+    counts = df.select(time_before.sum().alias("time"), date_before.sum()).collect(
+        engine="streaming"
+    )
     return int(counts.item(0, 0)), int(counts.item(0, 1))
 
 
