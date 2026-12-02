@@ -36,7 +36,8 @@ The stage option wins over `OMOP_VERSION`; without either, the input is read as 
 and the pre-MEDS table config `src/OMOP_MEDS/configs/pre_MEDS/omop_<version>.yaml`. Each version's file is complete
 on its own: it lists every table the ETL converts and the columns kept from it, under that version's CDM field
 names, except that fields CDM 5.4 renamed go by their 5.4 names in every version. Settings that do not depend on
-the version (subject and admission ID columns, input file types, metadata columns to drop, NLP features) are in
+the version (subject and admission ID columns, input file types, NLP features, the
+[`billing_leak_guard`](record-type.md#billing-and-discharge-times-billing_leak_guard) rules) are in
 `configs/pre_MEDS/common.yaml`. The [event config](../reference/event-config.md)
 is shared by all versions.
 

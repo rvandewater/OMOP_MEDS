@@ -23,8 +23,10 @@ An event's code is `<vocabulary_id>//<concept_code>` of its concept, from the
     events (`measurement`, `observation`, `procedure_occurrence`, `specimen`, `note`) have no suffix; a procedure
     with an end also gets a `//end` event (see [Procedure end](#procedure-end)).
 - Codes end in the `concept_code`, never in the `concept_id`, so they can be matched against the vocabulary itself
-    (e.g. by suMEDS). Up to 0.6, drug exposures and eras ended in the `concept_id`.
-- Notes are coded by their note class (`note_class_concept_id`), else their note type.
+    (e.g. by suMEDS). Up to 0.6, drug exposures, eras, specimens, device exposure starts and observation periods
+    ended in the `concept_id` (see [Upgrading](upgrading.md#codes)).
+- Notes are coded by their note class (`note_class_concept_id`), else their note type. Up to 0.6, by their note
+    type.
 
 ## `VISIT_DETAIL//` prefix
 

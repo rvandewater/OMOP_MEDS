@@ -26,9 +26,12 @@ never share a version. A build from [your own copy of the spec](../tutorials/cus
 `etl_name` is `OMOP_MEDS` and `etl_version` its version, and an `omop_meds` block records what built the dataset
 beyond what the OMOP_MEDS version implies:
 
-- the `omop_pre_meds` options but the batching ones (`omop_version`, resolved; `prefer_source`,
-    `midnight_is_unknown_time`, `record_type`, `billing_leak_guard`, `join_on_visit`, `limit_subjects`), with `tables_to_ignore` as its difference from the default (`tables_to_ignore_added`,
-    `tables_to_ignore_removed`);
+- every [`omop_pre_meds` option](../reference/options.md#omop_pre_meds), an empty one too, but the batching ones
+    and the site config's path (`pre_meds_*`): `omop_version` (resolved), `prefer_source`,
+    `midnight_is_unknown_time`, `visit_specialty`, `provider_specialty`, `record_type`, `billing_leak_guard`,
+    `source_value_fallback`, `source_value_min_count`, `source_value_vocabularies`, `join_on_visit`,
+    `limit_subjects`, `payer_plan_period`, `note_nlp` and `episode`, with `tables_to_ignore` as its difference from
+    the default (`tables_to_ignore_added`, `tables_to_ignore_removed`);
 - the input's tables by name: `tables_converted` (those with a pre-MEDS config that the spec reads),
     `tables_present_not_converted` (those the spec does not read), `missing_vocabulary_tables`
     (without `concept_relationship`, codes have no "Maps to" parents);
@@ -58,10 +61,12 @@ beyond what the OMOP_MEDS version implies:
     `custom_config: true` when the spec is not the packaged one, a site pre-MEDS config was given, or a packaged
     config differs from the installed wheel's; and `install: editable` (or `source`) for an install from a local
     checkout or VCS, whose edits cannot be verified;
-- `omop_meds_version`, `meds_extract_version`, `meds_transforms_version` and `athena_fallback` (whether
-    `athena_csv_dir` was set).
+- `omop_meds_version`, `meds_extract_version` and `meds_transforms_version`, and the
+    [`omop_codes_metadata` options](../reference/options.md#omop_codes_metadata): `athena_fallback` (whether
+    `athena_csv_dir` was set) and `visit_specialty_on_all_events`.
 
-Empty values, paths and row counts are not recorded. suMEDS adds a `sumeds_enrichment` block (see
+Paths and row counts are not recorded, nor are empty values other than options (e.g. no `tables_to_ignore_added`
+when the default list is used, no `cdm_metadata` without a `metadata` table). suMEDS adds a `sumeds_enrichment` block (see
 [Was a build enriched?](code-metadata.md#was-a-build-enriched)).
 
 ??? example "`dataset.json` of the checked-in demo sample (versions and lists shortened)"
@@ -69,14 +74,16 @@ Empty values, paths and row counts are not recorded. suMEDS adds a `sumeds_enric
     ```json
     {
       "dataset_name": "OMOP",
-      "dataset_version": "unknown:0.6.1",
+      "dataset_version": "unknown:0.7.0",
       "etl_name": "OMOP_MEDS",
-      "etl_version": "0.6.1",
+      "etl_version": "0.7.0",
       "meds_version": "0.4.1",
       "created_at": "2026-11-29T17:47:34.606210+00:00",
       "raw_source_id_columns": [
         "visit_occurrence_id",
-        "link_id"
+        "link_id",
+        "visit_detail_id",
+        "preceding_visit_occurrence_id"
       ],
       "code_modifier_columns": [
         "unit"
@@ -86,14 +93,22 @@ Empty values, paths and row counts are not recorded. suMEDS adds a `sumeds_enric
         "source_block"
       ],
       "omop_meds": {
-        "omop_meds_version": "0.6.1",
+        "omop_meds_version": "0.7.0",
         "omop_version": "5.3",
         "prefer_source": false,
         "midnight_is_unknown_time": false,
+        "visit_specialty": true,
+        "provider_specialty": true,
         "record_type": true,
         "billing_leak_guard": true,
+        "source_value_fallback": false,
+        "source_value_min_count": 11,
+        "source_value_vocabularies": {},
         "join_on_visit": false,
         "limit_subjects": 0,
+        "payer_plan_period": false,
+        "note_nlp": false,
+        "episode": false,
         "tables_converted": [
           "death",
           "note",
@@ -106,7 +121,7 @@ Empty values, paths and row counts are not recorded. suMEDS adds a `sumeds_enric
         ],
         "spec_name": "OMOP",
         "spec_distribution": "OMOP-MEDS",
-        "spec_distribution_version": "0.6.1",
+        "spec_distribution_version": "0.7.0",
         "config_sha256": "...",
         "splits": {
           "split_fracs": {
@@ -134,7 +149,8 @@ Empty values, paths and row counts are not recorded. suMEDS adds a `sumeds_enric
         },
         "meds_extract_version": "0.9.2",
         "meds_transforms_version": "0.7.3",
-        "athena_fallback": false
+        "athena_fallback": false,
+        "visit_specialty_on_all_events": false
       }
     }
     ```
