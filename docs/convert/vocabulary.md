@@ -19,10 +19,12 @@ for:
 - **Every other clinical table is optional.** A table the input lacks is logged (`No files found for <table>`)
     and written to the pre-MEDS output without rows, so the one spec fits every OMOP dataset. A dataset without
     notes therefore still has an (empty) `link_id` column, like one with notes.
-- **Tables that are read but not converted**: `care_site` gives visits their [care site name](visits.md);
-    `cdm_source` and `vocabulary` are recorded in [`dataset.json`](provenance.md). The others (`provider`,
-    `location`, `cost`, `fact_relationship`, the vocabulary tables, ...) are in the `tables_to_ignore` default and are
-    not converted, without a warning. `payer_plan_period`, `note_nlp` and `episode` are converted only when their
+- **Tables that are read but not converted**: `care_site` gives visits their [care site name](visits.md), and
+    `provider` the [specialty](visits.md#provider-specialty) of visits (`visit_specialty`) and of other events
+    (`provider_specialty`); `cdm_source`, `metadata` and `vocabulary` are recorded in
+    [`dataset.json`](provenance.md#what-datasetjson-records). These and the others (`location`, `cost`,
+    `fact_relationship`, the vocabulary tables, ...) are in the `tables_to_ignore` default, so they are not
+    converted, without a warning. `payer_plan_period`, `note_nlp` and `episode` are converted only when their
     option is on (see [Payer periods, NLP terms and episodes](optional-tables.md)). A table of the CDM that is present but
     neither converted nor ignored is logged as `No function needed for <table>`, and listed in `dataset.json` as
     `tables_present_not_converted`.

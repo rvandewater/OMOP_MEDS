@@ -66,10 +66,10 @@ meds-extract-run spec=OMOP ... "overrides=['++stage_cfg.loinc_hierarchy=true']"
 
     suMEDS's own Athena option (`athena_csv`) would add Athena's `CONCEPT_ANCESTOR` ancestors for every vocabulary,
     but the spec does not set it. suMEDS matches code strings, which finds the right concept since 0.7.0, as every
-    code built from a concept ends in its `concept_code`. Up to 0.6, drug exposures and eras ended in the
-    `concept_id`, which matched a different concept: in Synthea27Nj, `RxNorm//1154062//start` (concept 1154062, a
-    fentanyl patch) matched RxNorm code 1154062 (an aspirin / butalbital product). `athena_csv_dir`
-    ([above](#athena-fallback)) looks codes up by `concept_id`.
+    code built from a concept ends in its `concept_code`. Up to 0.6, drug exposures, eras, specimens, device
+    exposure starts and observation periods ended in the `concept_id`, which matched a different concept: in
+    Synthea27Nj, `RxNorm//1154062//start` (concept 1154062, a fentanyl patch) matched RxNorm code 1154062 (an
+    aspirin / butalbital product). `athena_csv_dir` ([above](#athena-fallback)) looks codes up by `concept_id`.
 
 ### Was a build enriched?
 

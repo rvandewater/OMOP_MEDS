@@ -17,6 +17,11 @@ A model that predicts at a given time may only see events that happened before i
 date sorts before everything else that day, so a diagnosis billed after discharge would be visible to a prediction
 made that morning: a temporal leak.
 
+The rules below place an event within its own date. A row whose date is not when it became known, such as a
+billing code or a discharge diagnosis that the source dates at the visit's start, needs more:
+[`billing_leak_guard`](record-type.md#billing-and-discharge-times-billing_leak_guard), on by default since 0.7.0,
+moves such rows to their visit's end after these rules.
+
 ## Unknown times
 
 A time is **unknown** when its `<x>_datetime` is empty, or exactly 00:00:00 when
@@ -46,7 +51,7 @@ visit_occurrence:
 
 The full rule set is in [Time handling](../reference/time-handling.md).
 
-!!! info "New in 0.7.0 (unreleased)"
+!!! info "New in 0.7.0"
 
     The start-of-day fallback for visit, `visit_detail` and observation-period starts, the end-of-day fallback for
     eras and observation-period ends, and `midnight_is_unknown_time` came with
