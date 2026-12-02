@@ -1100,31 +1100,6 @@ def note_nlp_with_parent_note(
     )
 
 
-def col_selector(
-    columns: Optional[list[str]] = None,
-    patterns: Optional[list[str]] = None,
-) -> SelectorType:
-    """
-    Returns a selector for explicit column names, a regex pattern, or both.
-    Raises if neither is provided.
-    """
-    if not columns and not patterns:
-        raise ValueError("Provide at least one of: columns, pattern")
-
-    selector = None
-
-    if columns:
-        selector = cs.by_name(*columns)
-    if patterns:
-        if isinstance(patterns, str):
-            patterns = [patterns]  # Ensure patterns is a list
-        for pattern in patterns:
-            regex_sel = cs.matches(pattern)
-            selector = regex_sel if selector is None else selector | regex_sel
-
-    return selector
-
-
 #: The concept attributes each code gets in `codes.parquet`, for filtering codes by domain, class or
 #: standardness (`S` standard, `C` classification, null non-standard).
 CONCEPT_ATTRIBUTES = ("domain_id", "concept_class_id", "standard_concept")
@@ -1404,7 +1379,7 @@ def set_up_metadata(
     join_on_visit: Boolean,
     limit,
     schema_loader: OMOPSchemaBase,
-    selector: SelectorType,
+    selector: SelectorType = cs.all(),
     null_midnights: Callable[[pl.LazyFrame], pl.LazyFrame] | None = None,
     prefer_source: bool = False,
     record_type: bool = True,

@@ -6,6 +6,7 @@ Every supported version has its own pre-MEDS table config, `configs/pre_MEDS/omo
 schemas, and which versions have one, come from `omop_schema`.
 """
 
+import logging
 from pathlib import Path
 
 from omegaconf import DictConfig, OmegaConf
@@ -14,7 +15,10 @@ from omop_schema.versions import normalize_omop_version as _normalize_omop_versi
 
 from . import PRE_MEDS_CFG_DIR, PRE_MEDS_COMMON_CFG
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
+    "DEPRECATED_COMMON_KEYS",
     "SITE_COMMON_KEYS",
     "SUPPORTED_OMOP_VERSIONS",
     "TABLE_BLOCK_KEYS",
@@ -41,9 +45,10 @@ TABLE_BLOCK_KEYS = frozenset(
 )
 #: The `common.yaml` settings a site config may replace: those read on every run. The others (`subject_id`,
 #: `admission_id`, `raw_data_extensions`) are read once, on import, so a site could not change them.
-SITE_COMMON_KEYS = frozenset(
-    {"metadata_cols_to_drop", "output_data_cols", "nlp_features", "known_at_visit_end"}
-)
+SITE_COMMON_KEYS = frozenset({"nlp_features", "known_at_visit_end"})
+#: Former shared settings a site config may still set, ignored with a warning. `metadata_cols_to_drop` never dropped
+#: a column (#87): the `output_data_cols` of each table block decide which columns reach the pre-MEDS tables.
+DEPRECATED_COMMON_KEYS = frozenset({"metadata_cols_to_drop"})
 #: The `datetime_resolver` options that name input columns.
 RESOLVER_COLUMN_KEYS = (
     "primary_datetime_col",
@@ -139,21 +144,22 @@ def load_pre_meds_config(
 
     Each top-level key of the site config replaces the packaged table block (keeping its `column_renames` unless
     the site block sets them), or the `SITE_COMMON_KEYS` setting, of that name; every other table and setting is
-    the packaged one. Every call returns new configs, so a caller may pop keys (such as `datetime_resolver`) from
-    them.
+    the packaged one. A `DEPRECATED_COMMON_KEYS` setting is ignored with a warning. Every call returns new
+    configs, so a caller may pop keys (such as `datetime_resolver`) from them.
 
     Raises:
         ValueError: If the version is unsupported, a block is not a mapping of the keys in `TABLE_BLOCK_KEYS`,
-            or the site config names a table the version's config lacks or a setting not in `SITE_COMMON_KEYS`.
+            or the site config names a table the version's config lacks or a setting not in `SITE_COMMON_KEYS`,
+            such as a top-level `output_data_cols` (columns are kept per table).
 
     Examples:
         >>> import tempfile
         >>> with tempfile.NamedTemporaryFile("w", suffix=".yaml") as f:
-        ...     _ = f.write("specimen: {output_data_cols: [specimen_date]}\\noutput_data_cols: [xtn_ward]")
+        ...     _ = f.write("specimen: {output_data_cols: [specimen_date]}\\nmetadata_cols_to_drop: {columns: []}")
         ...     f.flush()
         ...     tables, common = load_pre_meds_config("5.4", f.name)
-        >>> OmegaConf.to_container(tables.specimen), list(common.output_data_cols), "person" in tables
-        ({'output_data_cols': ['specimen_date']}, ['xtn_ward'], True)
+        >>> OmegaConf.to_container(tables.specimen), "metadata_cols_to_drop" in common, "person" in tables
+        ({'output_data_cols': ['specimen_date']}, False, True)
     """
     fp = pre_meds_config_path(version)
     tables = OmegaConf.load(fp)
@@ -174,6 +180,17 @@ def load_pre_meds_config(
             tables[key] = value
         elif key in SITE_COMMON_KEYS:
             common[key] = value
+        elif key in DEPRECATED_COMMON_KEYS:
+            logger.warning(
+                f"{site_fp}: `{key}` is deprecated and ignored; it never dropped a column. The `output_data_cols` "
+                "of each table block decide which columns reach the pre-MEDS tables. Remove the key."
+            )
+        elif key == "output_data_cols":
+            raise ValueError(
+                f"{site_fp}: a top-level `output_data_cols` is not supported: columns are kept per table. List "
+                "each column in the `output_data_cols` of its table's block (e.g. `measurement:`), or of "
+                "`nlp_features` for the note features."
+            )
         else:
             raise ValueError(
                 f"{site_fp}: `{key}` is neither a table of the OMOP {normalize_omop_version(version)} pre-MEDS "

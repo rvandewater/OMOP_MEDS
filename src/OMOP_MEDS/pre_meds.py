@@ -38,7 +38,6 @@ from .omop_versions import (
 from .pre_meds_utils import (
     get_table_path,
     join_concept,
-    col_selector,
     set_up_metadata,
     extract_nlp_features,
     build_preferred_event_datetime,
@@ -663,27 +662,12 @@ def main(cfg: DictConfig) -> None:
         # Before the table block applies: note_nlp gets its person_id, visit and time from its note.
         functions["note_nlp"] = with_parent_note(functions["note_nlp"])
 
-    if common.get("metadata_cols_to_drop", False):
-        metadata_cols_to_drop = common.get(
-            "metadata_cols_to_drop", {"columns": [], "patterns": []}
-        )
-        logger.info(metadata_cols_to_drop)
-        selector = ~col_selector(
-            columns=metadata_cols_to_drop.get("columns", []),
-            patterns=metadata_cols_to_drop.get("patterns", []),
-        )
-        allowed_output_cols = common.get("output_data_cols", [])
-        selector = (~selector) | (
-            cs.by_name(list(allowed_output_cols)) if allowed_output_cols else cs.all()
-        )
-    else:
-        selector = cs.all()
-    logger.info(selector)
-
+    # Every input column is read: the `output_data_cols` of each table block decide which reach the pre-MEDS
+    # output. Extension columns are read on purpose: the notes' last-edit times (`xtn_note_last_edit_*`), which
+    # keep notes from leaking into earlier predictions, and the columns of spec joins and site configs.
     chunked_tables = list(cfg.get("pre_meds_chunked_tables", None))
     data_loader = ShardedTableDataLoader(
         schema_loader=schema_loader,
-        selector=selector,
         chunked_tables=chunked_tables,
         batching_row_threshold=int(
             cfg.get("pre_meds_batching_row_threshold", 1_000_000)
@@ -716,7 +700,6 @@ def main(cfg: DictConfig) -> None:
         OMOP_input_dir=OMOP_input_dir,
         limit=limit,
         schema_loader=schema_loader,
-        selector=selector,
         join_on_visit=cfg.join_on_visit,
         null_midnights=lambda df: null_midnights(df, "death"),
         prefer_source=cfg.prefer_source,
@@ -1073,9 +1056,7 @@ def main(cfg: DictConfig) -> None:
             write_through(table, columns, [list(k) for k in keys])
             continue
         # The same steps as for a table with rows, on no rows, give the table its full pre-MEDS schema.
-        empty = pl.LazyFrame(schema=table_schema.get_polars_schema(table)).select(
-            selector
-        )
+        empty = pl.LazyFrame(schema=table_schema.get_polars_schema(table))
         processed_df = join_event_context(table, fn(empty, concept_df, patient_df))
         processed_df.with_columns(table_name=pl.lit(table)).sink_parquet(
             MEDS_input_dir / f"{table}.parquet"
