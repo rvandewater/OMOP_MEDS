@@ -9,8 +9,8 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from helpers import CDM, CONFIGS, stage_demo_as
 from omop_run import run_omop
-from test_omop_versions import CDM, CONFIGS, _stage_demo_as
 
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS
 from OMOP_MEDS.pre_meds_utils import join_concept
@@ -264,7 +264,7 @@ def _stage_categorical_values_and_units(raw: Path) -> None:
 
 
 def test_categorical_values_and_unit_strings_reach_meds(tmp_path: Path, monkeypatch):
-    raw = _stage_demo_as("5.3", tmp_path / "raw")
+    raw = stage_demo_as("5.3", tmp_path / "raw")
     _stage_categorical_values_and_units(raw)
     monkeypatch.setenv("OMOP_VERSION", "5.3")
 

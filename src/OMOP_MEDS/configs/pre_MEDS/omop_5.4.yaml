@@ -266,7 +266,7 @@ device_exposure:
     ]
 
 dose_era:
-  reference_cols: ["drug_concept_id"] # does not join with concept
+  reference_cols: ["drug_concept_id"]
   output_data_cols:
     [
       "dose_era_id",
@@ -323,7 +323,7 @@ condition_occurrence:
     ]
 
 drug_era:
-  reference_cols: ["drug_concept_id"] # does not join with concept
+  reference_cols: ["drug_concept_id"]
   output_data_cols:
     [
       "drug_era_id",
@@ -334,7 +334,6 @@ drug_era:
       "gap_days",
     ]
   concept_cols: ["vocabulary_id"]
-# TODO: join with visit
 visit_detail:
   reference_cols: ["visit_detail_concept_id", "visit_detail_source_concept_id"]
   source_value_cols: ["visit_detail_source_value"]
@@ -447,7 +446,6 @@ note:
     override_datetime_col: xtn_note_last_edit_datetime # optional XTN column
     override_date_col: xtn_note_last_edit_date # optional XTN column
 
-# Todo: how to handle source ids for condition_era
 condition_era:
   reference_cols: ["condition_concept_id"]
   output_data_cols:
@@ -460,9 +458,6 @@ condition_era:
       "condition_occurrence_length",
     ]
   concept_cols: ["vocabulary_id", "concept_code"]
-#TODO: how to handle source
-# TODO incorporate provider, cost, concept_relationship, vocabulary, fact_relationship,
-# TODO: location, cohort_attribute, cdm_source, metadata
 
 # Health plan enrolment periods, converted with payer_plan_period=true (off by default). Enrolment can be recorded
 # retroactively (e.g. backdated Medicaid eligibility): a period may enter the data only after its start date.
@@ -491,20 +486,3 @@ episode:
     ]
   concept_lookup_cols:
     episode_object_concept_id: code
-#provider:
-#  reference_cols: [ "provider_source_concept_id" ]
-#  output_data_cols: [
-#    "provider_id",
-#    "provider_name",
-#    "npi",
-#    "dea",
-#    "specialty_concept_id",
-#    "care_site_id",
-#    "year_of_birth",
-#    "gender_concept_id",
-#    "provider_source_value",
-#    "specialty_source_value",
-#    "specialty_source_concept_id",
-#    "gender_source_value",
-#    "gender_source_concept_id",
-#  ]

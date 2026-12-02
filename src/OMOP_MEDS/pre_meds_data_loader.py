@@ -1,4 +1,4 @@
-import math
+import logging
 from pathlib import Path
 from typing import Iterator
 import polars as pl
@@ -7,6 +7,22 @@ from omop_schema.schema.base import OMOPSchemaBase
 from polars import selectors as cs
 from polars._typing import SelectorType
 from pyarrow import parquet as pq
+
+logger = logging.getLogger(__name__)
+
+
+def _parquet_rows(path: Path) -> int | None:
+    """The row count in a Parquet file's footer, or None (with a warning) when the footer cannot be read."""
+    try:
+        return pq.ParquetFile(path).metadata.num_rows
+    except (
+        OSError,
+        ValueError,
+    ) as e:  # pyarrow's ArrowInvalid is a ValueError, its IO errors OSErrors
+        logger.warning(
+            f"Cannot read the Parquet footer of {path} ({type(e).__name__}: {e})."
+        )
+        return None
 
 
 def _is_parquet_shard_directory(fp: Path) -> bool:
@@ -137,52 +153,14 @@ class ShardedTableDataLoader:
         if not parquet_files:
             return None
 
-        total = 0
-        for path in parquet_files:
-            try:
-                total += pq.ParquetFile(path).metadata.num_rows
-            except Exception:
-                return None
-        return total
+        rows = [_parquet_rows(path) for path in parquet_files]
+        return None if None in rows else sum(rows)
 
     def estimate_batches(self, fp: Path) -> int | None:
-        """Estimate total batch count using parquet metadata only."""
+        """The number of batches `iter_table_batches` reads `fp` in (Parquet metadata only), or None without
+        Parquet files."""
         parquet_files = self._list_parquet_files(fp)
-        if not parquet_files:
-            return None
-
-        mode = self._effective_batch_mode()
-
-        if mode == "per_shard":
-            return len(parquet_files)
-
-        if mode == "by_shards":
-            step = max(1, self.batch_size_shards)
-            return math.ceil(len(parquet_files) / step)
-
-        if mode == "by_rows":
-            if self.batch_input_rows <= 0:
-                return len(parquet_files)
-
-            batches = 0
-            current_rows = 0
-            for path in parquet_files:
-                try:
-                    shard_rows = pq.ParquetFile(path).metadata.num_rows
-                except Exception:
-                    shard_rows = 0
-
-                if current_rows > 0 and current_rows >= self.batch_input_rows:
-                    batches += 1
-                    current_rows = 0
-
-                current_rows += shard_rows
-
-            if current_rows > 0:
-                batches += 1
-            return batches
-
-        return len(parquet_files)
+        return len(self._build_batches(parquet_files)) if parquet_files else None
 
     def _list_parquet_files(self, fp: Path) -> list[Path]:
         if fp.is_file() and fp.suffix == ".parquet":
@@ -220,10 +198,8 @@ class ShardedTableDataLoader:
             current: list[Path] = []
             current_rows = 0
             for path in parquet_files:
-                try:
-                    shard_rows = pq.ParquetFile(path).metadata.num_rows
-                except Exception:
-                    shard_rows = 0
+                # A shard whose footer cannot be read counts as empty here; reading it fails loudly later.
+                shard_rows = _parquet_rows(path) or 0
 
                 if current and current_rows >= self.batch_input_rows:
                     batches.append(current)

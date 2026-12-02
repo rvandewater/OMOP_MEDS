@@ -2,10 +2,9 @@
 
 Every OMOP export has its particularities: tables it does not fill, events you do not want, options that should
 always be on. This tutorial makes your own copy of the ETL's spec, versions it, and runs it
-([issue #4](https://github.com/rvandewater/OMOP_MEDS/issues/4)). Everything here works with the released package,
-but for [spec joins](#extension-columns-from-other-tables-spec-joins), the
-[site pre-MEDS config](#change-the-pre-meds-table-configs) and the recorded
-[site spec](#a-private-versioned-site-config), new in 0.7.0 (unreleased); what does not work yet is listed under
+([issue #4](https://github.com/rvandewater/OMOP_MEDS/issues/4)). [Spec joins](#extension-columns-from-other-tables-spec-joins),
+the [site pre-MEDS config](#change-the-pre-meds-table-configs) and the recorded
+[site spec](#a-private-versioned-site-config) are new in 0.7.0; what does not work yet is listed under
 [Current limitations](#current-limitations).
 
 **You will need** OMOP_MEDS [installed](../getting-started/install.md) and an OMOP export, or the
@@ -251,7 +250,7 @@ block from the spec ([above](#drop-the-events-of-a-table)).
 The pre-MEDS configs, `configs/pre_MEDS/omop_<version>.yaml`, decide which columns of each OMOP table are kept, which
 concepts are joined, and the [note time resolver](../convert/notes.md#leakage-safe-note-times). To change them for
 your site, write a **site pre-MEDS config** and point the `pre_meds_config` option of `omop_pre_meds` at it (new in
-0.7.0, unreleased). It is layered over the packaged config of your OMOP version, key by key:
+0.7.0). It is layered over the packaged config of your OMOP version, key by key:
 
 - **A table block replaces that table's whole block.** Copy the packaged block and edit it; a key you leave out is
     gone, not inherited. Every table the file does not name keeps its packaged block.

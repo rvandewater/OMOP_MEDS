@@ -1,76 +1,189 @@
 # Upgrading
 
-## Codes changed in 0.7.0
+What changes when you upgrade, release by release, and what to do about it. A dataset built by one release is not
+comparable to one built by another: rebuild both arms of a comparison with the same version
+(`metadata/dataset.json` records it, see [Provenance](../convert/provenance.md)).
 
-Some codes are different from 0.6, so task definitions and predicates written for a 0.6 build need updating:
+## Upgrading to 0.7.0
 
-- Drug exposure and era codes end in the `concept_code`, not the `concept_id` (e.g. `RxNorm//6809//start`), like
-    every other code built from a concept; see [How codes are built](codes.md#vocabulary_idconcept_code).
-- Era codes carry a prefix: `CONDITION_ERA//<vocabulary_id>//<concept_code>//start`, `DRUG_ERA//...`,
-    `DOSE_ERA//...` ([#88](https://github.com/rvandewater/OMOP_MEDS/issues/88)). A predicate for a diagnosis or a
-    drug exposure (`SNOMED//44054006//start`) no longer also matches condition and drug era starts and ends, so it
-    can match fewer events; the event counts of the ETL are unchanged. See
+0.7.0 changes codes, event times, values and the output's columns, so task definitions, predicates and models made
+for a 0.6 build need checking. Every OMOP version (5.3, 5.4 and 5.5) is affected.
+
+### Codes
+
+- **Every code built from a concept ends in its `concept_code`**, never its `concept_id`
+    ([#58](https://github.com/rvandewater/OMOP_MEDS/pull/58)): drug exposures, drug, condition and dose eras,
+    specimens, device exposure starts and observation periods ended in the `concept_id` up to 0.6 (e.g.
+    `RxNorm//6809//start`, not `RxNorm//1503297//start`). Device start codes now match their `//end` codes. See
+    [How codes are built](codes.md#vocabulary_idconcept_code).
+- **Notes are coded by their note class** (`note_class_concept_id`, LOINC), else their note type
+    ([#58](https://github.com/rvandewater/OMOP_MEDS/pull/58)); they were coded by note type.
+- **Era codes carry a prefix** ([#89](https://github.com/rvandewater/OMOP_MEDS/pull/89)):
+    `CONDITION_ERA//<vocabulary_id>//<concept_code>//start`, `DRUG_ERA//...`, `DOSE_ERA//...`. A predicate for a
+    diagnosis or a drug exposure (`SNOMED//44054006//start`) no longer also matches era starts and ends. See
     [Era prefixes](codes.md#era-prefixes-condition_era-drug_era-dose_era).
-- A concept missing from the `concept` table keeps its id in a fallback code
-    (`OMOP_<table>//<column>:<id>,<id>`) instead of becoming `OMOP_<table>//UNK`; see
-    [Fallbacks](codes.md#fallbacks-omop_table-and-unk).
-- Gender comes from the standard concept first, so `GENDER//0` no longer appears for exports that leave the source
-    concept 0; see [Person codes](codes.md#person-codes).
-- Condition and drug era starts no longer carry the era's count (`condition_occurrence_count`,
-    `drug_exposure_count`) as `numeric_value`: it is known only when the era ends, so it is on the `//end` event
-    only. A task or model that read the count from an era start must read it from the end.
-- A device exposure's `quantity` is the `numeric_value` of one event, not both
-    ([#92](https://github.com/rvandewater/OMOP_MEDS/issues/92)): of the `//end` when the exposure ends after it
-    starts (the number of devices used is known only then), else of the `//start`. Sums or counts over device
-    quantities no longer count each exposure twice; a task or model that read the quantity from a device start must
-    read it from the end. See [Device exposures](../convert/values.md#device-exposures).
+- **A concept missing from the `concept` table keeps its id** in a fallback code,
+    `OMOP_<table>//<first column>:<id>[,<id>]`, instead of becoming `OMOP_<table>//UNK`
+    ([#58](https://github.com/rvandewater/OMOP_MEDS/pull/58), [#74](https://github.com/rvandewater/OMOP_MEDS/pull/74));
+    see [Fallbacks](codes.md#fallbacks-omop_table-and-unk).
+- **Gender comes from the standard concept first** ([#70](https://github.com/rvandewater/OMOP_MEDS/pull/70)), so
+    `GENDER//0` no longer appears for exports that leave the source concept 0; see
+    [Person codes](codes.md#person-codes).
+- **New events by default**, which add codes (and events) to every build whose export fills them:
+    - `VISIT_DETAIL//<vocabulary_id>//<concept_code>//start` and `//end` for `visit_detail` segments (ICU stays,
+        transfers) ([#57](https://github.com/rvandewater/OMOP_MEDS/pull/57));
+    - `VISIT_SPECIALTY//...` and `VISIT_DETAIL_SPECIALTY//...` at a visit's or segment's start
+        ([#65](https://github.com/rvandewater/OMOP_MEDS/pull/65); option `visit_specialty`);
+    - `ADMITTED_FROM//...` at a visit's start and `DISCHARGED_TO//...` at its end (`VISIT_DETAIL_ADMITTED_FROM//...`,
+        `VISIT_DETAIL_DISCHARGED_TO//...` for segments), `DEATH_CAUSE//...` at the death, and a procedure's `//end`
+        at its end (CDM 5.4+) ([#100](https://github.com/rvandewater/OMOP_MEDS/pull/100)). The procedure itself keeps
+        its code without `//start`; see [Procedure end](codes.md#procedure-end).
+- **Opt-in, off by default** (no change unless turned on):
+    - `source_value_fallback` codes a row with no concept at all by its source value,
+        `OMOP_<table>_SOURCE//<text>`, instead of `OMOP_<table>//UNK`; a task that counted `UNK` codes must then
+        count both ([#114](https://github.com/rvandewater/OMOP_MEDS/pull/114); see
+        [Source values](codes.md#source-values-omop_table_source)). `source_value_vocabularies` looks such source
+        values up in vocabularies a site declares (see
+        [Source values in a site vocabulary](codes.md#source-values-in-a-site-vocabulary-source_value_vocabularies)).
+        A site pre-MEDS config whose table blocks replace the packaged ones needs their new `source_value_cols`
+        for these options to apply to them.
+    - `payer_plan_period`, `note_nlp` and `episode` convert those tables as `PAYER//...`, `NOTE_NLP//...` and
+        `EPISODE//...` events ([#99](https://github.com/rvandewater/OMOP_MEDS/pull/99); see
+        [Payer periods, NLP terms and episodes](../convert/optional-tables.md)).
 
-## `metadata_cols_to_drop` removed
+### Event times
 
-`configs/pre_MEDS/common.yaml` no longer has `metadata_cols_to_drop` (the patterns `(?i)xtn_`, `(?i)etl_`,
-`(?i)air_`). It was meant to drop those columns when the input tables are read, but dropped none
-([#87](https://github.com/rvandewater/OMOP_MEDS/issues/87)), so no output changes. The `output_data_cols` of each
-table block decide which columns reach the pre-MEDS tables, as before; extension columns a config uses, such as the
-notes' last-edit times, are kept, and those no config lists are left out.
+- **Billing and discharge rows move to their visit's end** ([#104](https://github.com/rvandewater/OMOP_MEDS/pull/104)):
+    `billing_leak_guard`, on by default, times every billing or claim row, and every discharge-type diagnosis, of a
+    visit at `max(time, visit end)`, where 0.6 kept the source's time (often the visit's start). This is the
+    largest change of 0.7.0 for tasks with windows inside a stay: those diagnoses now appear only at discharge (in
+    the MIMIC-IV OMOP demo, every `diagnoses_icd` diagnosis moves). Event counts do not change. To keep the
+    source's times, e.g. to reproduce a 0.6 build, turn it off and report that you did (`dataset.json` records it):
 
-- A site config ([`pre_meds_config`](options.md#omop_pre_meds)) that sets `metadata_cols_to_drop` still runs; the key
-    is ignored with a warning. Remove it.
-- A top-level `output_data_cols` in a site config now fails the run: it would have kept only the columns it was meant
-    to drop. List each column in the `output_data_cols` of its table's block instead (see
+    ```bash
+    meds-extract-run spec=OMOP ... "overrides=['++stage_cfg.billing_leak_guard=false']"
+    ```
+
+    See [Billing and discharge times](../convert/record-type.md#billing-and-discharge-times-billing_leak_guard).
+
+- **Date-only times changed** ([#60](https://github.com/rvandewater/OMOP_MEDS/pull/60)), whatever the options:
+
+    - a visit or `visit_detail` start without a time is at **00:00** on its date (it was 23:59:59);
+    - era starts and ends, and observation-period ends, are at **23:59:59** on their date (they were at 00:00).
+
+    See [Date-only and midnight times](../convert/times.md#unknown-times). The new
+    [`midnight_is_unknown_time`](../convert/times.md#midnight-times-midnight_is_unknown_time) (default `false`, as in
+    0.6) can also treat midnight-filled times as unknown.
+
+- **A visit or `visit_detail` end before its start is corrected**
+    ([#103](https://github.com/rvandewater/OMOP_MEDS/pull/103)): an end time before the start becomes the end of its
+    date, an end date before the start date becomes the start. Tasks that end or trigger at discharge can change; see
+    [Ends before their starts](../convert/times.md#ends-before-their-starts).
+
+### Values
+
+- **`unit` is a string**: the unit concept's `concept_code` (UCUM), else `unit_source_value`; it was the unit's
+    `concept_id` ([#59](https://github.com/rvandewater/OMOP_MEDS/pull/59)).
+- **Categorical results are `text_value`**: the value concept's name, for measurements and (after
+    `value_as_string`) observations ([#59](https://github.com/rvandewater/OMOP_MEDS/pull/59)).
+- **A measurement with neither a number nor a value concept** keeps its verbatim `value_source_value` as
+    `text_value` ([#97](https://github.com/rvandewater/OMOP_MEDS/pull/97)).
+- **A drug exposure's `//end` has its `stop_reason`** as `text_value`
+    ([#97](https://github.com/rvandewater/OMOP_MEDS/pull/97)).
+- **Condition and drug era counts are on the `//end` only** (`condition_occurrence_count`, `drug_exposure_count`),
+    as they are known only when the era ends ([#107](https://github.com/rvandewater/OMOP_MEDS/pull/107)). Read them
+    from the end.
+- **A device exposure's `quantity` is on one event**, not both
+    ([#111](https://github.com/rvandewater/OMOP_MEDS/pull/111)): on the `//end` when the exposure ends after it
+    starts, else on the start. Sums over device quantities no longer count each exposure twice; see
+    [Device exposures](../convert/values.md#device-exposures).
+
+### Output columns and metadata
+
+- **New extension columns** in `data/` (null where the export leaves them empty; see
+    [Read the output](../getting-started/output.md)): `visit_specialty`
+    ([#65](https://github.com/rvandewater/OMOP_MEDS/pull/65)); `value_operator`, `range_low`, `range_high`, `route`,
+    `refills`, `days_supply` ([#97](https://github.com/rvandewater/OMOP_MEDS/pull/97)); `record_type`,
+    `condition_status` ([#98](https://github.com/rvandewater/OMOP_MEDS/pull/98)); `episode_object`
+    ([#99](https://github.com/rvandewater/OMOP_MEDS/pull/99)); `provider_specialty`, `visit_detail_id`,
+    `preceding_visit_occurrence_id` ([#100](https://github.com/rvandewater/OMOP_MEDS/pull/100)); `qualifier`,
+    `modifier` ([#112](https://github.com/rvandewater/OMOP_MEDS/pull/112)). A tool that expects the column set of a
+    0.6 build drops them, or a site removes them from its own copy of the spec (see
+    [Change an event](../tutorials/custom-config.md#change-an-event)).
+- **`codes.parquet` has one row per code** ([#56](https://github.com/rvandewater/OMOP_MEDS/pull/56)): `table_name` is
+    replaced by `tables`, the sorted list of the tables the code comes from, and `occurrence_count` is summed over
+    them.
+- **`codes.parquet` has `domain_id`, `concept_class_id` and `standard_concept`** of each code's concept
+    ([#96](https://github.com/rvandewater/OMOP_MEDS/pull/96)).
+- **`dataset.json` names OMOP_MEDS as the ETL** ([#55](https://github.com/rvandewater/OMOP_MEDS/pull/55)):
+    `etl_name` is `OMOP_MEDS` and `etl_version` its version, and an `omop_meds` block records the options, input
+    tables, source release and versions. Without `dataset_version=`, the version is
+    `<cdm_release_date>:<OMOP_MEDS version>` from the input's `cdm_source`, else `unknown:<OMOP_MEDS version>`. See
+    [Provenance](../convert/provenance.md).
+- **Every option is recorded in `dataset.json`**, an empty one too
+    ([#114](https://github.com/rvandewater/OMOP_MEDS/pull/114)); the source release date and the CDM `metadata`
+    table are recorded too ([#96](https://github.com/rvandewater/OMOP_MEDS/pull/96)).
+- **`unit` is a MEDS code modifier** ([#106](https://github.com/rvandewater/OMOP_MEDS/pull/106)): `dataset.json`
+    lists it in `code_modifier_columns`, no longer in `other_extension_columns`. The data is unchanged; see
+    [Units](../getting-started/output.md#units-one-code-values-in-more-than-one-unit).
+- **`raw_source_id_columns`** adds `visit_detail_id` and `preceding_visit_occurrence_id`
+    ([#100](https://github.com/rvandewater/OMOP_MEDS/pull/100)).
+
+### Configuration and commands
+
+- **The `OMOP_MEDS` and `MEDS_extract-OMOP` commands are removed** (deprecated since 0.6.0). Run
+    `meds-extract-run spec=OMOP`; the [table below](#from-the-omop_meds-runner) maps the old arguments.
+
+- **`OMOP_MEDS.event_config` is removed.** Load the spec with `OmegaConf.load(OMOP_MEDS.EVENT_CFG)`.
+
+- **Configuration mistakes fail fast** ([#86](https://github.com/rvandewater/OMOP_MEDS/pull/86)): a pre-MEDS block
+    whose input table has none of its `reference_cols` or none of its `datetime_resolver` columns, and an
+    `etl.raw_source_id_columns` (or other extension-column category) entry that no event emits, stop the run before
+    it converts; configured columns the input lacks are named in a warning. See
+    [Pre-MEDS table configs](options.md#pre-meds-table-configs).
+
+- **`metadata_cols_to_drop` is removed** from `configs/pre_MEDS/common.yaml`
+    ([#113](https://github.com/rvandewater/OMOP_MEDS/pull/113)). It dropped no column, so no output changes; each
+    block's `output_data_cols` decides which columns are kept, as before. A site config that sets it still runs,
+    with a warning: remove it. A top-level `output_data_cols` in a site config now fails the run: list the column in
+    its table block's `output_data_cols` (see
     [Keep an extension column](../tutorials/custom-config.md#worked-example-keep-an-extension-column-on-measurement)).
-- `OMOP_MEDS.pre_meds_utils.col_selector`, used only by this rule, is removed.
+    `OMOP_MEDS.pre_meds_utils.col_selector` is removed.
 
-## New event columns in 0.7.0
+- **OMOP 5.3 visit columns go by their CDM 5.4 names** in the pre-MEDS tables
+    ([#95](https://github.com/rvandewater/OMOP_MEDS/pull/95)), so the spec reads the same columns from every
+    version; the input files keep their 5.3 names (`column_renames` in `omop_5.3.yaml`). A site pre-MEDS config or
+    copy of the spec that names one of these columns must switch to the 5.4 name:
 
-The events have more extension columns than in 0.6 (see [MEDS output](../getting-started/output.md)): among them
-`qualifier`, an observation's qualifier, and `modifier`, a procedure's modifier (on its start and `//end` events),
-both as `vocabulary_id//concept_code`; see
-[Qualifiers and modifiers](../convert/values.md#observation-qualifiers-and-procedure-modifiers). Codes, times and the
-other columns are unchanged by them. A tool that expects the exact column set of a 0.6 build, or a site that does not
-want a column, drops it, or removes it from its own copy of the spec (see
-[Change an event](../tutorials/custom-config.md#change-an-event)).
+    | Table                                 | CDM 5.3 name (input)          | Pre-MEDS column (CDM 5.4 name) |
+    | ------------------------------------- | ----------------------------- | ------------------------------ |
+    | `visit_occurrence` and `visit_detail` | `admitting_source_concept_id` | `admitted_from_concept_id`     |
+    | `visit_occurrence` and `visit_detail` | `admitting_source_value`      | `admitted_from_source_value`   |
+    | `visit_occurrence` and `visit_detail` | `discharge_to_concept_id`     | `discharged_to_concept_id`     |
+    | `visit_occurrence` and `visit_detail` | `discharge_to_source_value`   | `discharged_to_source_value`   |
+    | `visit_detail`                        | `visit_detail_parent_id`      | `parent_visit_detail_id`       |
 
-## Source values instead of `UNK` (opt-in)
+    See [OMOP CDM versions](../convert/omop-versions.md#the-same-columns-from-every-version).
 
-0.7.0 can code a row with no concept at all by its source value, `OMOP_<table>_SOURCE//<text>`, instead of
-`OMOP_<table>//UNK` ([#90](https://github.com/rvandewater/OMOP_MEDS/issues/90)). It is off by default, so the
-output does not change. Turned on (`source_value_fallback=true`), it changes the codes of those rows, and so the
-count of the `OMOP_<table>//UNK` codes: a task or model that counted them must count both. See
-[Source values](codes.md#source-values-omop_table_source). A site pre-MEDS config whose table blocks replace the
-packaged ones needs the blocks' new `source_value_cols` for the option to apply to them.
+- **New `omop_pre_meds` options**, all recorded in `dataset.json`: `visit_specialty`, `provider_specialty`,
+    `record_type` and `billing_leak_guard` (on by default), `midnight_is_unknown_time`, `source_value_fallback`,
+    `source_value_min_count`, `source_value_vocabularies`, `pre_meds_config`, `payer_plan_period`, `note_nlp` and
+    `episode`; and `visit_specialty_on_all_events` of `omop_codes_metadata`. See [Stage options](options.md).
+    `payer_plan_period` and `note_nlp` left the default `tables_to_ignore`: present but off, they are listed in
+    `dataset.json` as `tables_present_not_converted`.
 
-Likewise opt-in, `source_value_vocabularies` looks the source values of such rows up as codes of vocabularies the
-site declares per table (with their standard "Maps to" target), whether or not `source_value_fallback` is on; see
-[Source values in a site vocabulary](codes.md#source-values-in-a-site-vocabulary-source_value_vocabularies). It
-changes nothing unless set.
+- **Polars 2.1 or later is required** ([#61](https://github.com/rvandewater/OMOP_MEDS/pull/61)): Polars 1.41 streams
+    the `visit_detail` joins pathologically slowly.
 
-## From the `OMOP_MEDS` runner
+## Upgrading to 0.6.0
 
-The `OMOP_MEDS` and `MEDS_extract-OMOP` commands are deprecated and will be removed in 0.7.0. They now run
-`meds-extract-run spec=OMOP` (and print the command), translating the arguments below. Their output stays in
-`$ROOT_OUTPUT_DIR/MEDS_cohort`; the pre-MEDS tables move from `$ROOT_OUTPUT_DIR/pre_MEDS` to
-`$ROOT_OUTPUT_DIR/MEDS_cohort/omop_pre_meds`, and are deleted after a successful run unless
-`do_cleanup_intermediates=False`.
+### From the `OMOP_MEDS` runner
+
+0.6.0 replaced the `OMOP_MEDS` runner with the MEDS-Extract spec `OMOP`; the `OMOP_MEDS` and `MEDS_extract-OMOP`
+commands translated their arguments into `meds-extract-run spec=OMOP` until they were removed in 0.7.0. Translate an
+old command by hand with this table. The output stays in `ROOT/MEDS_cohort`; the pre-MEDS tables move from
+`ROOT/pre_MEDS` to `ROOT/MEDS_cohort/omop_pre_meds`, and are deleted after a successful run unless
+`"overrides=['cleanup_intermediates=false']"`.
 
 | `OMOP_MEDS` runner                                                                | `meds-extract-run spec=OMOP`                                                                          |
 | --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
@@ -86,47 +199,26 @@ The `OMOP_MEDS` and `MEDS_extract-OMOP` commands are deprecated and will be remo
 | `do_overwrite=True`                                                               | a new `output_dir`                                                                                    |
 | `do_cleanup_intermediates=False` (now the default is to clean up)                 | `"overrides=['cleanup_intermediates=false']"`                                                         |
 
-`OMOP_VERSION` is read as before. The recorded `dataset_version` no longer ends in `:OMOP_<version>`. The
-translation is `OMOP_MEDS.__main__.translate` (see the [API reference](../api/OMOP_MEDS/cli.md)).
+`OMOP_VERSION` is read as before. The recorded `dataset_version` no longer ends in `:OMOP_<version>`.
 
-## From a single pre-MEDS config
+### From a single pre-MEDS config
 
 `configs/pre_MEDS_minimal.yaml`, with its `5.3:` / `5.4:` blocks, and the unused `configs/pre_MEDS.yaml` were
 replaced by one file per version. If you changed `pre_MEDS_minimal.yaml`, copy each table block into
-`omop_<version>.yaml` without the version level, and the top-level settings into `common.yaml`. In Python,
-`OMOP_MEDS.PRE_MEDS_CFG` became `OMOP_MEDS.omop_versions.pre_meds_config_path(version)`, and `OMOP_MEDS.premeds_cfg`
-now holds only the shared settings.
+`omop_<version>.yaml` without the version level, and the top-level settings into `common.yaml` (since 0.7.0, a
+[site pre-MEDS config](../tutorials/custom-config.md#change-the-pre-meds-table-configs) is the better place for
+them). In Python, `OMOP_MEDS.PRE_MEDS_CFG` became `OMOP_MEDS.omop_versions.pre_meds_config_path(version)`, and
+`OMOP_MEDS.premeds_cfg` now holds only the shared settings.
 
 The table lists in `configs/OMOP.yaml` (`OMOP_MEDS.OMOP_CFG`, `OMOP_MEDS.omop_cfg`) were replaced by the schemas'
 `get_table_names()`, and `OMOP_MEDS.omop_versions.OMOPSchemaV55` by `omop_schema.schema.v5_5.OMOPSchemaV55`.
 
 The OMOP 5.4 `visit_occurrence` and `visit_detail` blocks asked for `admitted_source_value` and
 `admitted_source_concept_id` instead of the CDM 5.4 `admitted_from_source_value` and `admitted_from_concept_id`, so
-pre-MEDS output from OMOP 5.4 data lacked them. They are now kept; no event reads them, so the MEDS events are
-unchanged.
+pre-MEDS output from OMOP 5.4 data lacked them. They are now kept; no event read them in 0.6.0, so the MEDS events
+were unchanged.
 
-## OMOP 5.3 visit columns under their CDM 5.4 names
-
-The pre-MEDS `visit_occurrence` and `visit_detail` tables of an OMOP 5.3 export now name the fields CDM 5.4 renamed
-by their 5.4 names, like those of 5.4 and 5.5 exports, so the event config reads the same columns from every version
-(see [OMOP CDM versions](../convert/omop-versions.md#the-same-columns-from-every-version)):
-
-| Table                                 | CDM 5.3 name (input)          | Pre-MEDS column (CDM 5.4 name) |
-| ------------------------------------- | ----------------------------- | ------------------------------ |
-| `visit_occurrence` and `visit_detail` | `admitting_source_concept_id` | `admitted_from_concept_id`     |
-| `visit_occurrence` and `visit_detail` | `admitting_source_value`      | `admitted_from_source_value`   |
-| `visit_occurrence` and `visit_detail` | `discharge_to_concept_id`     | `discharged_to_concept_id`     |
-| `visit_occurrence` and `visit_detail` | `discharge_to_source_value`   | `discharged_to_source_value`   |
-| `visit_detail`                        | `visit_detail_parent_id`      | `parent_visit_detail_id`       |
-
-The input files keep their CDM 5.3 names: `column_renames` in `omop_5.3.yaml` renames them when they are read. A
-[site pre-MEDS config](../tutorials/custom-config.md#change-the-pre-meds-table-configs) or a copy of the spec that
-names one of the old 5.3 columns of these tables (in `output_data_cols`, `concept_lookup_cols`, or an event's
-`$column`) must switch to the 5.4 name; the old name is no longer a pre-MEDS column. The 5.3 `visit_occurrence`
-block now also keeps `visit_concept_id` and `visit_source_concept_id`, as the 5.4 and 5.5 blocks do. No packaged
-event read the renamed columns, so the MEDS events are unchanged.
-
-## From MEDS-Extract 0.6
+### From MEDS-Extract 0.6
 
 MEDS-Extract 0.7 changed the pipeline and event (MESSY) config formats. The configs shipped here are already ported,
 and the output events are unchanged on the demo and Synthea test datasets. If you maintain a modified

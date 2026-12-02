@@ -6,9 +6,8 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from helpers import CDM, stage_visit_details, write_export
 from omop_run import run_omop
-from test_omop_versions import CDM
-from test_visit_detail import _stage, _write_export
 
 from OMOP_MEDS.postcheck import (
     VISIT_ID,
@@ -61,7 +60,7 @@ def _concept_rows(raw: Path) -> None:
 
 def _stage_context(version: str, raw: Path) -> dict:
     """The visit_detail test's export, with the context above in `version`'s column names."""
-    segments = _stage(version, raw)
+    segments = stage_visit_details(version, raw)
     _concept_rows(raw)
     renamed = version == "5.3"
     adm, adm_src, dis, dis_src = (
@@ -107,7 +106,7 @@ def _stage_context(version: str, raw: Path) -> dict:
             "specialty_source_value": [s for _, s in PROVIDERS.values()],
         }
     )
-    _write_export(provider, CDM[version]["provider"], raw / "provider.csv")
+    write_export(provider, CDM[version]["provider"], raw / "provider.csv")
     observations = pl.read_csv(raw / "observation.csv", infer_schema=False)
     padding = [None] * (observations.height - 2)
     observations.with_columns(
@@ -127,7 +126,7 @@ def _stage_context(version: str, raw: Path) -> dict:
         procedure_end_date=pl.Series([d for d, _ in PROCEDURE_END]),
         procedure_end_datetime=pl.Series([t for _, t in PROCEDURE_END]),
     )
-    _write_export(
+    write_export(
         procedures,
         CDM[version]["procedure_occurrence"],
         raw / "procedure_occurrence.csv",

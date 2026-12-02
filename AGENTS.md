@@ -24,7 +24,6 @@ Pi reads this file as project context. Keep it in the repository root and run `/
 - `docs/`, `mkdocs.yml` - the documentation site; `docs/gen_ref_pages.py` generates the API reference.
 - `src/OMOP_MEDS/configs/event_configs.yaml` - the MESSY spec registered as `OMOP` (`meds-extract-run spec=OMOP`): MEDS events from the pre-MEDS tables, plus the `etl:` block (extension stages, shard size, dataset metadata) and the demo's `sources:`.
 - `src/OMOP_MEDS/stages.py` - the MEDS-Extract extension stages `omop_pre_meds` (pre-stage) and `omop_codes_metadata` (post-stage), and their options.
-- `src/OMOP_MEDS/__main__.py` - the deprecated `OMOP_MEDS` / `MEDS_extract-OMOP` commands, which translate the old runner's arguments into `meds-extract-run spec=OMOP`.
 - `src/OMOP_MEDS/pre_meds.py` - pre-MEDS OMOP wrangling orchestration.
 - `src/OMOP_MEDS/pre_meds_utils.py` - table joins, concept selection, datetime handling, metadata helpers.
 - `src/OMOP_MEDS/pre_meds_data_loader.py` - raw table loading, sharded table handling, batching utilities.
@@ -94,8 +93,8 @@ OMOP_VERSION=5.3 meds-extract-run spec=OMOP output_dir=/tmp/omop_meds_output \
   do_download=false input_dir=/path/to/omop_input 'skip_stages=[sumeds_enrich]'
 ```
 
-The deprecated `OMOP_MEDS` and `MEDS_extract-OMOP` commands translate the old runner's arguments into this
-command (`src/OMOP_MEDS/__main__.py`). Stage options are set for one run with
+The old `OMOP_MEDS` and `MEDS_extract-OMOP` commands were removed in 0.7.0; `docs/reference/upgrading.md` maps
+their arguments to this command. Stage options are set for one run with
 `"overrides=['++stage_cfg.<option>=<value>']"` (see `src/OMOP_MEDS/stages.py`).
 
 Safety rules:

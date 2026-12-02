@@ -13,6 +13,9 @@ from typing import Any
 
 #: Text a code, record type or status can carry from the export: `<column>_source_value//<text>`, and the codes
 #: `source_value_fallback` builds, `OMOP_<table>_SOURCE//<text>[//start|//end]`.
+#: The smallest count a shareable report shows: smaller ones are suppressed (the common small-cell rule).
+MIN_CELL = 11
+
 SOURCE_TEXT = re.compile(r"(_source_value|_SOURCE)//.*$")
 
 
@@ -40,7 +43,10 @@ class Disclosure:
     """
 
     def __init__(
-        self, exact: bool = False, min_cell: int = 11, described: set[str] | None = None
+        self,
+        exact: bool = False,
+        min_cell: int = MIN_CELL,
+        described: set[str] | None = None,
     ) -> None:
         self.exact = exact
         self.min_cell = 0 if exact else min_cell

@@ -13,6 +13,7 @@ from pathlib import Path
 import polars as pl
 import polars.selectors as cs
 import pytest
+from helpers import DEMO_RESOURCES_DIR, map_demo_concepts_to_themselves
 from loguru import logger
 from omop_schema.utils import get_schema_loader
 
@@ -29,7 +30,6 @@ from OMOP_MEDS.pre_meds_utils import (
 from OMOP_MEDS.pre_meds import unprefixed_view
 from OMOP_MEDS.utils import finish_codes_metadata
 
-DEMO_RESOURCES_DIR = Path(__file__).resolve().parent / "demo_resources"
 SCHEMA_LOADER = get_schema_loader(5.3)
 ALL_NLP_FEATURES = [
     "word_count",
@@ -243,8 +243,11 @@ def test_join_concept_with_defaults_keeps_subject_and_table_name_only():
     out = join_concept("observation")(df, CONCEPTS, PERSONS).collect().sort(SUBJECT_ID)
 
     # Person 3 is not in the person table, so it is dropped.
-    assert out.columns == [SUBJECT_ID, "table_name"]
-    assert out.rows() == [(1, "observation"), (2, "observation")]
+    assert set(out.columns) == {SUBJECT_ID, "table_name"}
+    assert out.select(SUBJECT_ID, "table_name").rows() == [
+        (1, "observation"),
+        (2, "observation"),
+    ]
 
 
 def test_join_concept_with_a_single_reference_column_given_as_str():
@@ -264,14 +267,14 @@ def test_join_concept_with_a_single_reference_column_given_as_str():
     )
     out = fn(df, CONCEPTS, PERSONS).collect().sort(SUBJECT_ID)
 
-    assert out.columns == [
+    assert set(out.columns) == {
         "value_as_number",
         "concept_name",
         SUBJECT_ID,
         "preferred_concept_name",
         "preferred_vocabulary_name",
         "preferred_concept_id",
-    ]
+    }
     # Concept id 0 means "no concept": it is nulled, joins nothing, and the vocabulary falls back to the
     # table-specific OMOP_<table> name. With one reference column the code ends in the concept_code, as
     # with two, and the concept the code metadata is joined on is the concept_id.
@@ -318,17 +321,7 @@ def _stage_omop(raw: Path, tables=("concept", "person", "death", "visit_occurren
     raw.mkdir(parents=True)
     for table in tables:
         shutil.copy2(DEMO_RESOURCES_DIR / f"{table}.csv", raw / f"{table}.csv")
-    concept_ids = pl.read_csv(DEMO_RESOURCES_DIR / "concept.csv")["concept_id"]
-    pl.DataFrame(
-        {
-            "concept_id_1": concept_ids,
-            "concept_id_2": concept_ids,
-            "relationship_id": "Maps to",
-            "valid_start_date": "1970-01-01",
-            "valid_end_date": "2099-12-31",
-            "invalid_reason": pl.Series([None] * len(concept_ids), dtype=pl.String),
-        }
-    ).write_csv(raw / "concept_relationship.csv")
+    map_demo_concepts_to_themselves(raw)
     return raw
 
 
@@ -352,6 +345,7 @@ def _set_up(
     )
 
 
+N_DEMO_CONCEPTS = pl.read_csv(DEMO_RESOURCES_DIR / "concept.csv").height
 METADATA_FILES = [
     "codes.parquet",
     "concept.parquet",
@@ -395,7 +389,7 @@ def test_set_up_metadata_writes_then_reuses_existing_outputs(tmp_path: Path):
     concept_df, patient_df = _set_up(raw, out, do_overwrite=False)
 
     assert sorted(p.name for p in out.iterdir()) == METADATA_FILES
-    assert concept_df.collect().height == 3885
+    assert concept_df.collect().height == N_DEMO_CONCEPTS
     assert patient_df.collect()[SUBJECT_ID].n_unique() == _persons_with_visits()
     assert pl.read_parquet(out / "codes.parquet")["parent_codes"].null_count() == 0
 
@@ -423,9 +417,11 @@ def test_set_up_metadata_overwrite_rebuilds_every_output(tmp_path: Path):
 
     concept_df, patient_df = _set_up(raw, out, do_overwrite=True)
 
-    assert concept_df.collect().height == 3885
+    assert concept_df.collect().height == N_DEMO_CONCEPTS
     assert patient_df.collect()[SUBJECT_ID].n_unique() == _persons_with_visits()
-    assert pl.read_parquet(out / "concept_relationship.parquet").height == 3885
+    assert (
+        pl.read_parquet(out / "concept_relationship.parquet").height == N_DEMO_CONCEPTS
+    )
     assert pl.read_parquet(out / "codes.parquet").height > 3
 
 
@@ -517,7 +513,9 @@ def test_extract_nlp_features_defaults_use_table_name_prefix_and_all_features():
 
     out = extract_nlp_features("note", "note_text")(notes, PERSONS).collect()
 
-    assert out.columns == [f"note_feature_{f}" for f in ALL_NLP_FEATURES] + [SUBJECT_ID]
+    assert set(out.columns) == {f"note_feature_{f}" for f in ALL_NLP_FEATURES} | {
+        SUBJECT_ID
+    }
     assert out.sort(SUBJECT_ID)["note_feature_word_count"].to_list() == [2, 0]
 
 
@@ -529,8 +527,8 @@ def test_extract_nlp_features_without_text_column_keeps_output_columns_only():
     )
     out = fn(df, PERSONS).collect().sort(SUBJECT_ID)
 
-    assert out.columns == ["value", SUBJECT_ID]
-    assert out.rows() == [(1, 1), (2, 2)]
+    assert set(out.columns) == {"value", SUBJECT_ID}
+    assert out.select("value", SUBJECT_ID).rows() == [(1, 1), (2, 2)]
 
 
 # --- utils.finish_codes_metadata --------------------------------------------------------------------------

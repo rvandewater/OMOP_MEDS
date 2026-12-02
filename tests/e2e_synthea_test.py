@@ -42,7 +42,11 @@ CACHE_DIR_ENV_VAR = "SYNTHEA_OMOP_CACHE_DIR"
 E2E_TIMEOUT_S = 10 * 60
 
 N_SUBJECTS = 28
-N_DEATHS = 3
+# The one deliberate whole-pipeline tripwire: the exact number of events of the pinned archive, so that any change
+# to what the conversion emits, anywhere, shows here (other tests pin rules, and derive counts from their input).
+# When a change is meant to alter the output, rerun `pytest -m synthea tests/e2e_synthea_test.py`, check that
+# the difference is what the change intends, set the new count and add a line to its history below.
+#
 # Identical under MEDS-Extract 0.6.2 and 0.8.0 before visit_detail events (27_056), and 30_638 before the
 # provider specialty of every visit and segment (2 x 1_791), and 34_220 before text lab results (two pairs of
 # measurements of one code and time differ only in their verbatim result, so are no longer one row), and 34_222
@@ -54,10 +58,6 @@ N_DEATHS = 3
 # Including 3 DEATH_CAUSE// events (Synthea leaves admission source and discharge destination empty) and 1_648
 # procedure //end events (every Synthea procedure has an end) before that merge.
 N_EVENTS = 35_818
-# Visits by type, from `visit_concept_id` (9201 Inpatient, 9202 Outpatient, 9203 Emergency Room). Their
-# `visit_source_concept_id` is 0, so a source-only concept lookup would code every visit as
-# `OMOP_visit_occurrence//UNK`.
-N_VISITS_BY_TYPE = {"IP": 13, "OP": 1_722, "ER": 56}
 # Static demographics carry no timestamp; every other event must have one.
 STATIC_CODE_PREFIXES = set(STATIC_PREFIXES)
 EXPECTED_CODE_PREFIXES = {
@@ -104,6 +104,22 @@ def _synthea_zip() -> Path:
         )
     part_fp.replace(zip_fp)
     return zip_fp
+
+
+def _visits_by_code(raw_input_dir: Path) -> dict[str, int]:
+    """The number of visits per `vocabulary_id//concept_code` of their `visit_concept_id` (Visit//IP, ...).
+
+    Synthea's `visit_source_concept_id` is 0, so a source-only concept lookup would code every visit as
+    `OMOP_visit_occurrence//UNK` instead.
+    """
+    visits = pl.read_csv(raw_input_dir / "visit_occurrence.csv", infer_schema=False)
+    concept = pl.read_csv(raw_input_dir / "concept.csv", infer_schema=False)
+    return dict(
+        visits.join(concept, left_on="visit_concept_id", right_on="concept_id")
+        .group_by(pl.concat_str("vocabulary_id", "concept_code", separator="//"))
+        .len()
+        .iter_rows()
+    )
 
 
 def _extract_tables(zip_fp: Path, raw_input_dir: Path) -> list[str]:
@@ -182,9 +198,11 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
         .len()
         .iter_rows()
     )
+    visits_by_code = _visits_by_code(raw_input_dir)
+    assert set(visits_by_code) == {"Visit//IP", "Visit//OP", "Visit//ER"}
     assert visit_codes == {
-        f"Visit//{visit_type}//{boundary}": n
-        for visit_type, n in N_VISITS_BY_TYPE.items()
+        f"{code}//{boundary}": n
+        for code, n in visits_by_code.items()
         for boundary in ("start", "end")
     }
     # Drug and condition codes end in the concept_code (e.g. RxNorm's), never in the OMOP concept_id.
@@ -224,7 +242,7 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
     # Every Synthea visit and segment has a provider, all of one specialty (General Practice, as free text: its
     # specialty concept is not in Synthea's concept table).
     specialty = events.filter(pl.col("code").str.contains("SPECIALTY//"))
-    n_visits = sum(N_VISITS_BY_TYPE.values())
+    n_visits = sum(visits_by_code.values())
     assert sorted(
         specialty.group_by(pl.col("code").str.extract(r"^(\w+?)//").alias("prefix"))
         .agg(pl.col("code").n_unique(), pl.len())
@@ -234,7 +252,12 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
     assert EXPECTED_CODE_PREFIXES <= prefixes, (
         f"missing: {EXPECTED_CODE_PREFIXES - prefixes}"
     )
-    assert events.filter(pl.col("code_prefix") == "MEDS_DEATH").height == N_DEATHS
+    deaths = pl.read_csv(raw_input_dir / "death.csv", infer_schema=False)
+    assert deaths.height > 0
+    assert (
+        events.filter(pl.col("code_prefix") == "MEDS_DEATH").height
+        == deaths["person_id"].n_unique()
+    )
     assert (
         events.filter(pl.col("code_prefix") == "MEDS_BIRTH")["subject_id"].n_unique()
         == N_SUBJECTS

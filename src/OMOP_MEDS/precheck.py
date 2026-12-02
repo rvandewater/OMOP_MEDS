@@ -30,7 +30,7 @@ import yaml
 from omop_schema.scan import table_name_from_path
 from pyarrow import parquet as pq
 
-from .disclosure import Disclosure
+from .disclosure import MIN_CELL, Disclosure
 from .omop_versions import (
     SUPPORTED_OMOP_VERSIONS,
     get_schema_loader,
@@ -701,7 +701,7 @@ def precheck(
     output_dir: Path | None = None,
     omop_version: str | None = None,
     exact: bool = False,
-    min_cell: int = 11,
+    min_cell: int = MIN_CELL,
 ) -> dict[str, Any]:
     """The pre-check report of the OMOP tables in `input_dir` (see the module docstring): shareable, or with
     `exact` every count (see `Disclosure`)."""
@@ -794,7 +794,7 @@ def precheck(
         missing_vocab = [t for t in VOCABULARY_TABLES if t not in tables]
         if missing_vocab:
             warnings.append(
-                f"Missing vocabulary tables {missing_vocab}: see the README."
+                f"Missing vocabulary tables {missing_vocab}: see https://rvandewater.github.io/OMOP_MEDS/convert/vocabulary/"
             )
         rows = [tables[t]["rows"] for t in converted]
         report = {
@@ -882,8 +882,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--min-cell",
         type=int,
-        default=11,
-        help="smallest count a shareable report shows (default 11)",
+        default=MIN_CELL,
+        help=f"smallest count a shareable report shows (default {MIN_CELL})",
     )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")

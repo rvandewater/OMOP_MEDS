@@ -8,5 +8,6 @@
     the keys of the pre-MEDS table configs.
 - **[Time handling](time-handling.md)**: how each event gets its time.
 - **[Differences with meds_etl_omop](meds-etl-omop.md)**: the choices that differ from the first OMOP MEDS ETL.
-- **[Upgrading](upgrading.md)**: from the `OMOP_MEDS` runner, a single pre-MEDS config, and MEDS-Extract 0.6.
+- **[Upgrading](upgrading.md)**: what changed in 0.7.0 (codes, times, values, outputs, the removed `OMOP_MEDS`
+    command) and in 0.6.0 (the runner, a single pre-MEDS config, MEDS-Extract 0.6).
 - **[API reference](../api/OMOP_MEDS/index.md)**: generated from the docstrings.

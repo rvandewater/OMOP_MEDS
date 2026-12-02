@@ -43,7 +43,7 @@ tests = ["pytest", "pytest-cov", "hydra-joblib-launcher", "requests"]
 local_parallelism = ["hydra-joblib-launcher"]
 slurm_parallelism = ["hydra-submitit-launcher"]
 large_data = ["polars[rt64]>=2.1"]
-# MEDS-Extract's `redivis` download source, for OMOP releases on Redivis such as INSPECT (see the README).
+# MEDS-Extract's `redivis` download source, for OMOP releases on Redivis such as INSPECT (docs: convert/redivis.md).
 redivis = ["MEDS-extract[redivis]"]
 # The documentation site (mkdocs.yml): `mkdocs serve`, `mkdocs build --strict`. The API reference is generated from
 # the docstrings by mkdocstrings; docs/gen_ref_pages.py lists the modules.
@@ -69,9 +69,6 @@ omop-meds-precheck = "OMOP_MEDS.precheck:main"
 OMOP_MEDS-precheck = "OMOP_MEDS.precheck:main"
 OMOP_MEDS-postcheck = "OMOP_MEDS.postcheck:main"
 omop-meds-postcheck = "OMOP_MEDS.postcheck:main"
-# Deprecated: both run `meds-extract-run spec=OMOP` with the old runner's arguments, until 0.7.0.
-MEDS_extract-OMOP = "OMOP_MEDS.__main__:main"
-OMOP_MEDS = "OMOP_MEDS.__main__:main"
 
 # The ETL is one MEDS-Extract spec, registered as `OMOP`: `meds-extract-run spec=OMOP ...`. Its OMOP steps are
 # MEDS-Extract extension stages registered below, and suMEDS's `sumeds_enrich` stage enriches the result with

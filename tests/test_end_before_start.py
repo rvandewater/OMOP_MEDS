@@ -11,8 +11,8 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from helpers import stage_visit_details
 from omop_run import run_omop
-from test_visit_detail import _stage
 
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS
 from OMOP_MEDS.postcheck import interval_counts, read_events, visit_intervals
@@ -144,7 +144,7 @@ STAGED = [
 
 def _stage_ends_before_starts(version: str, raw: Path) -> pl.DataFrame:
     """The demo with visit_detail segments, the first visits and their segments given the ends of STAGED."""
-    segments = _stage(version, raw)
+    segments = stage_visit_details(version, raw)
     ids = segments["visit_occurrence_id"].head(len(STAGED)).cast(pl.Utf8).to_list()
     cases = pl.DataFrame(
         {

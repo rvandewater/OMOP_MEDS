@@ -11,8 +11,8 @@ from pathlib import Path
 import polars as pl
 import pytest
 import yaml
+from helpers import CONFIGS, stage_demo_as
 from omop_run import run_omop
-from test_omop_versions import CONFIGS, _stage_demo_as
 
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS
 from OMOP_MEDS.postcheck import read_events
@@ -85,7 +85,7 @@ def _events(cohort: Path) -> pl.DataFrame:
 def test_an_export_without_datetimes_times_every_event_by_its_date(
     tmp_path: Path,
 ):
-    with_datetimes = _stage_demo_as("5.4", tmp_path / "raw")
+    with_datetimes = stage_demo_as("5.4", tmp_path / "raw")
     date_only = tmp_path / "raw_date_only"
     date_only.mkdir()
     for fp in with_datetimes.glob("*.csv"):

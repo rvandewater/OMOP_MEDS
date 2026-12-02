@@ -19,10 +19,7 @@ DATASET_CFG = files(__package_name__).joinpath("dataset.yaml")
 dataset_info = OmegaConf.load(DATASET_CFG)
 premeds_cfg = OmegaConf.load(PRE_MEDS_COMMON_CFG)
 
-event_config = OmegaConf.load(EVENT_CFG)
-
 __all__ = [
-    "event_config",
     "EVENT_CFG",
     "PRE_MEDS_CFG_DIR",
     "PRE_MEDS_COMMON_CFG",
