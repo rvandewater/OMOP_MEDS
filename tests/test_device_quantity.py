@@ -10,9 +10,8 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from helpers import CDM, stage_demo_as, write_export
 from omop_run import run_omop
-from test_omop_versions import CDM, _stage_demo_as
-from test_visit_detail import _write_export
 
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS
 from OMOP_MEDS.postcheck import read_events
@@ -53,7 +52,7 @@ def _text(value) -> str | None:
 
 
 def _stage(version: str, raw: Path) -> None:
-    _stage_demo_as(version, raw)
+    stage_demo_as(version, raw)
     person_id = pl.read_csv(raw / "person.csv", infer_schema=False)["person_id"][0]
     columns = [
         "device_exposure_start_date",
@@ -73,7 +72,7 @@ def _stage(version: str, raw: Path) -> None:
         # An EHR record, which billing_leak_guard leaves where it is.
         device_type_concept_id=pl.lit("32817"),
     )
-    _write_export(devices, CDM[version]["device_exposure"], raw / "device_exposure.csv")
+    write_export(devices, CDM[version]["device_exposure"], raw / "device_exposure.csv")
 
 
 @pytest.fixture(scope="module", params=SUPPORTED_OMOP_VERSIONS)

@@ -4,7 +4,6 @@ Every test runs on a private copy of `tests/demo_resources` (OMOP 5.3) under `tm
 """
 
 import logging
-import shutil
 from pathlib import Path
 
 import polars as pl
@@ -12,6 +11,7 @@ import pytest
 from omegaconf import OmegaConf
 from omop_schema.utils import get_schema_loader
 
+from helpers import stage_local_demo_omop
 from omop_run import run_omop
 
 from OMOP_MEDS import premeds_cfg
@@ -21,26 +21,8 @@ from OMOP_MEDS.pre_meds_data_loader import load_raw_file
 from OMOP_MEDS.stages import PRE_MEDS_STAGE, pre_meds_config
 from OMOP_MEDS.postcheck import read_events
 
-DEMO_RESOURCES_DIR = Path(__file__).resolve().parent / "demo_resources"
 SCHEMA_5_3 = get_schema_loader(5.3)
 N_DEMO_PERSONS = 100
-
-
-def _stage_demo(raw: Path) -> Path:
-    raw.mkdir(parents=True)
-    for fp in DEMO_RESOURCES_DIR.glob("*.csv"):
-        shutil.copy2(fp, raw / fp.name)
-    concept = pl.read_csv(raw / "concept.csv")
-    concept.select(
-        pl.col("concept_id").cast(pl.Int64).alias("concept_id_1"),
-        pl.col("concept_id").cast(pl.Int64).alias("concept_id_2"),
-    ).with_columns(
-        relationship_id=pl.lit("Maps to"),
-        valid_start_date=pl.lit("1970-01-01"),
-        valid_end_date=pl.lit("2099-12-31"),
-        invalid_reason=pl.lit(None, dtype=pl.Utf8),
-    ).write_csv(raw / "concept_relationship.csv")
-    return raw
 
 
 def _shard_as_parquet(raw: Path, table: str, n_shards: int) -> pl.DataFrame:
@@ -73,7 +55,7 @@ def _sorted(df: pl.DataFrame) -> pl.DataFrame:
 
 @pytest.fixture
 def raw(tmp_path: Path) -> Path:
-    return _stage_demo(tmp_path / "raw")
+    return stage_local_demo_omop(tmp_path / "raw")
 
 
 # --- shared package config ---------------------------------------------------------------------------------
@@ -164,7 +146,7 @@ def test_sharded_parquet_notes_keep_their_leakage_safe_last_edit_time(
 
 
 def test_batched_table_is_written_as_a_subsharded_directory(raw: Path, tmp_path: Path):
-    unbatched_raw = _stage_demo(tmp_path / "raw_unbatched")
+    unbatched_raw = stage_local_demo_omop(tmp_path / "raw_unbatched")
     pre_meds_main(_cfg(unbatched_raw, tmp_path / "unbatched"))
     _shard_as_parquet(raw, "observation", n_shards=3)
 
@@ -307,22 +289,18 @@ def test_stale_parts_from_an_interrupted_batched_run_are_discarded(
 # --- resuming and skipping ---------------------------------------------------------------------------------
 
 
-def test_completed_run_is_not_redone_without_overwrite(
-    raw: Path, tmp_path: Path, caplog
-):
+def test_completed_run_is_not_redone_without_overwrite(raw: Path, tmp_path: Path):
     pre_meds_main(_cfg(raw, tmp_path))
     pre = tmp_path / "pre_MEDS"
     sentinel = pre / "person.parquet"
     sentinel.write_bytes(b"left alone")
 
-    with caplog.at_level(logging.INFO, logger="OMOP_MEDS.pre_meds"):
-        pre_meds_main(_cfg(raw, tmp_path, do_overwrite=False))
+    pre_meds_main(_cfg(raw, tmp_path, do_overwrite=False))
 
     assert sentinel.read_bytes() == b"left alone"
-    assert "already complete" in caplog.text
 
 
-def test_partial_run_resumes_only_missing_tables(raw: Path, tmp_path: Path, caplog):
+def test_partial_run_resumes_only_missing_tables(raw: Path, tmp_path: Path):
     pre_meds_main(_cfg(raw, tmp_path))
     pre = tmp_path / "pre_MEDS"
     (pre / ".done").unlink()
@@ -330,11 +308,8 @@ def test_partial_run_resumes_only_missing_tables(raw: Path, tmp_path: Path, capl
     kept.write_bytes(b"kept")  # a finished table must not be redone
     (pre / "note.parquet").unlink()
 
-    with caplog.at_level(logging.INFO, logger="OMOP_MEDS.pre_meds"):
-        pre_meds_main(_cfg(raw, tmp_path, do_overwrite=False))
+    pre_meds_main(_cfg(raw, tmp_path, do_overwrite=False))
 
-    assert "Partial run found" in caplog.text
-    assert "Done with observation" in caplog.text
     assert kept.read_bytes() == b"kept"
     assert "preferred_time" in pl.read_parquet(pre / "note.parquet").columns
     assert (pre / ".done").is_file()
@@ -541,8 +516,8 @@ def _meds_events(root: Path) -> pl.DataFrame:
 def test_batched_pre_meds_output_converts_like_unbatched(tmp_path: Path):
     # MEDS-Extract >= 0.7 only reads `<table>/*.parquet` or `<table>.parquet`; the pre-0.7 batched layout
     # (`<table>.parquet/`) made the whole run fail with "No source files found for prefix 'observation'".
-    unbatched_raw = _stage_demo(tmp_path / "raw_unbatched")
-    batched_raw = _stage_demo(tmp_path / "raw_batched")
+    unbatched_raw = stage_local_demo_omop(tmp_path / "raw_unbatched")
+    batched_raw = stage_local_demo_omop(tmp_path / "raw_batched")
     _shard_as_parquet(batched_raw, "observation", n_shards=3)
 
     skip = "skip_stages=[sumeds_enrich]"

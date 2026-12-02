@@ -11,10 +11,9 @@ import polars as pl
 import pytest
 from dftly import Parser
 from omegaconf import OmegaConf
+from helpers import CDM, write_export
 from omop_run import run_omop
-from test_omop_versions import CDM
 from test_source_value_fallback import _stage as _stage_with_procedures
-from test_visit_detail import _write_export
 
 from OMOP_MEDS import EVENT_CFG
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS, load_pre_meds_tables
@@ -241,7 +240,7 @@ def _stage(raw: Path) -> None:
         .head(len(rows))
     )
     source_concept, value = map(list, zip(*rows))
-    _write_export(
+    write_export(
         visits.select(
             procedure_occurrence_id=pl.int_range(1, pl.len() + 1).cast(pl.String),
             person_id="person_id",

@@ -5,9 +5,8 @@ from pathlib import Path
 import polars as pl
 from OMOP_MEDS.postcheck import read_events
 import pytest
+from helpers import CDM, stage_visit_details, write_export
 from omop_run import run_omop
-from test_omop_versions import CDM
-from test_visit_detail import _stage, _write_export
 
 INTERNAL_MEDICINE = "Medicare Specialty//11"
 #: provider_id: (specialty_concept_id, specialty_source_value). Provider 1 is listed twice, as some exports do;
@@ -23,7 +22,7 @@ VISIT_PROVIDERS = ["1", "1", "2", "3"]
 
 
 def _stage_with_providers(raw: Path) -> tuple[pl.DataFrame, pl.DataFrame]:
-    segments = _stage("5.4", raw)
+    segments = stage_visit_details("5.4", raw)
     concept = pl.read_csv(raw / "concept.csv", infer_schema=False)
     specialty = pl.DataFrame(
         {
@@ -37,7 +36,7 @@ def _stage_with_providers(raw: Path) -> tuple[pl.DataFrame, pl.DataFrame]:
         }
     )
     pl.concat([concept, specialty], how="diagonal").write_csv(raw / "concept.csv")
-    _write_export(
+    write_export(
         pl.DataFrame(
             dict(
                 zip(

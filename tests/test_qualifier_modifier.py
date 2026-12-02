@@ -4,9 +4,8 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from helpers import CDM, stage_demo_as, write_export
 from omop_run import run_omop
-from test_omop_versions import CDM, _stage_demo_as
-from test_visit_detail import _write_export
 
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS
 from OMOP_MEDS.postcheck import read_events
@@ -45,7 +44,7 @@ PROCEDURES = [
 
 
 def _stage(version: str, raw: Path) -> None:
-    _stage_demo_as(version, raw)
+    stage_demo_as(version, raw)
     concept_fp = raw / "concept.csv"
     concepts = pl.read_csv(concept_fp, infer_schema=False)
     new = pl.DataFrame([QUALIFIER, MODIFIER], schema=CONCEPT_COLUMNS, orient="row")
@@ -74,7 +73,7 @@ def _stage(version: str, raw: Path) -> None:
         observation_type_concept_id=pl.lit("32817"),
         **ids,
     )
-    _write_export(observations, CDM[version]["observation"], raw / "observation.csv")
+    write_export(observations, CDM[version]["observation"], raw / "observation.csv")
 
     procedures = pl.DataFrame(
         [row[:2] for row in PROCEDURES],
@@ -85,13 +84,13 @@ def _stage(version: str, raw: Path) -> None:
         procedure_concept_id=pl.lit("2000900104"),
         procedure_date=pl.lit(date),
         procedure_datetime=pl.lit(f"{date} 09:00:0") + n,
-        # CDM 5.4+ only: _write_export leaves out what the version lacks.
+        # CDM 5.4+ only: write_export leaves out what the version lacks.
         procedure_end_date=pl.lit(date),
         procedure_end_datetime=pl.lit(f"{date} 10:00:0") + n,
         procedure_type_concept_id=pl.lit("32817"),
         **ids,
     )
-    _write_export(
+    write_export(
         procedures,
         CDM[version]["procedure_occurrence"],
         raw / "procedure_occurrence.csv",

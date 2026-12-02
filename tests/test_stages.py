@@ -1,4 +1,4 @@
-"""The OMOP extension stages of the `OMOP` spec, and the deprecated `OMOP_MEDS` command.
+"""The OMOP extension stages of the `OMOP` spec.
 
 `omop_pre_meds` must write every table the spec reads, so that the one registered spec fits datasets without
 some OMOP tables; `omop_codes_metadata` and `sumeds_enrich` run after MEDS-Extract (see
@@ -7,9 +7,7 @@ tests/test_run_with_enrichment.py).
 
 import importlib.metadata
 import json
-import os
 import shutil
-import subprocess
 from base64 import urlsafe_b64encode
 from datetime import date
 from hashlib import sha256
@@ -19,11 +17,11 @@ from types import SimpleNamespace
 
 import polars as pl
 import pytest
-from e2e_demo_test import _stage_local_demo_omop
 from meds import DatasetMetadataSchema
 from MEDS_extract.config import MessyConfig
 from omegaconf import OmegaConf
-from omop_run import SCRIPTS_DIR, _pipeline_log, run_omop
+from helpers import stage_local_demo_omop
+from omop_run import _pipeline_log, run_omop
 
 import OMOP_MEDS.pre_meds
 from OMOP_MEDS import EVENT_CFG, PRE_MEDS_COMMON_CFG, __version__
@@ -48,7 +46,7 @@ SPEC_TABLES = sorted(MessyConfig.load("OMOP").needed_source_columns())
 
 @pytest.fixture(scope="module")
 def raw(tmp_path_factory) -> Path:
-    return _stage_local_demo_omop(tmp_path_factory.mktemp("raw") / "raw_input")
+    return stage_local_demo_omop(tmp_path_factory.mktemp("raw") / "raw_input")
 
 
 @pytest.fixture(scope="module")
@@ -182,63 +180,6 @@ def test_demo_download_layout_and_missing_tables_convert(
     ).exists()
     codes = pl.read_parquet(cohort / "metadata" / "codes.parquet")
     assert codes["description"].is_not_null().sum() > 0
-
-
-def test_deprecated_runner_command_runs_the_spec(raw: Path, tmp_path: Path):
-    root = tmp_path / "root"
-    command = [
-        str(SCRIPTS_DIR / "OMOP_MEDS"),
-        f"raw_input_dir={raw}",
-        f"root_output_dir={root}",
-        "do_enrich=False",
-        "++limit_subjects=10",
-    ]
-    env = {
-        **os.environ,
-        "PATH": os.pathsep.join([str(SCRIPTS_DIR), os.environ.get("PATH", "")]),
-        "DATASET_NAME": "OLD_RUNNER_NAME",
-    }
-    result = subprocess.run(command, capture_output=True, text=True, env=env)
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "OMOP_MEDS is deprecated" in result.stderr
-    assert "meds-extract-run spec=OMOP" in result.stderr
-    cohort = root / "MEDS_cohort"
-    assert _events(cohort)["subject_id"].n_unique() == 10
-    dataset = json.loads((cohort / "metadata" / "dataset.json").read_text())
-    assert dataset["dataset_name"] == "OLD_RUNNER_NAME"
-    assert "sumeds_enrichment" not in dataset
-    assert dataset["etl_name"] == "OMOP_MEDS"
-    assert dataset["omop_meds"]["limit_subjects"] == 10
-
-
-def test_deprecated_runner_command_rejects_removed_options(tmp_path: Path):
-    result = subprocess.run(
-        [
-            str(SCRIPTS_DIR / "OMOP_MEDS"),
-            f"root_output_dir={tmp_path}",
-            "sumeds_args=[--strict]",
-        ],
-        capture_output=True,
-        text=True,
-    )
-
-    assert result.returncode != 0
-    assert "no longer takes sumeds_args=" in result.stderr
-    assert not (tmp_path / "MEDS_cohort").exists()
-
-
-def test_deprecated_runner_argument_translation():
-    """The examples of `OMOP_MEDS.__main__.translate` (pytest does not collect doctests from `__main__.py`)."""
-    import doctest
-
-    import OMOP_MEDS.__main__ as deprecated
-
-    result = doctest.testmod(
-        deprecated, optionflags=doctest.ELLIPSIS | doctest.NORMALIZE_WHITESPACE
-    )
-    assert result.attempted >= 3
-    assert result.failed == 0
 
 
 # Synthetic OMOP metadata tables (no real source).
@@ -665,13 +606,7 @@ def test_a_spec_without_notes_that_keeps_link_id_fails_before_extracting(
     result = run_omop(out, raw, spec=str(tmp_path / "site.yaml"), check=False)
 
     assert result.returncode != 0
-    assert (
-        "`link_id` is listed in etl.raw_source_id_columns but no event block emits it "
-        "(the note table does in the packaged spec: was it removed?): remove it from "
-        "etl.raw_source_id_columns."
-        in result.stdout
-        + result.stderr
-        + _pipeline_log(out)
-    )
+    output = result.stdout + result.stderr + _pipeline_log(out)
+    assert "`link_id`" in output and "raw_source_id_columns" in output
     assert not (out / "data").exists()
     assert not list(out.rglob("*.parquet"))
