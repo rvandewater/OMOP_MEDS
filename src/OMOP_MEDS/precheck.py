@@ -44,11 +44,14 @@ from .pre_meds_utils import (
     ADMISSION_ID,
     END_BEFORE_START_TABLES,
     VISIT_TABLES,
+    _has_interval_columns,
     correct_end_before_start,
     count_source_values,
+    count_end_before_start,
     get_table_path,
     known_at_visit_end,
     move_to_visit_end,
+    null_unknown_midnight,
     visit_ends,
 )
 from .stages import PRE_MEDS_DEFAULTS, VOCABULARY_TABLES, _first_row
@@ -278,9 +281,9 @@ def table_checks(
 
 def midnight_decisions(
     root: Path, schema: Any, tables: list[str], tmp: Path
-) -> list[dict]:
-    """The decisions `midnight_is_unknown_time: auto` takes, from the run's own code (`decide_unknown_midnights`)
-    with the default batching; its decision file goes to `tmp`."""
+) -> tuple[dict[str, dict], list[dict]]:
+    """The rules per table and the decisions `midnight_is_unknown_time: auto` takes, from the run's own code
+    (`decide_unknown_midnights`) with the default batching; its decision file goes to `tmp`."""
     loader = ShardedTableDataLoader(
         schema,
         chunked_tables=PRE_MEDS_DEFAULTS["pre_meds_chunked_tables"],
@@ -290,8 +293,8 @@ def midnight_decisions(
         batch_input_rows=PRE_MEDS_DEFAULTS["pre_meds_batch_input_rows"],
     )
     fps = [get_table_path(root, t) for t in tables]
-    decide_unknown_midnights(root, tmp, [fp for fp in fps if fp], loader)
-    return read_decisions(tmp) or []
+    rules = decide_unknown_midnights(root, tmp, [fp for fp in fps if fp], loader)
+    return rules, read_decisions(tmp) or []
 
 
 def visit_end_moves(
@@ -535,6 +538,56 @@ def source_value_lookup_profile(
     return {"tables": profile, "suggested_setting": setting}
 
 
+#: What the ETL does with an interval whose end precedes its start (`correct_end_before_start`).
+END_BEFORE_START_CORRECTION = (
+    "omop_pre_meds corrects these: an end time before the start is taken as unknown (often a 00:00 placeholder "
+    "on the start date), so the end falls back to the end of its date (23:59:59); an end date before the start "
+    "date is placed at the start. The counts are of the input, before that correction."
+)
+
+
+def end_before_start(
+    root: Path,
+    schema: Any,
+    tables: dict[str, int],
+    midnights: str,
+    midnight_rules: dict[str, dict],
+    disclosure: Disclosure | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Per visit table (`END_BEFORE_START_TABLES`) of `tables` (with its rows), the rows whose end precedes their
+    start, as `count_end_before_start` counts them in a run: those with an end time before the start
+    (`end_time_before_start`) and with an end date before the start date (`end_date_before_start`), as suppressed
+    counts and shares. Counted with midnights kept (`midnight_is_unknown_time: false`, the default) and, if
+    `midnights` (the recommended value) differs, with the unknown midnights nulled first, as a run with it does:
+    a midnight end nulled as unknown already falls back to the end of its date. One streaming aggregate each;
+    tables without the start and end date and datetime columns are left out."""
+    d = disclosure or Disclosure()
+    counted = {}
+    for t, prefix in END_BEFORE_START_TABLES.items():
+        fp = get_table_path(root, t)
+        if not tables.get(t) or fp is None:
+            continue
+        lf = load_raw_file(fp, schema)
+        if not _has_interval_columns(lf.collect_schema(), prefix):
+            continue
+        by_mode = {}
+        for mode in dict.fromkeys(["false", midnights]):
+            df = (
+                lf
+                if mode == "false"
+                else null_unknown_midnight(
+                    lf, None if mode == "true" else midnight_rules.get(t, {})
+                )
+            )
+            n_time, n_date = count_end_before_start(df, prefix)
+            by_mode[mode] = d.counted(
+                {"end_time_before_start": n_time, "end_date_before_start": n_date},
+                tables[t],
+            )
+        counted[t] = {"rows": tables[t], "by_midnight_is_unknown_time": by_mode}
+    return counted
+
+
 def recommend_midnights(decisions: list[dict]) -> dict[str, Any]:
     """`midnight_is_unknown_time` for the data, from the `auto` decisions of the columns and type concepts that
     have midnights: `true` when all of them fill unknown times with midnight, `false` when none does, and
@@ -697,6 +750,7 @@ def precheck(
         pre_meds = load_pre_meds_tables(chosen)
         converted = sorted(tables.keys() & {*pre_meds, "death"})
         extended = {t for t, info in tables.items() if info.get("non_cdm_columns")}
+        unreadable = set()
         for t in sorted({*converted, *POPULATED_TABLES, *extended} & tables.keys()):
             ref = list(pre_meds[t].reference_cols) if t in pre_meds else []
             pair = (
@@ -711,11 +765,19 @@ def precheck(
                     d,
                 )
             except (pl.exceptions.PolarsError, OSError, ValueError) as e:
+                unreadable.add(t)
                 # The type only: a message may quote a value.
                 warnings.append(
                     f"{t} could not be read ({type(e).__name__}); a run would fail on it too."
                 )
-        decisions = midnight_decisions(root, schema, converted, Path(tmp))
+        midnight_rules, decisions = midnight_decisions(
+            root, schema, converted, Path(tmp)
+        )
+        midnights = recommend_midnights(decisions)
+        readable = {t: tables[t]["rows"] for t in converted if t not in unreadable}
+        ends = end_before_start(
+            root, schema, readable, midnights["value"], midnight_rules, d
+        )
         fallback = source_value_fallback(
             root, schema, pre_meds, converted, disclosure=d
         )
@@ -750,10 +812,15 @@ def precheck(
                 t: bool(tables.get(t, {}).get("rows")) for t in POPULATED_TABLES
             },
             "midnight_decisions": decisions,
-            "midnights": recommend_midnights(decisions),
+            "midnights": midnights,
             "visit_end_moves": moves,
             "source_value_fallback": fallback,
             "source_value_lookup": lookup,
+            "end_before_start": (
+                {"correction": END_BEFORE_START_CORRECTION, "tables": ends}
+                if ends
+                else {}
+            ),
             "intermediate_bytes_estimate": (
                 int(sum(rows) * BYTES_PER_ROW) if None not in rows else None
             ),

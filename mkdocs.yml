@@ -26,7 +26,7 @@ nav:
       - Notes and leakage-safe note times: convert/notes.md
       - Payer periods, NLP terms and episodes: convert/optional-tables.md
       - Visits, visit_detail and care sites: convert/visits.md
-      - Lab results and drug details: convert/values.md
+      - Lab results, drug details, qualifiers and modifiers: convert/values.md
       - Record type, condition status and billing times: convert/record-type.md
       - Large datasets: convert/large-datasets.md
       - Athena fallback and suMEDS enrichment: convert/code-metadata.md

@@ -38,7 +38,6 @@ from .omop_versions import (
 from .pre_meds_utils import (
     get_table_path,
     join_concept,
-    col_selector,
     set_up_metadata,
     extract_nlp_features,
     build_preferred_event_datetime,
@@ -56,6 +55,8 @@ from .pre_meds_utils import (
     SOURCE_VALUE,
     frequent_source_values,
     source_value_lookup,
+    split_value_at_end,
+    VALUE_AT_END_TABLES,
 )
 from .unknown_times import (
     DECISIONS_FILE,
@@ -796,27 +797,12 @@ def main(cfg: DictConfig) -> None:
         # Before the table block applies: note_nlp gets its person_id, visit and time from its note.
         functions["note_nlp"] = with_parent_note(functions["note_nlp"])
 
-    if common.get("metadata_cols_to_drop", False):
-        metadata_cols_to_drop = common.get(
-            "metadata_cols_to_drop", {"columns": [], "patterns": []}
-        )
-        logger.info(metadata_cols_to_drop)
-        selector = ~col_selector(
-            columns=metadata_cols_to_drop.get("columns", []),
-            patterns=metadata_cols_to_drop.get("patterns", []),
-        )
-        allowed_output_cols = common.get("output_data_cols", [])
-        selector = (~selector) | (
-            cs.by_name(list(allowed_output_cols)) if allowed_output_cols else cs.all()
-        )
-    else:
-        selector = cs.all()
-    logger.info(selector)
-
+    # Every input column is read: the `output_data_cols` of each table block decide which reach the pre-MEDS
+    # output. Extension columns are read on purpose: the notes' last-edit times (`xtn_note_last_edit_*`), which
+    # keep notes from leaking into earlier predictions, and the columns of spec joins and site configs.
     chunked_tables = list(cfg.get("pre_meds_chunked_tables", None))
     data_loader = ShardedTableDataLoader(
         schema_loader=schema_loader,
-        selector=selector,
         chunked_tables=chunked_tables,
         batching_row_threshold=int(
             cfg.get("pre_meds_batching_row_threshold", 1_000_000)
@@ -849,7 +835,6 @@ def main(cfg: DictConfig) -> None:
         OMOP_input_dir=OMOP_input_dir,
         limit=limit,
         schema_loader=schema_loader,
-        selector=selector,
         join_on_visit=cfg.join_on_visit,
         null_midnights=lambda df: null_midnights(df, "death"),
         prefer_source=cfg.prefer_source,
@@ -992,8 +977,8 @@ def main(cfg: DictConfig) -> None:
         """Context the spec reads beyond the table's own columns. Every table gets `record_type`. A visit or
         visit_detail table gets its care site's name and its provider's specialty (`visit_specialty`), the other
         `PROVIDER_TABLES` the specialty of the event's own provider (`provider_specialty`). With
-        `billing_leak_guard`, the rows of the other tables known only at their visit's end are moved there. A CDM 5.3
-        procedure has a null end."""
+        `billing_leak_guard`, the rows of the other tables known only at their visit's end are moved there. A device
+        exposure's quantity goes to its start or its end (`split_value_at_end`). A CDM 5.3 procedure has a null end."""
         table_df = add_record_type(table_df, concept_df if record_type else None)
         if table in care_site_tables:
             table_df = maybe_join_specialty(
@@ -1009,6 +994,9 @@ def main(cfg: DictConfig) -> None:
                     cfg.get("provider_specialty", True),
                 )
             table_df = maybe_move_to_visit_end(table_df)
+        if table in VALUE_AT_END_TABLES:
+            # After the leak guard, which can move the start and end.
+            table_df = split_value_at_end(table_df, *VALUE_AT_END_TABLES[table])
         schema = table_df.collect_schema()
         if "visit_detail_id" in schema:
             table_df = table_df.with_columns(pl.col("visit_detail_id").cast(pl.Int64))
@@ -1245,9 +1233,7 @@ def main(cfg: DictConfig) -> None:
             write_through(table, columns, [list(k) for k in keys])
             continue
         # The same steps as for a table with rows, on no rows, give the table its full pre-MEDS schema.
-        empty = pl.LazyFrame(schema=table_schema.get_polars_schema(table)).select(
-            selector
-        )
+        empty = pl.LazyFrame(schema=table_schema.get_polars_schema(table))
         processed_df = join_event_context(table, fn(empty, concept_df, patient_df))
         processed_df.with_columns(table_name=pl.lit(table)).sink_parquet(
             MEDS_input_dir / f"{table}.parquet"

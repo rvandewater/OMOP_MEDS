@@ -71,9 +71,12 @@ observation:
       "unit_source_value",
       #        "qualifier_source_value",
     ]
+  # The observation's qualifier (e.g. a severity or laterality) as `qualifier_code`, the `qualifier` of the
+  # observation events: part of the observation, known when it is.
   concept_lookup_cols:
     unit_concept_id: concept_code
     value_as_concept_id: concept_name
+    qualifier_concept_id: code
   concept_cols:
     [
       "vocabulary_id",
@@ -390,6 +393,11 @@ procedure_occurrence:
       "procedure_end_date",
       "procedure_end_datetime",
     ]
+  # The procedure's modifier (e.g. a CPT/HCPCS modifier such as bilateral) as `modifier_code`, the `modifier` of
+  # the procedure events: it describes the procedure as performed. Modifiers are often billing codes; they are on
+  # the row, so billing_leak_guard (common.yaml) moves them with a billing row to the visit's end.
+  concept_lookup_cols:
+    modifier_concept_id: code
   concept_cols:
     [
       "vocabulary_id",

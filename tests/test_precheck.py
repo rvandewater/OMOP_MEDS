@@ -9,9 +9,11 @@ import polars as pl
 import pytest
 
 from OMOP_MEDS import precheck as precheck_module
+from OMOP_MEDS.disclosure import Disclosure
 from OMOP_MEDS.omop_versions import get_schema_loader
 from OMOP_MEDS.precheck import (
     describe_extension,
+    end_before_start,
     machine,
     main,
     precheck,
@@ -271,6 +273,78 @@ def test_precheck_extension_columns(synthetic: Path, tmp_path: Path, capsys):
     )
     assert "visit_concept_id: all but <11 rows" in out
     assert SECRET not in out and SECRET not in json_fp.read_text()
+
+
+def _visits_ending_before_start(fp: Path) -> None:
+    """43 visits starting at 10:00: 12 ending at 00:00 on the start date (the export's placeholder for an
+    unknown time), 11 at 08:00 that day, 5 on the day before (no end time), and 15 the next day at 09:30."""
+    day, start = date(2020, 1, 2), datetime(2020, 1, 2, 10)
+    ends = (
+        [(day, datetime(2020, 1, 2))] * 12
+        + [(day, datetime(2020, 1, 2, 8))] * 11
+        + [(date(2020, 1, 1), None)] * 5
+        + [(date(2020, 1, 3), datetime(2020, 1, 3, 9, 30))] * 15
+    )
+    pl.DataFrame(
+        {
+            "visit_occurrence_id": range(len(ends)),
+            "person_id": [1] * len(ends),
+            "admitted_from_concept_id": [0] * len(ends),
+            "visit_start_date": [day] * len(ends),
+            "visit_start_datetime": [start] * len(ends),
+            "visit_end_date": [e[0] for e in ends],
+            "visit_end_datetime": [e[1] for e in ends],
+        }
+    ).write_parquet(fp)
+
+
+def test_end_before_start_counts(tmp_path: Path):
+    """Visits ending before their start, counted as a run corrects them: with midnights kept, and with the
+    unknown midnights nulled first (a nulled midnight end falls back to the end of its date: no end before the
+    start). An absent table (visit_detail) is left out."""
+    _visits_ending_before_start(tmp_path / "visit_occurrence.parquet")
+    schema = get_schema_loader("5.4")
+    rows = {"visit_occurrence": 43, "visit_detail": 43}
+    exact = end_before_start(tmp_path, schema, rows, "true", {}, Disclosure(exact=True))
+    assert set(exact) == {"visit_occurrence"}
+    by_mode = exact["visit_occurrence"]["by_midnight_is_unknown_time"]
+    assert by_mode["false"] == {
+        "end_time_before_start": 23,
+        "end_time_before_start_share": round(23 / 43, 4),
+        "end_date_before_start": 5,
+        "end_date_before_start_share": round(5 / 43, 4),
+    }
+    assert (
+        by_mode["true"]["end_time_before_start"],
+        by_mode["true"]["end_date_before_start"],
+    ) == (11, 5)
+    # Shareable: the 5 visits ending on an earlier date are a small count, without a share.
+    shared = end_before_start(tmp_path, schema, rows, "false", {}, Disclosure())
+    assert shared["visit_occurrence"]["by_midnight_is_unknown_time"] == {
+        "false": {
+            "end_time_before_start": 23,
+            "end_time_before_start_share": round(23 / 43, 4),
+            "end_date_before_start": "<11",
+            "end_date_before_start_share": None,
+        }
+    }
+    assert end_before_start(tmp_path, schema, {}, "false", {}) == {}
+
+
+def test_precheck_end_before_start(synthetic: Path, tmp_path: Path):
+    """In the report, with the recommended `auto`: its rules judge the visits' midnight ends unknown."""
+    _visits_ending_before_start(synthetic / "visit_occurrence.parquet")
+    report = precheck(synthetic, exact=True)
+    assert report["midnights"]["value"] == "auto"
+    section = report["end_before_start"]
+    assert "23:59:59" in section["correction"]
+    by_mode = section["tables"]["visit_occurrence"]["by_midnight_is_unknown_time"]
+    assert {m: c["end_time_before_start"] for m, c in by_mode.items()} == {
+        "false": 23,
+        "auto": 11,
+    }
+    # visit_detail has no start and end columns.
+    assert "visit_detail" not in section["tables"]
 
 
 def test_distinct_estimate_above_exact_max(tmp_path: Path, monkeypatch):

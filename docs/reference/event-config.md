@@ -20,7 +20,7 @@ three parts:
 | [`visit_detail`](https://ohdsi.github.io/CommonDataModel/cdm54.html#visit_detail)                                                                             | `VISIT_DETAIL//...//start`, `//end`       |                                    | care site name (start)                           |                                             |
 | [`condition_occurrence`](https://ohdsi.github.io/CommonDataModel/cdm54.html#condition_occurrence)                                                             | `...//start`, `...//end`                  |                                    |                                                  |                                             |
 | [`drug_exposure`](https://ohdsi.github.io/CommonDataModel/cdm54.html#drug_exposure)                                                                           | `...//start`, `...//end`                  | `quantity` (start)                 | `stop_reason` (end)                              |                                             |
-| [`device_exposure`](https://ohdsi.github.io/CommonDataModel/cdm54.html#device_exposure)                                                                       | `...//start`, `...//end`                  | `quantity`                         |                                                  |                                             |
+| [`device_exposure`](https://ohdsi.github.io/CommonDataModel/cdm54.html#device_exposure)                                                                       | `...//start`, `...//end`                  | `quantity` (end, else start)       |                                                  |                                             |
 | [`procedure_occurrence`](https://ohdsi.github.io/CommonDataModel/cdm54.html#procedure_occurrence)                                                             | one event                                 | `quantity`                         |                                                  |                                             |
 | [`measurement`](https://ohdsi.github.io/CommonDataModel/cdm54.html#measurement)                                                                               | one event                                 | `value_as_number`                  | value concept name, else verbatim value          | unit concept code, else `unit_source_value` |
 | [`observation`](https://ohdsi.github.io/CommonDataModel/cdm54.html#observation)                                                                               | one event                                 | `value_as_number`                  | `value_as_string`, else the value concept's name | unit concept code, else `unit_source_value` |
@@ -33,7 +33,10 @@ three parts:
 
 Measurements also carry `value_operator`, `range_low` and `range_high`, and drug exposure starts `route`,
 `refills` and `days_supply`; see [Lab results and drug details](../convert/values.md). A condition or drug era's
-count of occurrences or exposures is known only when the era ends, so only its `//end` event carries it.
+count of occurrences or exposures is known only when the era ends, so only its `//end` event carries it. A device
+exposure's `quantity`, the number of devices it used, is likewise known only at its end: it is on the `//end` of an
+exposure that ends after it starts, and on the start of one without a later end; see
+[Device exposures](../convert/values.md#device-exposures).
 
 Visits and `visit_detail` segments also give their admission source and discharge destination
 (`ADMITTED_FROM//...` at the start, `DISCHARGED_TO//...` at the end, see

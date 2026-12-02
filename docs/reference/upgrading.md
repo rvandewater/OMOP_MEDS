@@ -19,6 +19,36 @@ Some codes are different from 0.6, so task definitions and predicates written fo
 - Condition and drug era starts no longer carry the era's count (`condition_occurrence_count`,
     `drug_exposure_count`) as `numeric_value`: it is known only when the era ends, so it is on the `//end` event
     only. A task or model that read the count from an era start must read it from the end.
+- A device exposure's `quantity` is the `numeric_value` of one event, not both
+    ([#92](https://github.com/rvandewater/OMOP_MEDS/issues/92)): of the `//end` when the exposure ends after it
+    starts (the number of devices used is known only then), else of the `//start`. Sums or counts over device
+    quantities no longer count each exposure twice; a task or model that read the quantity from a device start must
+    read it from the end. See [Device exposures](../convert/values.md#device-exposures).
+
+## `metadata_cols_to_drop` removed
+
+`configs/pre_MEDS/common.yaml` no longer has `metadata_cols_to_drop` (the patterns `(?i)xtn_`, `(?i)etl_`,
+`(?i)air_`). It was meant to drop those columns when the input tables are read, but dropped none
+([#87](https://github.com/rvandewater/OMOP_MEDS/issues/87)), so no output changes. The `output_data_cols` of each
+table block decide which columns reach the pre-MEDS tables, as before; extension columns a config uses, such as the
+notes' last-edit times, are kept, and those no config lists are left out.
+
+- A site config ([`pre_meds_config`](options.md#omop_pre_meds)) that sets `metadata_cols_to_drop` still runs; the key
+    is ignored with a warning. Remove it.
+- A top-level `output_data_cols` in a site config now fails the run: it would have kept only the columns it was meant
+    to drop. List each column in the `output_data_cols` of its table's block instead (see
+    [Keep an extension column](../tutorials/custom-config.md#worked-example-keep-an-extension-column-on-measurement)).
+- `OMOP_MEDS.pre_meds_utils.col_selector`, used only by this rule, is removed.
+
+## New event columns in 0.7.0
+
+The events have more extension columns than in 0.6 (see [MEDS output](../getting-started/output.md)): among them
+`qualifier`, an observation's qualifier, and `modifier`, a procedure's modifier (on its start and `//end` events),
+both as `vocabulary_id//concept_code`; see
+[Qualifiers and modifiers](../convert/values.md#observation-qualifiers-and-procedure-modifiers). Codes, times and the
+other columns are unchanged by them. A tool that expects the exact column set of a 0.6 build, or a site that does not
+want a column, drops it, or removes it from its own copy of the spec (see
+[Change an event](../tutorials/custom-config.md#change-an-event)).
 
 ## Source values instead of `UNK` (opt-in)
 

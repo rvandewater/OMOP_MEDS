@@ -63,6 +63,7 @@ def test_concept_lookups_of_each_versions_blocks(version):
         "observation": {
             "unit_concept_id": "concept_code",
             "value_as_concept_id": "concept_name",
+            "qualifier_concept_id": "code",
         },
         "measurement": {
             "unit_concept_id": "concept_code",
@@ -71,6 +72,7 @@ def test_concept_lookups_of_each_versions_blocks(version):
         },
         "drug_exposure": {"route_concept_id": "code"},
         "condition_occurrence": {"condition_status_concept_id": "code"},
+        "procedure_occurrence": {"modifier_concept_id": "code"},
         "specimen": {"unit_concept_id": "concept_code"},
         "dose_era": {"unit_concept_id": "concept_code"},
         "death": {"cause_concept_id": "code"},

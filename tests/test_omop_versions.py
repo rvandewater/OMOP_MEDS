@@ -185,9 +185,7 @@ def test_a_site_config_replaces_its_tables_and_settings_and_inherits_the_rest(
     tmp_path: Path,
 ):
     site = tmp_path / "site.yaml"
-    OmegaConf.save(
-        {"measurement": SITE_MEASUREMENT, "metadata_cols_to_drop": None}, site
-    )
+    OmegaConf.save({"measurement": SITE_MEASUREMENT, "known_at_visit_end": {}}, site)
 
     tables, common = load_pre_meds_config("5.4", site)
 
@@ -198,9 +196,35 @@ def test_a_site_config_replaces_its_tables_and_settings_and_inherits_the_rest(
     }
     assert OmegaConf.to_container(common) == {
         **packaged_common,
-        "metadata_cols_to_drop": None,
+        "known_at_visit_end": {},
     }
     assert OmegaConf.to_container(load_pre_meds_config("5.4")[1]) == packaged_common
+
+
+def test_a_site_config_with_metadata_cols_to_drop_warns_and_ignores_it(
+    tmp_path: Path, caplog
+):
+    # The key never dropped a column (#87); site configs written for it keep working.
+    site = tmp_path / "site.yaml"
+    drop = {"columns": [], "patterns": ["(?i)xtn_"]}
+    OmegaConf.save(
+        {"measurement": SITE_MEASUREMENT, "metadata_cols_to_drop": drop}, site
+    )
+
+    with caplog.at_level("WARNING", logger="OMOP_MEDS.omop_versions"):
+        tables, common = load_pre_meds_config("5.4", site)
+
+    assert "metadata_cols_to_drop" not in common
+    assert (
+        list(tables.measurement.output_data_cols)
+        == SITE_MEASUREMENT["output_data_cols"]
+    )
+    assert "site.yaml: `metadata_cols_to_drop` is deprecated and ignored" in caplog.text
+
+
+def test_the_packaged_config_has_no_setting_that_drops_or_selects_columns_for_every_table():
+    common = OmegaConf.load(str(PRE_MEDS_COMMON_CFG))
+    assert not {"metadata_cols_to_drop", "output_data_cols"} & set(common)
 
 
 @pytest.mark.parametrize(
@@ -213,8 +237,14 @@ def test_a_site_config_replaces_its_tables_and_settings_and_inherits_the_rest(
         ),
         pytest.param(
             {"subject_id": "pid"},
-            r"site.yaml: `subject_id` is neither .* nor a shared setting \['known_at_visit_end', 'metadata_cols_to_drop'",
+            r"site.yaml: `subject_id` is neither .* nor a shared setting \['known_at_visit_end', 'nlp_features'\]",
             id="setting_read_on_import",
+        ),
+        pytest.param(
+            # It would select columns for every table at once, and used to invert the selection (#87).
+            {"output_data_cols": ["xtn_lab_site"]},
+            r"site.yaml: a top-level `output_data_cols` is not supported: columns are kept per table",
+            id="top_level_output_data_cols",
         ),
         pytest.param(
             {"measurement": {"output_data_col": ["xtn_lab_site"]}},
