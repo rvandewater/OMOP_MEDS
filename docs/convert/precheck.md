@@ -44,9 +44,11 @@ names and the names of type concepts: never a value from a data table, nor a pat
     table (`one_vocabulary`, and the five largest such vocabularies in `by_vocabulary`), of several vocabularies
     (`several_vocabularies`, which the lookup leaves alone as ambiguous) and of none (`no_match`), suppressed like
     the other counts; only vocabulary IDs, never a value or a code. A vocabulary that matches at least 10% of those
-    rows is `suggested`, and is `possibly_chance` when less than 1% of the table's own source concepts (of its
-    concepts, for a table without a source concept column) are of it: short source values can equal codes of an
-    unrelated vocabulary, such as condition source values that are also RxNorm codes. The plausible suggestions
+    rows is `suggested`. It is `possibly_chance` when less than 1% of the concepts in the table's own concept
+    columns are of it and its matched concepts are not the site's own (concept IDs below 2,000,000,000, the OMOP
+    range for local concepts): short source values can equal codes of an unrelated vocabulary, such as condition
+    source values that are also RxNorm codes, while a site vocabulary (local procedure codes, say) is plausible even
+    when no concept column of the table uses it. The plausible suggestions
     are printed as a
     [`source_value_vocabularies`](../reference/codes.md#source-values-in-a-site-vocabulary-source_value_vocabularies)
     override to check, not added to the recommended command;

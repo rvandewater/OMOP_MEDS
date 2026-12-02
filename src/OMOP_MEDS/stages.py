@@ -285,7 +285,7 @@ def _write_settings(
     version and `tables_to_ignore` as its difference from the default; the input's tables and source and
     vocabulary versions (`_input_provenance`); the tables of the spec written as read; the registered spec
     (`_registered_spec`); the split settings; and a hash of the configs used (`_custom_config`).
-    Empty values are left out, and no paths are recorded.
+    Empty values other than options are left out, and no paths are recorded.
     """
     from . import __version__, dataset_info
     from .omop_versions import (
@@ -336,7 +336,8 @@ def _write_settings(
         for k, v in settings.items()
         if not k.startswith("pre_meds_")
         and k != "tables_to_ignore"
-        and v not in ([], {})
+        # Every option is recorded, an empty one too; other empty values are left out.
+        and (k in PRE_MEDS_DEFAULTS or v not in ([], {}))
     }
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / SETTINGS_FILE).write_text(

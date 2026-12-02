@@ -74,8 +74,10 @@ SOURCE_VALUE_SHARE = 0.05
 #: The share of a table's rows without a concept but with a source value whose value is a code of one vocabulary
 #: alone, above which the pre-check suggests declaring that vocabulary in `source_value_vocabularies`.
 LOOKUP_SHARE = 0.10
-#: A vocabulary of at least this share of a table's own source concepts is one the table plausibly uses.
+#: A vocabulary of at least this share of a table's own concepts is one the table plausibly uses.
 OWN_VOCABULARY_SHARE = 0.01
+#: Concept IDs from here up are a site's own concepts (the OMOP convention for local vocabularies).
+LOCAL_CONCEPT_ID = 2_000_000_000
 #: The vocabularies listed per table, by their share of matches.
 LOOKUP_TOP = 5
 
@@ -414,9 +416,11 @@ def source_value_lookup_profile(
     (`one_vocabulary`, and the `LOOKUP_TOP` largest by vocabulary), of several (`several_vocabularies`: ambiguous,
     never looked up) and of none (`no_match`), as `disclosure` shows them.
 
-    A vocabulary that matches at least `LOOKUP_SHARE` of those rows is `suggested`; it is `possibly_chance` when
-    the table's own concepts (its source concepts, else its concepts) do not use it (less than
-    `OWN_VOCABULARY_SHARE` of them), such as RxNorm codes that happen to equal condition source values. Only
+    A vocabulary that matches at least `LOOKUP_SHARE` of those rows is `suggested`. It is `possibly_chance` when
+    the table's own concepts (in any of its concept columns) do not use it (less than `OWN_VOCABULARY_SHARE` of
+    them) and the matched concepts are not a site's own (concept IDs below `LOCAL_CONCEPT_ID`): such as RxNorm codes
+    that happen to equal condition source values. A site vocabulary (e.g. local procedure codes) is plausible even
+    when no concept column of the table uses it. Only
     vocabulary_ids, counts and shares are reported, never a value or a code. The concept table is read lazily,
     joined only on the tables' distinct values."""
     d = disclosure or Disclosure()
@@ -453,10 +457,11 @@ def source_value_lookup_profile(
                 .agg(
                     pl.col("vocabulary_id").n_unique().alias("n_vocabularies"),
                     pl.col("vocabulary_id").first(),
+                    pl.col("concept_id").min().alias("min_concept_id"),
                 )
                 .collect(engine="streaming")
             )
-            own_cols = [ref[-1]] if ref[-1].endswith("_source_concept_id") else ref
+            own_cols = ref
             names = lf.collect_schema().names()
             own = (
                 pl.concat(
@@ -486,7 +491,7 @@ def source_value_lookup_profile(
         by_vocabulary = (
             matched.filter(pl.col("n_vocabularies") == 1)
             .group_by("vocabulary_id")
-            .agg(pl.col("rows").sum())
+            .agg(pl.col("rows").sum(), pl.col("min_concept_id").min())
             .sort(["rows", "vocabulary_id"], descending=[True, False])
         )
         own_total = int(own["rows"].sum()) if own.height else 0
@@ -494,9 +499,12 @@ def source_value_lookup_profile(
             v for v, n in own.iter_rows() if n >= OWN_VOCABULARY_SHARE * own_total
         }
         table_suggested = [
-            v for v, n in by_vocabulary.iter_rows() if n >= LOOKUP_SHARE * total
+            v for v, n, _ in by_vocabulary.iter_rows() if n >= LOOKUP_SHARE * total
         ]
-        chance = [v for v in table_suggested if v not in own_vocabularies]
+        local = {
+            v for v, _, m in by_vocabulary.iter_rows() if (m or 0) >= LOCAL_CONCEPT_ID
+        }
+        chance = [v for v in table_suggested if v not in own_vocabularies | local]
         profile[t] = (
             {"rows_without_concept_with_source_value": d.count(total)}
             | d.counted(
@@ -510,7 +518,7 @@ def source_value_lookup_profile(
             | {
                 "by_vocabulary": {
                     v: d.share(n, total)
-                    for v, n in by_vocabulary.head(LOOKUP_TOP).iter_rows()
+                    for v, n, _ in by_vocabulary.head(LOOKUP_TOP).iter_rows()
                     if d.exact or n >= d.min_cell
                 },
                 "suggested": table_suggested,

@@ -199,12 +199,14 @@ LOOKUP_PROCEDURES = [
     ("0", "P2002", 11),
     ("0", "R500", 15),
     ("0", "AMB", 12),
+    ("0", "L700", 12),
     ("0", "knee scope", 13),
 ]
 
 
 def _stage(raw: Path) -> None:
-    """The demo (OMOP 5.4) with the concepts above, an RxNorm code R500, and `LOOKUP_PROCEDURES`."""
+    """The demo (OMOP 5.4) with the concepts above, an RxNorm code R500, a code L700 of a site vocabulary
+    (concept ID of the local range) that no concept column uses, and `LOOKUP_PROCEDURES`."""
     _stage_with_procedures("5.4", raw)
     concept = pl.read_csv(raw / "concept.csv", infer_schema=False)
     new = (
@@ -212,11 +214,11 @@ def _stage(raw: Path) -> None:
         .vstack(
             pl.DataFrame(
                 {
-                    "concept_id": [300],
-                    "vocabulary_id": ["RxNorm"],
-                    "concept_code": ["R500"],
-                    "standard_concept": ["S"],
-                    "concept_name": ["name of R500"],
+                    "concept_id": [300, 2_000_000_700],
+                    "vocabulary_id": ["RxNorm", "SITE_LOCAL"],
+                    "concept_code": ["R500", "L700"],
+                    "standard_concept": ["S", None],
+                    "concept_name": ["name of R500", "name of L700"],
                 }
             ).select(CONCEPT.collect_schema().names())
         )
@@ -296,8 +298,8 @@ def test_etl_looks_up_the_declared_vocabulary_with_the_documented_override(
         "SITE_PROC//P2002": 11,
         # AMB is also a SITE_X code, but only SITE_PROC is declared, so it is unambiguous here.
         "SITE_PROC//AMB": 12,
-        # RxNorm is not declared and free text is off: UNK.
-        "OMOP_procedure_occurrence//UNK": 15 + 13,
+        # RxNorm and SITE_LOCAL are not declared and free text is off: UNK.
+        "OMOP_procedure_occurrence//UNK": 15 + 12 + 13,
     }
     assert described["SNOMED//S100"] == "name of S100"
     assert described["SITE_PROC//P2002"] == "name of P2002"
@@ -311,22 +313,22 @@ def test_precheck_suggests_the_vocabulary_and_flags_chance_matches(raw: Path):
     lookup = report["source_value_lookup"]
     procedures = lookup["tables"]["procedure_occurrence"]
 
-    assert procedures["rows_without_concept_with_source_value"] == 81
-    assert procedures["one_vocabulary"] == 56
+    assert procedures["rows_without_concept_with_source_value"] == 93
+    assert procedures["one_vocabulary"] == 68
     assert procedures["several_vocabularies"] == 12
     assert procedures["no_match"] == 13
     assert procedures["by_vocabulary"] == {
-        "SITE_PROC": round(41 / 81, 4),
-        "RxNorm": round(15 / 81, 4),
+        "SITE_PROC": round(41 / 93, 4),
+        "RxNorm": round(15 / 93, 4),
+        "SITE_LOCAL": round(12 / 93, 4),
     }
-    # SITE_PROC is the vocabulary of the table's own source concepts; RxNorm matches by chance.
-    assert procedures["suggested"] == ["SITE_PROC", "RxNorm"]
+    # SITE_PROC is the vocabulary of the table's own source concepts, SITE_LOCAL a site vocabulary (local concept
+    # IDs); RxNorm is neither, so it may match by chance and is not suggested.
+    assert procedures["suggested"] == ["SITE_PROC", "RxNorm", "SITE_LOCAL"]
     assert procedures["possibly_chance"] == ["RxNorm"]
-    assert lookup["suggested_setting"] == "{procedure_occurrence:[SITE_PROC]}"
-    assert any(
-        "source_value_vocabularies={procedure_occurrence:[SITE_PROC]}" in w
-        for w in report["warnings"]
-    )
+    setting = "{procedure_occurrence:[SITE_PROC,SITE_LOCAL]}"
+    assert lookup["suggested_setting"] == setting
+    assert any(f"source_value_vocabularies={setting}" in w for w in report["warnings"])
     text = json.dumps(report)
-    for value in ("P1001", "P2002", "R500", "AMB", "knee scope"):
+    for value in ("P1001", "P2002", "R500", "L700", "AMB", "knee scope"):
         assert value not in text
