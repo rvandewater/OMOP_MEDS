@@ -115,20 +115,18 @@ def _stage(raw: Path) -> pl.DataFrame:
 def runs(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("leak_guard")
     conditions = _stage(tmp / "raw")
-    # The guard is on by default; "unguarded" turns it off. Both turn the `record_type` column on (off by
-    # default), which these tests read.
+    # The guard is on by default; "unguarded" turns it off.
     run_omop(
         tmp / "default",
         tmp / "raw",
         "skip_stages=[sumeds_enrich]",
-        "overrides=['++stage_cfg.record_type=true']",
         env={"OMOP_VERSION": "5.4"},
     )
     run_omop(
         tmp / "unguarded",
         tmp / "raw",
         "skip_stages=[sumeds_enrich]",
-        "overrides=['++stage_cfg.billing_leak_guard=false','++stage_cfg.record_type=true']",
+        "overrides=['++stage_cfg.billing_leak_guard=false']",
         env={"OMOP_VERSION": "5.4"},
     )
     events = {run: read_events(tmp / run) for run in ("default", "unguarded")}
@@ -155,7 +153,7 @@ def test_every_event_carries_its_record_type(runs):
     # The demo's visits and deaths are EHR (32817), which its concept table lacks; its notes have note types.
     for table, code in (
         ("visit_occurrence", "//start"),
-        ("death", "MEDS_DEATH"),
+        ("person_death", "MEDS_DEATH"),
     ):
         typed = default.filter(
             (pl.col("table_name") == table) & pl.col("code").str.contains(code)
@@ -172,7 +170,7 @@ def test_record_type_can_be_turned_off(runs, tmp_path: Path, monkeypatch):
     raw = runs[0]
     monkeypatch.setenv("OMOP_VERSION", "5.4")
     pre_meds_main(pre_meds_config(raw, tmp_path, do_overwrite=True, record_type=False))
-    for table in ("condition_occurrence", "visit_occurrence", "death"):
+    for table in ("condition_occurrence", "visit_occurrence", "person_birth_death"):
         df = pl.read_parquet(tmp_path / f"{table}.parquet")
         assert df.height and df["record_type"].is_null().all(), table
     assert (
@@ -406,26 +404,3 @@ def test_the_guard_uses_visit_ends_corrected_to_not_precede_their_start(tmp_path
 
     report = precheck(raw, omop_version="5.4")
     assert report["visit_end_moves"]["condition_occurrence"]["moved"] == n
-
-
-def test_the_postcheck_verifies_the_guard(runs, tmp_path: Path):
-    """With `record_type` on, the post-check finds every guarded row at or after its visit's end. Without the
-    guard, or without the `record_type` column (off by default), it checks nothing and says so: skipped, also when
-    the concept table resolves the guard's concepts."""
-    import shutil
-
-    from OMOP_MEDS.postcheck import postcheck
-
-    raw = runs[0]
-
-    def billing_guard(cohort: Path) -> str:
-        checks = postcheck(cohort, omop_dir=raw, exact=True)["checks"]
-        return next(c["status"] for c in checks if c["id"] == "billing_guard")
-
-    assert billing_guard(raw.parent / "default") == "pass"
-    assert billing_guard(raw.parent / "unguarded") == "skipped"
-    without = tmp_path / "without_record_type"
-    shutil.copytree(raw.parent / "default", without)
-    for fp in (without / "data").rglob("*.parquet"):
-        pl.read_parquet(fp).drop("record_type").write_parquet(fp)
-    assert billing_guard(without) == "skipped"

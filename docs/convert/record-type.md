@@ -8,26 +8,10 @@ visit to that end.
 
 ## Record type: `record_type`
 
-Every OMOP clinical row says where it was recorded in its type concept, the CDM's
-[`<x>_type_concept_id`](https://ohdsi.github.io/CommonDataModel/cdm54.html#condition_occurrence) field: EHR, EHR
-billing record, claim, lab result, prescription, ...:
-
-| OMOP table             | Type concept column            |
-| ---------------------- | ------------------------------ |
-| `condition_occurrence` | `condition_type_concept_id`    |
-| `drug_exposure`        | `drug_type_concept_id`         |
-| `procedure_occurrence` | `procedure_type_concept_id`    |
-| `measurement`          | `measurement_type_concept_id`  |
-| `observation`          | `observation_type_concept_id`  |
-| `device_exposure`      | `device_type_concept_id`       |
-| `specimen`             | `specimen_type_concept_id`     |
-| `note`                 | `note_type_concept_id`         |
-| `visit_occurrence`     | `visit_type_concept_id`        |
-| `visit_detail`         | `visit_detail_type_concept_id` |
-| `death`                | `death_type_concept_id`        |
-
-With `record_type` (off by default), the events of these tables (`MEDS_DEATH` for `death`) carry that concept in the
-`record_type` [extension column](../getting-started/output.md), as `<vocabulary_id>//<concept_code>`, e.g.
+With `record_type` (on by default), every event of `condition_occurrence`, `drug_exposure`,
+`procedure_occurrence`, `measurement`, `observation`, `device_exposure`, `specimen`, `note`, `visit_occurrence`,
+`visit_detail` and `death` (`MEDS_DEATH`) carries its row's type concept in the `record_type`
+[extension column](../getting-started/output.md), as `<vocabulary_id>//<concept_code>`, e.g.
 `Type Concept//OMOP4976894` (EHR billing record). It tells a dispensed drug from an administered or prescribed one,
 and a billing diagnosis from a problem-list entry.
 
@@ -35,10 +19,7 @@ The concept is looked up in the dataset's own `concept` table, whatever its voca
 exports still use the deprecated per-domain type vocabularies (Condition Type, Drug Type, Meas Type, ...), which
 are kept as they are. A type concept missing from the concept table is kept as `concept_id//<id>` (the MIMIC-IV
 demo's concept table, for one, has no type concepts: its rows are `concept_id//32817`, EHR). Concept 0 gives null.
-Turn it on with `"overrides=['++stage_cfg.record_type=true']"`. It is off by default because it is a text column
-on almost every event: on EHRSHOT it is the largest optional column in memory, and MEDS-Extract's merge of the events
-takes noticeably longer with it. Without it there is no `record_type` column. `billing_leak_guard` reads the type
-concepts itself and works either way; the [post-check](postcheck.md) needs the column to verify the guard.
+Turn it off with `"overrides=['++stage_cfg.record_type=false']"`; the column is then null.
 
 !!! note "Leakage"
 

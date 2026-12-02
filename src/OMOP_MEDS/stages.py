@@ -35,14 +35,6 @@ logger = logging.getLogger(__name__)
 
 PRE_MEDS_STAGE = "omop_pre_meds"
 CODES_METADATA_STAGE = "omop_codes_metadata"
-#: The extension columns that exist only for an `omop_pre_meds` option: with the option off they hold no value, and
-#: `omop_codes_metadata` leaves them out of the data (`OMOP_MEDS.utils.drop_empty_columns`).
-OPTION_COLUMNS: dict[str, tuple[str, ...]] = {
-    "record_type": ("record_type",),
-    "visit_specialty": ("visit_specialty",),
-    "provider_specialty": ("provider_specialty",),
-    "episode": ("episode_object",),
-}
 #: Written by `omop_pre_meds` into its output dir: the OMOP_MEDS version and the options that built the pre-MEDS
 #: tables, which `omop_codes_metadata` records in `metadata/dataset.json`.
 SETTINGS_FILE = "omop_meds_settings.json"
@@ -90,15 +82,11 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     "visit_specialty": True,
     # Give the events of conditions, drugs, procedures, measurements, observations, devices and notes the specialty
     # of their own provider (`provider_id`, coded like `visit_specialty`) in a `provider_specialty` column. The
-    # provider is known when the event is recorded, so this does not leak. Off by default: a text column on the
-    # largest tables, it costs a lot of memory and time in MEDS-Extract's merge for a narrow use.
-    "provider_specialty": False,
+    # provider is known when the event is recorded, so this does not leak.
+    "provider_specialty": True,
     # Give every event its row's provenance, the concept of its `*_type_concept_id` (EHR, EHR billing record,
-    # claim, lab, ...), in the `record_type` column. It reveals, e.g., that a bill exists for a diagnosis. Off by
-    # default: a text column on almost every event, it costs a lot of memory and time in MEDS-Extract's merge.
-    # `billing_leak_guard` reads the type concepts itself and works either way; the post-check needs the column
-    # to verify the guard (`billing_guard`, `record_type_timing`).
-    "record_type": False,
+    # claim, lab, ...), in the `record_type` column. It reveals, e.g., that a bill exists for a diagnosis.
+    "record_type": True,
     # Move the rows known only at their visit's end (billing and claim records, diagnoses settled at discharge;
     # `known_at_visit_end` in configs/pre_MEDS/common.yaml) to max(event time, visit end): they are coded at or
     # after discharge but often dated at the visit's start, a leak into every prediction during the stay. On by
@@ -407,6 +395,9 @@ def _input_provenance(
         t: fp for t in schema.get_table_names() if (fp := get_table_path(root, t))
     }
     read = set(read)
+    # `person` and `death` are converted into `person_birth_death`.
+    if "person_birth_death" in read:
+        read |= {"person", "death"}
     converted = present.keys() & read & {*load_pre_meds_tables(omop_version), "death"}
     info = {
         "tables_converted": sorted(converted),
@@ -590,19 +581,6 @@ def _codes_metadata(cfg: DictConfig) -> None:
 
         n = fill_visit_specialty(cohort_dir)
         logger.info(f"Gave {n:,} more events their visit's provider specialty.")
-    settings_fp = pre_MEDS_dir / SETTINGS_FILE
-    options = json.loads(settings_fp.read_text()) if settings_fp.is_file() else {}
-    off_columns = [
-        c
-        for option, columns in OPTION_COLUMNS.items()
-        if not options.get(option, PRE_MEDS_DEFAULTS[option])
-        for c in columns
-    ]
-    from .utils import drop_empty_columns
-
-    left_out = drop_empty_columns(cohort_dir, off_columns)
-    if left_out:
-        logger.info(f"Left out the columns of options that are off: {left_out}.")
     codes_fp = finish_codes_metadata(cohort_dir, pre_MEDS_dir, spec_fp)
     athena_csv_dir = stage_cfg.get("athena_csv_dir")
     if athena_csv_dir and codes_fp is not None:
@@ -615,7 +593,6 @@ def _codes_metadata(cfg: DictConfig) -> None:
         pre_MEDS_dir,
         athena_fallback=bool(athena_csv_dir),
         visit_specialty_on_all_events=on_all_events,
-        columns_left_out=left_out,
     )
 
 
@@ -624,16 +601,13 @@ def record_provenance(
     pre_MEDS_dir: Path,
     athena_fallback: bool = False,
     visit_specialty_on_all_events: bool = False,
-    columns_left_out: list[str] | None = None,
 ) -> None:
     """Record in `metadata/dataset.json` which OMOP_MEDS version and settings built the dataset.
 
     MEDS-Extract names MEDS-Transforms as the ETL; this sets `etl_name`/`etl_version` to OMOP_MEDS and adds an
     `omop_meds` block: the settings `omop_pre_meds` wrote (`SETTINGS_FILE`), the MEDS-Extract and MEDS-Transforms
-    versions, whether the Athena fallback was used (never its path), whether every event of a visit got its
-    specialty (`visit_specialty_on_all_events`) and the columns of options that are off, which the data leaves out
-    (`columns_left_out`; they are also removed from the `*_columns` lists MEDS-Extract wrote). A build without
-    `dataset_version=` is
+    versions, whether the Athena fallback was used (never its path) and whether every event of a visit got its
+    specialty (`visit_specialty_on_all_events`). A build without `dataset_version=` is
     versioned by the input's `cdm_release_date`. Other keys are kept, and a re-run gives the same file.
 
     Examples:
@@ -648,7 +622,7 @@ def record_provenance(
         >>> dataset["dataset_name"], dataset["etl_name"], dataset["etl_version"] == __version__
         ('X', 'OMOP_MEDS', True)
         >>> sorted(dataset["omop_meds"])
-        ['athena_fallback', 'columns_left_out', 'meds_extract_version', 'meds_transforms_version', 'omop_meds_version', 'visit_specialty_on_all_events']
+        ['athena_fallback', 'meds_extract_version', 'meds_transforms_version', 'omop_meds_version', 'visit_specialty_on_all_events']
     """
     from importlib.metadata import version
 
@@ -675,13 +649,8 @@ def record_provenance(
         "meds_transforms_version": version("MEDS_transforms"),
         "athena_fallback": athena_fallback,
         "visit_specialty_on_all_events": visit_specialty_on_all_events,
-        "columns_left_out": sorted(columns_left_out or []),
     }
     dataset = json.loads(dataset_fp.read_text())
-    # MEDS-Extract listed the extension columns before they were left out.
-    for key, value in dataset.items():
-        if key.endswith("_columns") and isinstance(value, list):
-            dataset[key] = [c for c in value if c not in (columns_left_out or [])]
     # Without dataset_version=, the version is the spec's `unknown:<OMOP_MEDS version>`: name the source release.
     release = record.get("cdm_release_date")
     dataset_version = str(dataset.get("dataset_version"))

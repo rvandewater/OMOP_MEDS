@@ -37,7 +37,8 @@ START_OF_DAY = {
 ADDED_IN_5_4 = {("procedure_occurrence", "procedure_end")}
 #: Times resolved in pre-MEDS: birth, death and the note's last-edit-aware `preferred_time`, which NLP terms share.
 PRE_RESOLVED = {
-    ("person", "birth"),
+    ("person_birth_death", "age"),
+    ("person_birth_death", "death_time"),
     ("note", "note"),
     ("note_nlp", "note_nlp"),
 }

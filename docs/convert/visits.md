@@ -107,13 +107,11 @@ duplicated provider row cannot multiply visits (the lookup keeps one row per pro
 table gives a warning and no specialty. Turn it off with `"overrides=['++stage_cfg.visit_specialty=false']"`.
 
 The events of conditions, drugs, procedures, measurements, observations, devices and notes name their own provider
-too, often another one than the visit's. With `provider_specialty` (off by default), they carry its specialty, coded
+too, often another one than the visit's. With `provider_specialty` (on by default), they carry its specialty, coded
 the same way, in a `provider_specialty` [extension column](../getting-started/output.md); there is no event of it. The
 provider is known when the event is recorded. The `provider` table, though, holds one specialty per provider, usually
-the current one at the export, which can differ from the specialty at the time of an older event. Turn it on with
-`"overrides=['++stage_cfg.provider_specialty=true']"`. It is off by default because it is a text column on the largest
-tables: on EHRSHOT, about half of all events carry one, and MEDS-Extract's merge of the events takes noticeably longer
-with it.
+the current one at the export, which can differ from the specialty at the time of an older event. Turn it off with
+`"overrides=['++stage_cfg.provider_specialty=false']"`.
 
 To give **every event of a visit** its specialty, not only the start event, add
 `"overrides=['++stage_cfg.visit_specialty_on_all_events=true']"` (off by default). After extraction, each data shard

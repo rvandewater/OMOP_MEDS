@@ -1687,6 +1687,7 @@ def set_up_metadata(
     selector: SelectorType = cs.all(),
     null_midnights: Callable[[pl.LazyFrame], pl.LazyFrame] | None = None,
     prefer_source: bool = False,
+    record_type: bool = True,
 ) -> tuple[pl.LazyFrame, pl.LazyFrame]:
     person_out_fp = MEDS_input_dir / "person_birth_death.parquet"
     concept_out_fp = MEDS_input_dir / "concept.parquet"
@@ -1764,6 +1765,9 @@ def set_up_metadata(
             join_on_visit=join_on_visit,
             prefer_source=prefer_source,
         )
+        patient_df = patient_df.with_columns(table_name=pl.lit("person_death"))
+        # The death's provenance (`death_type_concept_id`), for the MEDS_DEATH event.
+        patient_df = add_record_type(patient_df, concept_df if record_type else None)
         patient_df.sink_parquet(person_out_fp)
 
     if concept_relationship_out_fp.is_file() and do_overwrite:

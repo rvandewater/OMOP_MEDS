@@ -89,6 +89,7 @@ when the default list is used, no `cdm_metadata` without a `metadata` table). su
         "unit"
       ],
       "other_extension_columns": [
+        "table_name",
         "source_block"
       ],
       "omop_meds": {
@@ -97,8 +98,8 @@ when the default list is used, no `cdm_metadata` without a `metadata` table). su
         "prefer_source": false,
         "midnight_is_unknown_time": false,
         "visit_specialty": true,
-        "provider_specialty": false,
-        "record_type": false,
+        "provider_specialty": true,
+        "record_type": true,
         "billing_leak_guard": true,
         "source_value_fallback": false,
         "source_value_min_count": 11,
@@ -149,12 +150,7 @@ when the default list is used, no `cdm_metadata` without a `metadata` table). su
         "meds_extract_version": "0.9.2",
         "meds_transforms_version": "0.7.3",
         "athena_fallback": false,
-        "visit_specialty_on_all_events": false,
-        "columns_left_out": [
-          "episode_object",
-          "provider_specialty",
-          "record_type"
-        ]
+        "visit_specialty_on_all_events": false
       }
     }
     ```

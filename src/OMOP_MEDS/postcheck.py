@@ -35,7 +35,6 @@ from .omop_versions import get_schema_loader
 from .pre_meds import find_omop_root, unprefixed_view
 from .pre_meds_data_loader import load_raw_file
 from .pre_meds_utils import get_table_path, join_concept_lookups
-from .utils import event_table
 
 logger = logging.getLogger(__name__)
 
@@ -144,12 +143,8 @@ def shard_files(meds_dir: Path) -> list[Path]:
 def read_events(meds_dir: Path) -> pl.DataFrame:
     """Every event of the dataset in `meds_dir` in one frame, for small datasets such as the tests' (the post-check
     itself reads one shard at a time). It fails when shards differ in their columns or types, as the post-check's
-    `shard_schemas` does: MEDS readers expect one schema. Each event's table is added as `table_name`
-    (`OMOP_MEDS.utils.event_table`) when the data has no such column, as from 0.7.0."""
-    events = pl.concat([pl.read_parquet(fp) for fp in shard_files(meds_dir)])
-    if "table_name" in events.columns:
-        return events
-    return events.with_columns(event_table(events.schema))
+    `shard_schemas` does: MEDS readers expect one schema."""
+    return pl.concat([pl.read_parquet(fp) for fp in shard_files(meds_dir)])
 
 
 def _col(schema: pl.Schema, name: str, dtype: pl.DataType = pl.String) -> pl.Expr:
@@ -516,8 +511,7 @@ def check_shard(fp: Path, meds_dir: Path, splits: pl.LazyFrame | None) -> Partia
     ]
     lf = lf.with_columns(pl.col(ids).cast(pl.Int64, strict=False))
     if "table_name" not in schema:
-        # From 0.7.0 the table is the first part of `source_block`.
-        lf = lf.with_columns(event_table(schema))
+        lf = lf.with_columns(pl.lit(None, pl.String).alias("table_name"))
         schema = lf.collect_schema()
     lf = lf.with_columns(pl.col("table_name").fill_null("<none>"))
     timed = pl.col("time").is_not_null()
@@ -943,8 +937,6 @@ def report(
             "share": d.share(g["inside"], g["n"]),
         }
     guard_on = settings.get("billing_leak_guard")
-    # Without a `record_type` column (off by default) no row can be matched to the guard's rules: nothing checked.
-    has_record_types = any(r for (_, r, _) in timing)
     resolvable = concepts_found or any(
         r and r.startswith("concept_id//") for (_, r, _) in timing
     )
@@ -954,7 +946,7 @@ def report(
             "Rows known only at their visit's end are not dated inside the stay",
             (
                 "skipped"
-                if not guard_on or not has_record_types
+                if not guard_on
                 else (
                     "fail"
                     if early_guarded
@@ -962,9 +954,8 @@ def report(
                 )
             ),
             "With billing_leak_guard on, billing and claim records and discharge diagnoses are moved to their "
-            "visit's end. Skipped when the guard was off (see record_type_timing), when the build has no "
-            "record_type column (record_type=true, off by default), or when record types cannot be matched to the "
-            "guard's concept ids (pass --omop-dir for the concept table).",
+            "visit's end. Skipped when the guard was off (see record_type_timing) or when record types cannot be "
+            "matched to the guard's concept ids (pass --omop-dir for the concept table).",
             billing_leak_guard=guard_on,
             guarded_rows_inside_their_stay=early_guarded,
         )

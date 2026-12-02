@@ -36,7 +36,7 @@ DEMO_EVENT_COLUMNS = {
     "unit",
     "visit_occurrence_id",
     "link_id",
-    # `<table>/<event>`: its first part is the OMOP table (there is no `table_name` column from 0.7.0).
+    "table_name",
     "source_block",
     # The visit's provider specialty, on visit start events (null in the demo, which has no providers).
     "visit_specialty",
@@ -47,13 +47,17 @@ DEMO_EVENT_COLUMNS = {
     "route",
     "refills",
     "days_supply",
-    # A condition's status.
+    # Each event's provenance (its `*_type_concept_id`), and a condition's status.
+    "record_type",
     "condition_status",
     # An observation's qualifier and a procedure's modifier.
     "qualifier",
     "modifier",
-    # The event's visit_detail_id (null in the demo) and, on visit starts, the previous visit. The columns of
-    # options that are off by default (`record_type`, `provider_specialty`, `episode_object`) are left out.
+    # What an episode is about; null without episode=true (the demo has no episode table).
+    "episode_object",
+    # The event's own provider's specialty and its visit_detail_id (both null in the demo) and, on visit
+    # starts, the previous visit.
+    "provider_specialty",
     "visit_detail_id",
     "preceding_visit_occurrence_id",
 }
@@ -95,11 +99,9 @@ def assert_demo_cohort(
         assert "sumeds_enrichment" not in dataset
 
     events = read_events(cohort)
-    # The shards' own columns: `read_events` adds each event's table as `table_name`, which the data does not store.
-    stored = set().union(*(pq.read_schema(fp).names for fp in data_files))
     # MEDS-Extract's internal `code_components` linkage column must not leak into the final shards.
-    assert "code_components" not in stored
-    assert stored == DEMO_EVENT_COLUMNS
+    assert "code_components" not in events.columns
+    assert set(events.columns) == DEMO_EVENT_COLUMNS
     assert events["subject_id"].n_unique() == DEMO_N_SUBJECTS
     assert events["code"].null_count() == 0
     assert (
@@ -271,12 +273,11 @@ def test_local_e2e_demo_passes_the_postcheck(
     local_demo_cohort: Path, local_demo_events: pl.DataFrame
 ):
     """The timing rules the conversion promises hold on its output (`omop-meds-postcheck`, run after the fact on
-    real builds). `billing_guard` needs the `record_type` column, off by default (see
-    `test_record_type_leak_guard::test_the_postcheck_verifies_the_guard`)."""
+    real builds), with billing_leak_guard on by default."""
     report = postcheck(local_demo_cohort, exact=True)
     assert failures(report) == []
     status = {c["id"]: c["status"] for c in report["checks"]}
-    assert status["billing_guard"] == "skipped"
+    assert status["billing_guard"] == "pass"
     assert status["context_at_anchor"] == "pass"
     assert report["profile"]["events"] == local_demo_events.height
 

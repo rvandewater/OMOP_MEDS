@@ -47,8 +47,7 @@ guard's move), which would let a bug in it pass its own check.
 `billing_guard` reads the guard's rules from `dataset.json` and builds the codes their concepts get as the conversion
 does: `concept_id//32821` for a concept the export's concept table lacks, else, with `--omop-dir`, the concept's
 `vocabulary_id//concept_code` (`Type Concept//OMOP4976894`). Without either, the check is skipped and
-`record_type_timing` still shows where each record type lies. Both need the `record_type` column, which a build has
-only with [`record_type=true`](record-type.md#record-type-record_type) (off by default); without it they are skipped.
+`record_type_timing` still shows where each record type lies.
 
 What a finished dataset cannot show is left to the tests and to the pre-check: whether a note's last edit was used
 (the edit time is not in the output), which midnights were unknown, how many rows the guard moved (the pre-check's

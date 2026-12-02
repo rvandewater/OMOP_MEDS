@@ -115,12 +115,11 @@ def test_off_adds_no_specialty_and_changes_nothing_else(runs):
     _, events, _ = runs
     on, off = events["on"], events["off"]
     assert not off["code"].str.contains("SPECIALTY//").any()
-    # The option's column is left out of the data, not written empty.
-    assert "visit_specialty" not in off.columns
+    assert off["visit_specialty"].is_null().all()
     without = on.filter(~pl.col("code").str.contains("SPECIALTY//")).drop(
         "visit_specialty"
     )
-    assert without.sort(pl.all()).equals(off.sort(pl.all()))
+    assert without.sort(pl.all()).equals(off.drop("visit_specialty").sort(pl.all()))
 
 
 def test_specialty_codes_are_described(runs):

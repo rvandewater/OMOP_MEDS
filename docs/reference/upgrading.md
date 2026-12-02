@@ -110,21 +110,6 @@ for a 0.6 build need checking. Every OMOP version (5.3, 5.4 and 5.5) is affected
     `modifier` ([#112](https://github.com/rvandewater/OMOP_MEDS/pull/112)). A tool that expects the column set of a
     0.6 build drops them, or a site removes them from its own copy of the spec (see
     [Change an event](../tutorials/custom-config.md#change-an-event)).
-- **Option columns only when their option is on**: `record_type` and `provider_specialty` are off by default (text
-    columns on most events, they cost memory and time in MEDS-Extract's merge), and so is `episode_object` (with
-    `episode`). The column of an option that is off is left out of `data/`, not written empty, and
-    `dataset.json` names it in `omop_meds.columns_left_out`. Turn them on with
-    `"overrides=['++stage_cfg.record_type=true','++stage_cfg.provider_specialty=true']"`. MEDS-Extract merges
-    identical events, so events that differed only in these columns (the same code at the same time from two
-    record types, providers or tables) are now one event: on EHRSHOT, 0.7% fewer events, 0.4% of them from
-    `record_type`.
-- **No `table_name` column**: an event's OMOP table is the first part of MEDS-Extract's `source_block`
-    (`<table>/<event>`, e.g. `condition_occurrence/condition_end`), which every event already had; leaving the
-    duplicate out saves memory and time in MEDS-Extract's merge. Birth and gender come from the `person` block
-    (`person/birth`, `person/gender`) and deaths from the `death` block (`death/death`), the tables they are read
-    from, instead of a combined `person_birth_death` block. An ACES predicate that filtered on `table_name` filters on
-    `source_block` instead, e.g. `source_block: "^condition_occurrence/"`; a site's copy of the spec drops its
-    `table_name:` lines and moves the `MEDS_BIRTH`, `GENDER` and `MEDS_DEATH` events the same way.
 - **`codes.parquet` has one row per code** ([#56](https://github.com/rvandewater/OMOP_MEDS/pull/56)): `table_name` is
     replaced by `tables`, the sorted list of the tables the code comes from, and `occurrence_count` is summed over
     them.
@@ -180,8 +165,8 @@ for a 0.6 build need checking. Every OMOP version (5.3, 5.4 and 5.5) is affected
 
     See [OMOP CDM versions](../convert/omop-versions.md#the-same-columns-from-every-version).
 
-- **New `omop_pre_meds` options**, all recorded in `dataset.json`: `visit_specialty` and `billing_leak_guard` (on
-    by default), `provider_specialty`, `record_type`, `midnight_is_unknown_time`, `source_value_fallback`,
+- **New `omop_pre_meds` options**, all recorded in `dataset.json`: `visit_specialty`, `provider_specialty`,
+    `record_type` and `billing_leak_guard` (on by default), `midnight_is_unknown_time`, `source_value_fallback`,
     `source_value_min_count`, `source_value_vocabularies`, `pre_meds_config`, `payer_plan_period`, `note_nlp` and
     `episode`; and `visit_specialty_on_all_events` of `omop_codes_metadata`. See [Stage options](options.md).
     `payer_plan_period` and `note_nlp` left the default `tables_to_ignore`: present but off, they are listed in

@@ -1,8 +1,6 @@
 import logging
 import os
-from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
 import polars as pl
 import pyarrow as pa
@@ -46,8 +44,8 @@ def finish_codes_metadata(
     Each code is linked to the OMOP concept it was built from (see `code_concept_links`) and gets that
     concept's `concept_name` as description and, as parent codes, the `vocabulary_id//concept_code` of
     every concept it "Maps to" in the source `concept_relationship` table (`extract_codes_metadata`).
-    Each code is listed once, with its occurrence count over all tables and the sorted names of the OMOP tables
-    it occurs in (`tables`, from `event_table`; null when the data names no table).
+    Each code is listed once, with its occurrence count over all tables and the sorted names of the tables
+    it occurs in (`tables`; null for codes without a `table_name`, such as literal codes).
 
     Returns:
         The path of the written file, or None when the pre-MEDS concept metadata is missing.
@@ -63,9 +61,9 @@ def finish_codes_metadata(
         event_cfg_path = EVENT_CFG
 
     logger.info(f"Writing code metadata from {codes_source} to {codes_dest}")
-    data = pl.scan_parquet(MEDS_cohort_dir / "data/**/*.parquet")
     collected = (
-        data.select("code", event_table(data.collect_schema()))
+        pl.scan_parquet(MEDS_cohort_dir / "data/**/*.parquet")
+        .select(["code", "table_name"])
         .group_by("code")
         .agg(
             pl.len().alias("occurrence_count"),
@@ -121,26 +119,6 @@ def source_value_description(code: pl.Expr) -> pl.Expr:
     )
 
 
-def event_table(schema: pl.Schema | Mapping[str, Any]) -> pl.Expr:
-    """The OMOP table each event comes from, as `table_name`: the first part of MEDS-Extract's `source_block`
-    (`<table>/<event>`, the spec block that made the event), or the `table_name` column of builds before 0.7.0,
-    which wrote it. Null without either.
-
-    Examples:
-        >>> df = pl.DataFrame({"source_block": ["person/birth", "death/death", "visit_occurrence/visit_end"]})
-        >>> df.select(event_table(df.schema))["table_name"].to_list()
-        ['person', 'death', 'visit_occurrence']
-        >>> old = pl.DataFrame({"table_name": ["person_death"], "source_block": ["person_birth_death/age"]})
-        >>> old.select(event_table(old.schema))["table_name"].to_list()
-        ['person_death']
-    """
-    if "table_name" in schema:
-        return pl.col("table_name")
-    if "source_block" in schema:
-        return pl.col("source_block").str.extract(r"^([^/]+)/", 1).alias("table_name")
-    return pl.lit(None, pl.String).alias("table_name")
-
-
 def fill_visit_specialty(cohort_dir: Path) -> int:
     """Give every event of a visit the visit's provider specialty in `visit_specialty`; returns how many events
     got one.
@@ -162,8 +140,7 @@ def fill_visit_specialty(cohort_dir: Path) -> int:
         ...         "code": ["Visit//IP//start", "LOINC//1", "VISIT_DETAIL//Visit//IP//start", "LOINC//2", "X"],
         ...         "visit_occurrence_id": [7, 7, 7, 8, None],
         ...         "visit_specialty": ["Medicare Specialty//11", None, "NUCC//X", None, None],
-        ...         "source_block": ["visit_occurrence/visit", "measurement/measurement", "visit_detail/visit_detail",
-        ...                          "measurement/measurement", "person/gender"],
+        ...         "table_name": ["visit_occurrence", "measurement", "visit_detail", "measurement", "person"],
         ...     }).write_parquet(fp)
         ...     n = fill_visit_specialty(Path(d))
         ...     out = pl.read_parquet(fp)
@@ -173,12 +150,13 @@ def fill_visit_specialty(cohort_dir: Path) -> int:
     filled = 0
     for fp in sorted((cohort_dir / "data").rglob("*.parquet")):
         df = pl.scan_parquet(fp)
-        schema = df.collect_schema()
-        if not {"visit_specialty", "visit_occurrence_id"} <= set(schema.names()):
+        if not {"visit_specialty", "visit_occurrence_id", "table_name"} <= set(
+            df.collect_schema().names()
+        ):
             continue
         visits = (
             df.filter(
-                (event_table(schema) == "visit_occurrence")
+                (pl.col("table_name") == "visit_occurrence")
                 & pl.col("visit_specialty").is_not_null()
             )
             .group_by("visit_occurrence_id")
@@ -198,66 +176,6 @@ def fill_visit_specialty(cohort_dir: Path) -> int:
         out.drop("_visit_specialty", "_filled").sink_parquet(tmp_fp)
         os.replace(tmp_fp, fp)
     return filled
-
-
-def drop_empty_columns(cohort_dir: Path, columns: list[str]) -> list[str]:
-    """Leave `columns` out of every data shard when no event has a value in them; returns the columns left out.
-
-    For the extension columns of `omop_pre_meds` options that are off (`OMOP_MEDS.stages.OPTION_COLUMNS`): the
-    spec names them on every run, so MEDS-Extract writes them, all null, when their option is off. A column that
-    has a value somewhere (e.g. a site's spec fills it another way) is kept, with a warning. Each shard is
-    rewritten without them in place (to a temporary file, then swapped in), keeping its row order; only the
-    columns' null flags are read to decide.
-
-    Examples:
-        >>> import tempfile
-        >>> with tempfile.TemporaryDirectory() as d:
-        ...     fp = Path(d, "data", "train", "0.parquet")
-        ...     fp.parent.mkdir(parents=True)
-        ...     pl.DataFrame({"subject_id": [1, 2], "code": ["A", "B"], "provider_specialty": [None, None],
-        ...                   "record_type": ["X", None]}, schema_overrides={"provider_specialty": pl.String}
-        ...     ).write_parquet(fp)
-        ...     left_out = drop_empty_columns(Path(d), ["provider_specialty", "record_type", "absent"])
-        ...     columns = pl.read_parquet(fp).columns
-        >>> left_out, columns
-        (['provider_specialty'], ['subject_id', 'code', 'record_type'])
-    """
-    shards = sorted((cohort_dir / "data").rglob("*.parquet"))
-    present = [
-        c for c in columns if any(c in pl.read_parquet_schema(fp) for fp in shards)
-    ]
-    if not present:
-        return []
-    filled = (
-        pl.concat(
-            [
-                pl.scan_parquet(fp).select(
-                    pl.col(c).is_not_null().any()
-                    if c in pl.read_parquet_schema(fp)
-                    else pl.lit(False).alias(c)
-                    for c in present
-                )
-                for fp in shards
-            ]
-        )
-        .select(pl.all().any())
-        .collect()
-        .row(0, named=True)
-    )
-    kept = [c for c in present if filled[c]]
-    if kept:
-        logger.warning(
-            f"Keeping {kept} although their option is off: some events have a value in them (a site spec?)."
-        )
-    drop = [c for c in present if not filled[c]]
-    if drop:
-        for fp in shards:
-            here = [c for c in drop if c in pl.read_parquet_schema(fp)]
-            if here:
-                tmp_fp = fp.with_name(f".{fp.name}.tmp")
-                pl.scan_parquet(fp).drop(here).sink_parquet(tmp_fp)
-                os.replace(tmp_fp, fp)
-    return drop
 
 
 def code_concept_links(pre_MEDS_dir: Path, event_cfg) -> pl.DataFrame:
@@ -283,7 +201,7 @@ def code_concept_links(pre_MEDS_dir: Path, event_cfg) -> pl.DataFrame:
         ...     "drug_era": {"drug_era": {
         ...         "code": 'f"DRUG_ERA//{$preferred_vocabulary_name}//{$preferred_concept_name}//start"',
         ...         "time": "$drug_era_start_date"}},
-        ...     "death": {"death": {"code": "MEDS_DEATH", "time": "$death_date"}},
+        ...     "person_birth_death": {"death": {"code": "MEDS_DEATH", "time": "$date_of_death"}},
         ... }
         >>> with tempfile.TemporaryDirectory() as d:
         ...     pl.DataFrame({

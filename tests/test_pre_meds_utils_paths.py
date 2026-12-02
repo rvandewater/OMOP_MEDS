@@ -435,6 +435,7 @@ def test_set_up_metadata_without_death_table_has_no_deaths(tmp_path: Path):
 
     assert patients.height == _persons_with_visits()
     assert patients["date_of_death"].null_count() == patients.height
+    assert patients["table_name"].unique().to_list() == ["person_death"]
 
 
 @pytest.mark.parametrize("prefer_source", [False, True])

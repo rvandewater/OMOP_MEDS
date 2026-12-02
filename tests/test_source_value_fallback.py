@@ -16,7 +16,7 @@ from sumeds.testing import stage_overrides, write_ontology_source
 
 from OMOP_MEDS import EVENT_CFG
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS, load_pre_meds_tables
-from OMOP_MEDS.postcheck import postcheck, read_events
+from OMOP_MEDS.postcheck import postcheck
 from OMOP_MEDS.pre_meds import main as pre_meds_main
 from OMOP_MEDS.pre_meds_utils import SUBJECT_ID, frequent_source_values, join_concept
 from OMOP_MEDS.precheck import precheck
@@ -233,7 +233,7 @@ def etl(tmp_path_factory):
 
 def test_etl_codes_and_describes_source_values(etl: Path):
     out = etl / "out"
-    data = read_events(out)
+    data = pl.read_parquet(out / "data" / "**" / "*.parquet")
     counts = dict(
         data.filter(pl.col("table_name") == "procedure_occurrence")
         .group_by("code")
