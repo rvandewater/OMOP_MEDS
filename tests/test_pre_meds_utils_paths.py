@@ -20,7 +20,6 @@ from OMOP_MEDS.pre_meds_utils import (
     SUBJECT_ID,
     build_preferred_event_datetime,
     calculate_nlp_features,
-    col_selector,
     extract_nlp_features,
     get_patient_link,
     get_table_path,
@@ -285,39 +284,6 @@ def test_join_concept_with_a_single_reference_column_given_as_str():
         ("Heart rate", "8867-4", "LOINC", 10),
         (None, None, "OMOP_observation", None),
     ]
-
-
-# --- col_selector -----------------------------------------------------------------------------------------
-
-WIDE = pl.DataFrame(
-    {
-        "person_id": [1],
-        "visit_id": [2],
-        "x_source_value": ["a"],
-        "y_source_value": ["b"],
-    }
-)
-
-
-def test_col_selector_requires_columns_or_patterns():
-    with pytest.raises(ValueError, match="Provide at least one of"):
-        col_selector()
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "expected"),
-    [
-        ({"columns": ["person_id", "visit_id"]}, ["person_id", "visit_id"]),
-        ({"patterns": "_source_value$"}, ["x_source_value", "y_source_value"]),
-        (
-            {"columns": ["person_id"], "patterns": ["^x_", "^y_"]},
-            ["person_id", "x_source_value", "y_source_value"],
-        ),
-    ],
-    ids=["columns", "str_pattern", "columns_and_patterns"],
-)
-def test_col_selector_selects_by_name_and_pattern(kwargs, expected):
-    assert WIDE.select(col_selector(**kwargs)).columns == expected
 
 
 # --- the MIMIC-IV OMOP demo's 2b_ prefix ------------------------------------------------------------------

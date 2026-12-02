@@ -255,9 +255,10 @@ your site, write a **site pre-MEDS config** and point the `pre_meds_config` opti
 
 - **A table block replaces that table's whole block.** Copy the packaged block and edit it; a key you leave out is
     gone, not inherited. Every table the file does not name keeps its packaged block.
-- **A shared setting replaces that setting of `common.yaml`**: `metadata_cols_to_drop`, `output_data_cols` or
-    `nlp_features`. The other shared settings (`subject_id`, `admission_id`, `raw_data_extensions`) cannot be
-    changed.
+- **A shared setting replaces that setting of `common.yaml`**: `nlp_features` or `known_at_visit_end`. The other
+    shared settings (`subject_id`, `admission_id`, `raw_data_extensions`) cannot be changed. Columns are kept per
+    table, so a top-level `output_data_cols` fails the run; the former `metadata_cols_to_drop` is ignored with a
+    warning.
 - **Anything else fails the run**, naming the file and the key: a table the packaged config lacks (such as
     `episode`, or a misspelled `measurements`), a block key not in [the table block keys](../reference/options.md#pre-meds-table-configs),
     or another shared setting. A site file cannot add a table; read other tables with

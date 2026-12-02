@@ -127,7 +127,11 @@ last-edit times, and the columns `note_nlp` gets from its parent note) are left 
 `datetime_resolver` columns, fails the run instead, as no event of the table would get its concept or its time.
 
 `configs/pre_MEDS/common.yaml` holds the settings shared by every version: `subject_id` (`person_id`),
-`admission_id` (`visit_occurrence_id`), `raw_data_extensions`, `metadata_cols_to_drop`, the optional
-`output_data_cols` and `nlp_features`, and the `known_at_visit_end` rules of `billing_leak_guard`. A site file given as
-[`pre_meds_config`](#omop_pre_meds) may replace table blocks and the last four settings
-(`OMOP_MEDS.omop_versions.load_pre_meds_config`).
+`admission_id` (`visit_occurrence_id`), `raw_data_extensions`, the optional `nlp_features`, and the
+`known_at_visit_end` rules of `billing_leak_guard`. A site file given as [`pre_meds_config`](#omop_pre_meds) may
+replace table blocks and the last two settings (`OMOP_MEDS.omop_versions.load_pre_meds_config`).
+
+Every column of an input table is read, extension columns (`xtn_`, `etl_`, ...) included; only the columns its
+block's `output_data_cols` lists reach the pre-MEDS table. There is no setting that keeps or drops columns for every
+table at once: a top-level `output_data_cols` fails the run, and `metadata_cols_to_drop`, which never dropped a
+column, is ignored with a warning (see [Upgrading](upgrading.md#metadata_cols_to_drop-removed)).
