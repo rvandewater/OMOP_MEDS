@@ -1,8 +1,7 @@
 """What the pre-check's and the post-check's reports show of their counts: everything, or what can be shared.
 
-Both reports hold aggregates only. A shareable report (the default) also applies small-cell suppression, so that
-no count from 1 to `min_cell - 1` can be read from it, directly or from other numbers it shows; an exact report
-(`--exact`) shows every count, to be read where the data is.
+Both reports hold aggregates only. The default applies small-cell suppression to individual metrics. Comparing
+totals across metrics or reports can still reveal small counts. An exact report (`--exact`) shows every count.
 """
 
 from __future__ import annotations
@@ -16,7 +15,7 @@ from typing import Any
 #: The smallest count a shareable report shows: smaller ones are suppressed (the common small-cell rule).
 MIN_CELL = 11
 
-SOURCE_TEXT = re.compile(r"(_source_value|_SOURCE)//.*$")
+SOURCE_TEXT = re.compile(r"(_source_value|_SOURCE)//.*$", re.DOTALL)
 
 
 class Disclosure:
@@ -124,7 +123,7 @@ class Disclosure:
         if self.exact:
             return (
                 "exact: exact counts and all names and text. Keep it where the data is; do not share it or paste it "
-                "into outside services. Without --exact, the report is shareable."
+                "into outside services. Without --exact, small-cell suppression applies."
             )
         m = self.min_cell
         hidden = [
@@ -132,4 +131,7 @@ class Disclosure:
             f"shares of fewer than {m} rows hidden",
             *also,
         ]
-        return f"shareable: {', '.join(hidden)}. Check your data use agreement before sharing."
+        return (
+            f"shareable: {', '.join(hidden)}. Related totals can reveal suppressed counts. "
+            "Check your data use agreement before sharing."
+        )

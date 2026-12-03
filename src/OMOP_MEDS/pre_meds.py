@@ -57,6 +57,7 @@ from .pre_meds_utils import (
     frequent_source_values,
     source_value_lookup,
     split_value_at_end,
+    sink_parquet_atomic,
     VALUE_AT_END_TABLES,
 )
 from .unknown_times import (
@@ -1018,7 +1019,7 @@ def main(cfg: DictConfig) -> None:
             pl.col(c).cast(pl.Int64) for c in ids
         )
         out_fp = MEDS_input_dir / f"{table}.parquet"
-        df.sink_parquet(out_fp)
+        sink_parquet_atomic(df, out_fp)
         logger.info(f"Wrote {table} as read, for the spec: columns {columns or 'all'}.")
         for key in keys:
             repeats = pl.scan_parquet(out_fp).select(
@@ -1161,20 +1162,20 @@ def main(cfg: DictConfig) -> None:
                 )
                 continue
 
-            processed_df = fn(df, concept_df, patient_df)
-            if processed_df.limit(1).collect().is_empty():
+            processed_df = join_event_context(
+                tbl_prefix, fn(df, concept_df, patient_df)
+            ).with_columns(table_name=pl.lit(tbl_prefix))
+            rows = sink_parquet_atomic(
+                processed_df, out_fp, row_group_size=128_000, skip_empty=True
+            )
+            if not rows:
                 logger.warning(
                     f"Skipping {tbl_prefix} as it is empty after preprocessing (potentially due to filtering subjects)."
                 )
                 continue
-            # Only left joins and new columns: the context keeps the rows, so the table is still not empty.
-            processed_df = join_event_context(tbl_prefix, processed_df)
-            processed_df = processed_df.with_columns(table_name=pl.lit(tbl_prefix))
-            processed_df.sink_parquet(out_fp, row_group_size=128_000)
 
-            # The row count from the written file's footer, not from running the plan again.
             logger.info(
-                f"Processed and wrote {pq.ParquetFile(out_fp).metadata.num_rows:,} rows to "
+                f"Processed and wrote {rows:,} rows to "
                 f"{str(out_fp.resolve())} in {datetime.now() - st}"
             )
         log_end_before_start(tbl_prefix)
@@ -1212,8 +1213,9 @@ def main(cfg: DictConfig) -> None:
         # The same steps as for a table with rows, on no rows, give the table its full pre-MEDS schema.
         empty = pl.LazyFrame(schema=table_schema.get_polars_schema(table))
         processed_df = join_event_context(table, fn(empty, concept_df, patient_df))
-        processed_df.with_columns(table_name=pl.lit(table)).sink_parquet(
-            MEDS_input_dir / f"{table}.parquet"
+        sink_parquet_atomic(
+            processed_df.with_columns(table_name=pl.lit(table)),
+            MEDS_input_dir / f"{table}.parquet",
         )
         logger.info(f"Wrote {table} without rows, as the input has none or it is off.")
 

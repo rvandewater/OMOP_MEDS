@@ -445,7 +445,7 @@ def test_the_shareable_report_hides_what_the_exact_one_shows(tmp_path: Path):
                 d(2020, 3, 3, h),
                 text,
                 "visit_occurrence",
-                record_type="record_type_source_value//Ward 7",
+                record_type="record_type_source_value//Ward 7\nsecond line",
             )
             for h in range(12)
         ],
@@ -471,9 +471,8 @@ def test_the_shareable_report_hides_what_the_exact_one_shows(tmp_path: Path):
 
     shared, exact = postcheck(root), postcheck(root, exact=True)
     dumped = json.dumps(shared)
-    assert (
-        "Who's clinic" not in dumped and "Ward 7" not in dumped and "g/dL" not in dumped
-    )
+    for private in ("Who's clinic", "Ward 7", "second line", "g/dL"):
+        assert private not in dumped
     assert shared["disclosure"].startswith("shareable")
     assert shared["profile"]["codes"]["visit_occurrence"]["top"] == {}
     assert shared["profile"]["codes"]["measurement"]["top"] == {"LOINC//718-7": 15}
@@ -490,7 +489,8 @@ def test_the_shareable_report_hides_what_the_exact_one_shows(tmp_path: Path):
     assert shared["profile"]["tables"]["measurement"]["years"] == "2020-2020"
 
     dumped = json.dumps(exact)
-    assert "Who's clinic" in dumped and "Ward 7" in dumped and "g/dL" in dumped
+    for private in ("Who's clinic", "Ward 7", "second line", "g/dL"):
+        assert private in dumped
     assert exact["disclosure"].startswith("exact")
     assert exact["profile"]["tables"]["measurement"]["years"] == "1950-2020"
     assert exact["profile"]["codes"]["visit_occurrence"]["top"][text] == 12

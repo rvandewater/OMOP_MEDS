@@ -100,6 +100,16 @@ def test_iter_table_batches_per_shard_mode(tmp_path: Path):
     assert [b.select(pl.len()).collect().item(0, 0) for b in batches] == [3, 4, 5]
 
 
+def test_mixed_directory_uses_csv_with_batching_enabled(tmp_path: Path):
+    table_dir = _write_parquet_shards(tmp_path, "measurement", [3, 4])
+    (table_dir / "export.CSV").write_text("person_id,value\n42,7\n")
+    loader = _build_loader(["measurement"], batching_row_threshold=0)
+
+    assert not loader.should_batch("measurement", table_dir)
+    (batch,) = loader.iter_table_batches("measurement", table_dir)
+    assert batch.collect().rows() == [(42, 7)]
+
+
 def test_iter_table_batches_by_shards_mode(tmp_path: Path):
     table_dir = _write_parquet_shards(tmp_path, "measurement", [2, 2, 2, 2, 2])
     loader = _build_loader(

@@ -25,14 +25,18 @@ def _parquet_rows(path: Path) -> int | None:
         return None
 
 
-def _is_parquet_shard_directory(fp: Path) -> bool:
-    """Whether `fp` is a directory read from its Parquet shards (a directory with CSV shards is read as CSV)."""
-    if not fp.is_dir():
-        return False
-    names = [p.name.lower() for p in fp.glob("**/*") if p.is_file()]
-    return not any(n.endswith((".csv", ".csv.gz")) for n in names) and any(
-        n.endswith(".parquet") for n in names
-    )
+def _parquet_shards(directory: Path) -> list[Path]:
+    """List Parquet shards only when scan_table would read them, applying its CSV precedence."""
+    shards = []
+    for path in directory.rglob("*"):
+        if not path.is_file():
+            continue
+        name = path.name.lower()
+        if name.endswith((".csv", ".csv.gz")):
+            return []
+        if name.endswith(".parquet"):
+            shards.append(path)
+    return sorted(shards)
 
 
 def load_raw_file(
@@ -58,7 +62,7 @@ def load_raw_file(
     # Parquet shards of large exports drift in type from shard to shard, so they are cast permissively, and
     # given every schema column, as before; CSV values and single files must parse. Columns outside the schema,
     # such as the note last-edit times that keep notes from leaking, are kept either way.
-    shard_directory = _is_parquet_shard_directory(fp)
+    shard_directory = fp.is_dir() and bool(_parquet_shards(fp))
     return scan_table(
         fp,
         schema_loader,
@@ -115,7 +119,7 @@ class ShardedTableDataLoader:
 
     def should_batch(self, table_name: str, fp: Path) -> bool:
         """Return whether batching should be used for this table/path."""
-        if table_name not in self.chunked_tables:
+        if table_name not in self.chunked_tables or not fp.is_dir():
             return False
 
         estimated_rows = self.estimate_rows(fp)
@@ -163,10 +167,10 @@ class ShardedTableDataLoader:
         return len(self._build_batches(parquet_files)) if parquet_files else None
 
     def _list_parquet_files(self, fp: Path) -> list[Path]:
-        if fp.is_file() and fp.suffix == ".parquet":
+        if fp.is_file() and fp.suffix.lower() == ".parquet":
             return [fp]
         if fp.is_dir():
-            return sorted(p for p in fp.glob("**/*.parquet") if p.is_file())
+            return _parquet_shards(fp)
         return []
 
     def _effective_batch_mode(self) -> str:

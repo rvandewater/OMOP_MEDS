@@ -33,8 +33,9 @@ caution.
     row budget.
 - `auto` uses `by_rows` when `pre_meds_batch_input_rows` is above 0, else `by_shards` when
     `pre_meds_batch_size_shards` is above 1, else `per_shard`. With the defaults it is `by_rows`.
-- Batching needs **Parquet** input: row counts come from the Parquet footers, and CSV tables are always read as one.
-    Convert large CSV tables to Parquet first (see [Input files](input-formats.md)).
+- Batching needs a **directory of Parquet shards**: row counts come from the Parquet footers. Single files are
+    read as one table. In a directory with both formats, CSV shards take precedence and are read as one table.
+    Convert large CSV tables to Parquet shards first (see [Input files](input-formats.md)).
 - Shards are never split, so very large shards still form one batch: re-shard them if one does not fit in memory.
 
 ```bash
