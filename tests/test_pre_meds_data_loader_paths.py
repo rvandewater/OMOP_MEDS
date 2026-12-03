@@ -188,14 +188,16 @@ def test_unreadable_shard_disables_row_estimate_and_batching(tmp_path):
     assert not loader.should_batch("measurement", table_dir)
 
 
-def test_single_parquet_file_is_its_own_shard(tmp_path):
-    (fp,) = _write_shards(tmp_path / "measurement", [4])
+def test_single_parquet_file_is_counted_but_keeps_strict_casting(tmp_path):
+    fp = tmp_path / "measurement.parquet"
+    pl.DataFrame({"person_id": ["invalid-id"], "value": [1]}).write_parquet(fp)
     loader = _loader(chunked_tables=["measurement"], batching_row_threshold=0)
 
-    assert loader.estimate_rows(fp) == 4
+    assert loader.estimate_rows(fp) == 1
     assert loader.estimate_batches(fp) == 1
-    batches = list(loader.iter_table_batches("measurement", fp))
-    assert [b.collect().height for b in batches] == [4]
+    (frame,) = list(loader.iter_table_batches("measurement", fp))
+    with pytest.raises(pl.exceptions.InvalidOperationError, match="person_id"):
+        frame.collect()
 
 
 def test_csv_input_has_no_row_estimate_so_is_never_batched(tmp_path):

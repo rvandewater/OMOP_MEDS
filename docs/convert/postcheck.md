@@ -76,7 +76,8 @@ The post-check and the [pre-check](precheck.md) suppress small counts with the s
 take the same `--exact` and `--min-cell` flags. Both reports hold aggregates only: counts, shares, means, years, and table, column and code names. Neither holds a
 subject ID, an exact time, a `text_value` or a path. Its first line says which one it is.
 
-**Shareable (the default).** Meant to be shown outside the data's environment, e.g. in an issue or to a colleague:
+**Shareable (the default).** Review this report before sharing it. Exact totals and overlapping groups can
+reveal suppressed counts by subtraction, within one report or across reports.
 
 - counts from 1 to 10 are shown as `"<11"` (`--min-cell` sets the threshold);
 - a share is shown as `"<11 rows"` or `"all but <11 rows"` when its rows, or the rest, are that few, or as

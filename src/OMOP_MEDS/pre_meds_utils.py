@@ -1,5 +1,6 @@
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import polars as pl
@@ -9,6 +10,7 @@ from typing import Optional
 from loguru import logger
 from omop_schema.schema.base import OMOPSchemaBase
 from omop_schema.utils import get_table_path
+from pyarrow import parquet as pq
 
 from . import premeds_cfg
 from .pre_meds_data_loader import load_raw_file
@@ -16,6 +18,24 @@ from .pre_meds_data_loader import load_raw_file
 ADMISSION_ID = premeds_cfg.admission_id
 SUBJECT_ID = premeds_cfg.subject_id
 OMOP_TIME_FORMATS: Iterable[str] = ("%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d")
+
+
+def sink_parquet_atomic(
+    frame: pl.LazyFrame,
+    path: Path,
+    *,
+    row_group_size: int | None = None,
+    skip_empty: bool = False,
+) -> int:
+    """Publish a complete pre-MEDS file and return its row count from the footer."""
+    # Resume treats published paths as complete. Keep unfinished files outside Parquet globs.
+    with TemporaryDirectory(dir=path.parent, prefix=f".{path.name}.") as staging:
+        staged = Path(staging) / "pending"
+        frame.sink_parquet(staged, row_group_size=row_group_size)
+        rows = pq.ParquetFile(staged).metadata.num_rows
+        if rows or not skip_empty:
+            staged.replace(path)
+    return rows
 
 
 def parse_time(time: pl.Expr, time_formats: Iterable[str]) -> pl.Expr:
@@ -1711,7 +1731,8 @@ def set_up_metadata(
             raise FileNotFoundError("No concept table found in the input directory.")
         concept_df = load_raw_file(concept_path, schema_loader, selector)
         concept_df = concept_df.with_columns(pl.col("concept_id").cast(pl.Int64))
-        concept_df.sink_parquet(concept_out_fp)
+        sink_parquet_atomic(concept_df, concept_out_fp)
+        concept_df = pl.scan_parquet(concept_out_fp)
 
     if person_out_fp.is_file() and do_overwrite:
         logger.info(
@@ -1764,7 +1785,7 @@ def set_up_metadata(
             join_on_visit=join_on_visit,
             prefer_source=prefer_source,
         )
-        patient_df.sink_parquet(person_out_fp)
+        sink_parquet_atomic(patient_df, person_out_fp)
 
     if concept_relationship_out_fp.is_file() and do_overwrite:
         logger.info(
@@ -1796,7 +1817,8 @@ def set_up_metadata(
             concept_relationship_df = pl.LazyFrame(
                 schema=schema_loader.get_polars_schema("concept_relationship")
             )
-        concept_relationship_df.sink_parquet(concept_relationship_out_fp)
+        sink_parquet_atomic(concept_relationship_df, concept_relationship_out_fp)
+        concept_relationship_df = pl.scan_parquet(concept_relationship_out_fp)
 
     if codes_out_fp.is_file() and do_overwrite:
         logger.info(
@@ -1808,7 +1830,7 @@ def set_up_metadata(
         logger.info(f"Reusing existing code metadata at {str(codes_out_fp.resolve())}")
     else:
         code_metadata = extract_codes_metadata(concept_df, concept_relationship_df)
-        code_metadata.sink_parquet(codes_out_fp)
+        sink_parquet_atomic(code_metadata, codes_out_fp)
         logger.info(f"Wrote code metadata to {str(codes_out_fp.resolve())}")
     return concept_df, patient_df
 

@@ -73,8 +73,9 @@ is not suppressed. It is exact (`n_unique`, in a second streaming pass over only
 HyperLogLog estimate (`approx_n_unique`) is at most 10,000; above that (ID-like columns such as `trace_id`) it
 stays the estimate, which keeps memory bounded and can be off by a few percent, and the text report marks it `~`.
 
-Counts of rows are suppressed (small-cell suppression) whenever they would reveal a count from 1 to 10, with the same
-code as the [post-check](postcheck.md#privacy-shareable-and-exact-reports) (`OMOP_MEDS.disclosure`). `--min-cell`
+The pre-check applies small-cell suppression to individual metrics using the same code as the
+[post-check](postcheck.md#privacy-shareable-and-exact-reports) (`OMOP_MEDS.disclosure`). Review the report before
+sharing it. Subtracting overlapping totals can reveal suppressed counts. `--min-cell`
 sets the threshold (11), and `--exact` turns suppression off, for a report read where the data is; the report's
 `disclosure` says which it is.
 
