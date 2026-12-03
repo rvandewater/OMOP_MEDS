@@ -47,7 +47,13 @@ person:
 death:
   reference_cols: []
   output_data_cols:
-    ["death_date", "death_datetime", "cause_concept_id", "cause_source_value"]
+    [
+      "death_date",
+      "death_datetime",
+      "death_type_concept_id",
+      "cause_concept_id",
+      "cause_source_value",
+    ]
   concept_lookup_cols:
     cause_concept_id: code
 

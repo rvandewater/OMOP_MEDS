@@ -104,7 +104,7 @@ SECTIONS = [
 
 # Spec tables that omop_pre_meds assembles from CDM tables: spec table -> {event block: CDM table}, None for the
 # other blocks.
-SPEC_TABLES = {"person_birth_death": {"death_time": "death", None: "person"}}
+SPEC_TABLES: dict[str, dict] = {}
 # Columns omop_pre_meds joins in from another CDM table (pre_meds.py), so that table feeds the events that read them.
 COMPUTED = {"care_site_name": "care_site", "visit_specialty": "provider"}
 # Tables read for metadata/ (pre_meds.METADATA_TABLES, utils.py; stages.py records the dataset.json ones):
@@ -117,7 +117,7 @@ METADATA_FILES = {
     "metadata": ("dataset.json", "cdm_metadata"),
 }
 # Fields every event has, or nearly every one: named in the footer, not per table.
-COMMON_FIELDS = {"code", "time", "subject_id", "table_name", "visit_occurrence_id"}
+COMMON_FIELDS = {"code", "time", "subject_id", "source_block", "visit_occurrence_id"}
 # Badges of event tables that have no lane in the timeline.
 BADGES = {
     **TABLES,
@@ -370,7 +370,7 @@ def draw() -> str:
         "above; + lists the MEDS fields they fill.</text>",
         *body,
         f'<text x="{COLUMN_X[0] + 10}" y="{height - 16}" font-size="11" fill="{MUTED}">Grey dashed: not converted. '
-        "Every event also has subject_id, time, table_name and, where the row has one, visit_occurrence_id.</text>",
+        "Every event also has subject_id, time, source_block (its table and event) and, where the row has one, visit_occurrence_id.</text>",
         "</svg>",
     ]
     return "\n".join(lines) + "\n"

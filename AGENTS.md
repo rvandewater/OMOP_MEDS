@@ -130,7 +130,7 @@ Preserve these invariants:
 - `preferred_vocabulary_name` and `preferred_concept_name` drive many MEDS event codes. Preserve their semantics.
 - Default behavior prefers mapped concepts; only prefer source concepts when `prefer_source=True` or the task explicitly requires it.
 - Do not silently drop supported OMOP tables. Missing input tables can be skipped with warnings; unexpected present-but-unhandled tables should remain visible in logs.
-- Preserve `table_name` in pre-MEDS outputs used by event conversion.
+- Each spec block reads the pre-MEDS table of its name, so an event's `source_block` (`<table>/<event>`) names its OMOP table; keep block names equal to the OMOP table names. The output has no `table_name` column (from 0.7.0).
 - Notes use `preferred_time` so last-edit timestamps can prevent temporal leakage. Do not regress note datetime handling.
 - A time is unknown when its `*_datetime` is empty, or exactly 00:00:00 when `midnight_is_unknown_time` says so (the CDM's general conventions fill unknown times with midnight, its field-level conventions leave them NULL; `midnight_is_unknown_time`: `false` (default) keeps midnights, `true` treats all as unknown, `auto` decides per column and type concept and records it in `dataset.json`, see `src/OMOP_MEDS/unknown_times.py`; the pre-check recommends a value). An unknown time falls back to the end of its date (23:59:59), except visit, visit-detail and observation-period starts, which fall back to the start (00:00), and `MEDS_BIRTH`, which is unchanged (THEMIS sets an unknown birth time to midnight). Keep tests around this behavior (`tests/test_date_only_events.py`, `tests/test_unknown_midnight.py`).
 - Visit events may include `care_site_name` when `care_site` is available. Missing `care_site` should not break the run.
@@ -254,7 +254,7 @@ Before reporting completion, verify and summarize:
 1. Verify the pre-MEDS output already contains all required columns.
 2. Add a new block under the table in `event_configs.yaml`.
 3. Use `preferred_vocabulary_name` and `preferred_concept_name` where concept mapping should drive the event code.
-4. Include `visit_occurrence_id`, `table_name`, numeric values, units, text values, or link IDs only when meaningful.
+4. Include `visit_occurrence_id`, numeric values, units, text values, or link IDs only when meaningful.
 5. Run the local end-to-end demo smoke test.
 
 ### Change datetime behavior
