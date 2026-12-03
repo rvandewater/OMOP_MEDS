@@ -96,7 +96,8 @@ MEDS keeps:
 <!-- --8<-- [start:after_timeline] -->
 
 Each circle is one event: a `//start` and `//end` pair is two (e.g. `Visit//ERIP//start`, `Visit//ERIP//end`).
-`<vocab>//<code>` is the `vocabulary_id` and `concept_code` of the row's concept. Every event also has `table_name`.
+`<vocab>//<code>` is the `vocabulary_id` and `concept_code` of the row's concept. Every event also has
+`source_block`, `<table>/<event>`, whose first part is the OMOP table.
 
 Every table of the CDM, grouped as in the [OHDSI CDM diagram](https://ohdsi.github.io/CommonDataModel/), and what
 OMOP_MEDS makes of it:
@@ -132,8 +133,8 @@ OMOP_MEDS makes of it:
     `NOTE_NLP//` and `EPISODE//` events).
 - **Not converted**: `cost`, `location`, `fact_relationship`, `episode_event`, `cohort`, `cohort_definition`,
     `attribute_definition`, `source_to_concept_map` and the other vocabulary tables. `care_site` only adds the care
-    site name to visits, and `provider` the specialty of visits (`visit_specialty`) and of other events
-    (`provider_specialty`).
+    site name to visits, and `provider` the specialty of visits (`visit_specialty`) and, with
+    `provider_specialty=true`, of other events.
 
 Details: [how codes are built](https://rvandewater.github.io/OMOP_MEDS/reference/codes/),
 [time handling](https://rvandewater.github.io/OMOP_MEDS/reference/time-handling/) and

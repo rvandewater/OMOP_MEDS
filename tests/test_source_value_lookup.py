@@ -17,6 +17,7 @@ from test_source_value_fallback import _stage as _stage_with_procedures
 
 from OMOP_MEDS import EVENT_CFG
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS, load_pre_meds_tables
+from OMOP_MEDS.postcheck import read_events
 from OMOP_MEDS.pre_meds import main as pre_meds_main
 from OMOP_MEDS.pre_meds import write_source_value_lookups
 from OMOP_MEDS.pre_meds_utils import SUBJECT_ID, join_concept, source_value_lookup
@@ -276,7 +277,7 @@ def test_etl_looks_up_the_declared_vocabulary_with_the_documented_override(
         env={"OMOP_VERSION": "5.4"},
     )
     counts = dict(
-        pl.read_parquet(out / "data" / "**" / "*.parquet")
+        read_events(out)
         .filter(pl.col("table_name") == "procedure_occurrence")
         .group_by("code")
         .len()

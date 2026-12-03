@@ -285,7 +285,7 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
     ).explode("tables")
     assert set(undescribed["tables"]) <= {
         "person",
-        "person_death",
+        "death",
         "observation_period",
     }, undescribed.group_by("tables").len().rows()
 

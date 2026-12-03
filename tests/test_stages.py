@@ -95,7 +95,8 @@ def test_pre_stage_passes_its_options_and_the_spec_tables_to_pre_meds(
     assert sorted(cfg.required_tables) == SPEC_TABLES
     assert "note_title" in cfg.required_tables.note
     assert not cfg.join_keys
-    assert {"person_birth_death", "note", "measurement"} <= set(SPEC_TABLES)
+    assert {"person", "death", "note", "measurement"} <= set(SPEC_TABLES)
+    assert "person_birth_death" not in SPEC_TABLES
 
 
 def test_pre_stage_works_only_in_worker_0(tmp_path: Path, monkeypatch):
@@ -350,7 +351,7 @@ def test_parquet_cdm_source_dates_are_iso_and_5_3_lacks_5_5_fields(tmp_path: Pat
         }
     ).write_parquet(raw / "cdm_source.parquet")
 
-    info = _input_provenance(raw, tmp_path / "out", "5.3", ["person_birth_death"])
+    info = _input_provenance(raw, tmp_path / "out", "5.3", ["person", "death"])
 
     assert {k: v for k, v in info.items() if k in CDM_SOURCE_FIELDS} == {
         "cdm_source_name": "Synthetic",
@@ -548,6 +549,7 @@ def test_provenance_is_recorded_keeping_the_other_keys_idempotently(tmp_path: Pa
         "meds_transforms_version": version("MEDS_transforms"),
         "athena_fallback": True,
         "visit_specialty_on_all_events": False,
+        "columns_left_out": [],
     }
     assert sorted(p.name for p in fp.parent.iterdir()) == ["dataset.json"]
 
@@ -564,6 +566,7 @@ def test_provenance_without_settings_records_the_versions(tmp_path: Path, caplog
         "meds_transforms_version",
         "athena_fallback",
         "visit_specialty_on_all_events",
+        "columns_left_out",
     }
 
 
