@@ -315,6 +315,32 @@ def test_partial_run_resumes_only_missing_tables(raw: Path, tmp_path: Path):
     assert (pre / ".done").is_file()
 
 
+def test_interrupted_single_table_write_is_rebuilt_on_resume(
+    raw: Path, tmp_path: Path, monkeypatch
+):
+    original_sink = pl.LazyFrame.sink_parquet
+    cfg = _cfg(raw, tmp_path, do_overwrite=False)
+    pre = Path(cfg.pre_MEDS_dir)
+    observation = pre / "observation.parquet"
+
+    def interrupted_sink(frame, path, *args, **kwargs):
+        if "observation.parquet" in str(path):
+            Path(path).write_bytes(b"partial parquet")
+            raise OSError("interrupted write")
+        return original_sink(frame, path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pl.LazyFrame, "sink_parquet", interrupted_sink)
+        with pytest.raises(OSError, match="interrupted write"):
+            pre_meds_main(cfg)
+
+    assert not observation.exists()
+    assert not (pre / ".done").exists()
+    pre_meds_main(cfg)
+    assert pl.read_parquet(observation).height > 0
+    assert (pre / ".done").is_file()
+
+
 def test_legacy_batched_output_is_renamed_before_resuming(raw: Path, tmp_path: Path):
     pre_meds_main(_cfg(raw, tmp_path))
     pre = tmp_path / "pre_MEDS"
