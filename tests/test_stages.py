@@ -19,6 +19,7 @@ import polars as pl
 import pytest
 from meds import DatasetMetadataSchema
 from MEDS_extract.config import MessyConfig
+from MEDS_extract.download.spec import source_from_config
 from omegaconf import OmegaConf
 from helpers import stage_local_demo_omop
 from omop_run import _pipeline_log, run_omop
@@ -181,6 +182,13 @@ def test_demo_download_layout_and_missing_tables_convert(
     ).exists()
     codes = pl.read_parquet(cohort / "metadata" / "codes.parquet")
     assert codes["description"].is_not_null().sum() > 0
+
+
+def test_demo_source_builds_with_its_retry_budget():
+    """MEDS-Extract passes a source entry's keys to its backend: a key it does not take fails only at download."""
+    (entry,) = OmegaConf.to_container(OmegaConf.load(EVENT_CFG).sources.demo)
+    assert entry["max_attempts"] == 8
+    source_from_config(entry).close()
 
 
 # Synthetic OMOP metadata tables (no real source).
