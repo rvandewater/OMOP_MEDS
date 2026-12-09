@@ -3,17 +3,6 @@
 subject_id: "person_id"
 admission_id: "visit_occurrence_id"
 raw_data_extensions: ["*.parquet", "*.csv", "*.csv.gz"]
-#nlp_features:
-#  enabled: true
-#  text_column: "note_text"
-#  features:
-#    - word_count
-#    - char_count
-#    - lexical_diversity
-#  prefix: "note"
-#  output_data_cols:
-#    - note_date
-#    - note_type_concept_id
 # Rows known only at their visit's end, which `billing_leak_guard` (on by default) moves to
 # max(event time, visit end) when their visit_occurrence_id names a visit with an end. Billing and claim records,
 # and diagnoses settled at discharge, are coded at or after discharge but often dated at the visit's start: left

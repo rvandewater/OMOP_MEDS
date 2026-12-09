@@ -60,12 +60,6 @@ With `note_nlp=true` (off by default), each term an NLP system extracted from a 
 `note_id` as `link_id`. Negated terms (`term_exists = 'N'`) are dropped, and the snippets are never read. See
 [NLP terms](optional-tables.md#note_nlp-concepts-extracted-from-notes).
 
-## Note features (experimental)
-
-`configs/pre_MEDS/common.yaml` has a commented-out `nlp_features` block that adds simple text statistics (word
-count, character count, lexical diversity) of `note_text` to the pre-MEDS `note` table
-(`OMOP_MEDS.pre_meds_utils.extract_nlp_features`). No event reads them in the shipped spec.
-
 ## Without notes
 
 A dataset without a `note` table converts as usual: the pre-MEDS `note` table is written without rows, and the

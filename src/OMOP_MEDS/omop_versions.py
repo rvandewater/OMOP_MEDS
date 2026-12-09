@@ -47,10 +47,13 @@ TABLE_BLOCK_KEYS = frozenset(
 )
 #: The `common.yaml` settings a site config may replace: those read on every run. The others (`subject_id`,
 #: `admission_id`, `raw_data_extensions`) are read once, on import, so a site could not change them.
-SITE_COMMON_KEYS = frozenset({"nlp_features", "known_at_visit_end"})
-#: Former shared settings a site config may still set, ignored with a warning. `metadata_cols_to_drop` never dropped
-#: a column (#87): the `output_data_cols` of each table block decide which columns reach the pre-MEDS tables.
-DEPRECATED_COMMON_KEYS = frozenset({"metadata_cols_to_drop"})
+SITE_COMMON_KEYS = frozenset({"known_at_visit_end"})
+#: Former shared settings a site config may still set, ignored with a warning saying why.
+DEPRECATED_COMMON_KEYS = {
+    "metadata_cols_to_drop": "it never dropped a column (#87). The `output_data_cols` of each table block decide "
+    "which columns reach the pre-MEDS tables",
+    "nlp_features": "it is removed (#116): it broke every table when enabled, and no event read its columns",
+}
 #: The `datetime_resolver` options that name input columns.
 RESOLVER_COLUMN_KEYS = (
     "primary_datetime_col",
@@ -185,14 +188,12 @@ def load_pre_meds_config(
             common[key] = value
         elif key in DEPRECATED_COMMON_KEYS:
             logger.warning(
-                f"{site_fp}: `{key}` is deprecated and ignored; it never dropped a column. The `output_data_cols` "
-                "of each table block decide which columns reach the pre-MEDS tables. Remove the key."
+                f"{site_fp}: `{key}` is deprecated and ignored; {DEPRECATED_COMMON_KEYS[key]}. Remove the key."
             )
         elif key == "output_data_cols":
             raise ValueError(
                 f"{site_fp}: a top-level `output_data_cols` is not supported: columns are kept per table. List "
-                "each column in the `output_data_cols` of its table's block (e.g. `measurement:`), or of "
-                "`nlp_features` for the note features."
+                "each column in the `output_data_cols` of its table's block (e.g. `measurement:`)."
             )
         else:
             raise ValueError(
