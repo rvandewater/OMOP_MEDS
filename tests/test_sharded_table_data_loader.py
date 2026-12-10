@@ -137,3 +137,31 @@ def test_iter_table_batches_auto_prefers_row_target(tmp_path: Path):
     batches = list(loader.iter_table_batches("measurement", table_dir))
     assert len(batches) == 2
     assert [b.select(pl.len()).collect().item(0, 0) for b in batches] == [7, 2]
+
+
+def test_shard_row_counts_are_read_once_per_loader(tmp_path: Path, monkeypatch):
+    # On a shared filesystem every footer read waits for the file server: deciding to batch, estimating and
+    # building the batches share one read of each shard's row count.
+    from OMOP_MEDS import pre_meds_data_loader
+
+    reads: list[Path] = []
+    rows = pre_meds_data_loader._parquet_rows
+    monkeypatch.setattr(
+        pre_meds_data_loader,
+        "_parquet_rows",
+        lambda path: reads.append(path) or rows(path),
+    )
+    table_dir = _write_parquet_shards(tmp_path, "measurement", [3, 4, 2, 5])
+    loader = _build_loader(
+        chunked_tables=["measurement"],
+        batching_row_threshold=1,
+        batch_mode="by_rows",
+        batch_input_rows=5,
+    )
+
+    assert loader.estimate_rows(table_dir) == 14
+    assert loader.estimate_batches(table_dir) == 2
+    batches = list(loader.iter_table_batches("measurement", table_dir))
+
+    assert [b.select(pl.len()).collect().item() for b in batches] == [7, 7]
+    assert sorted(reads) == sorted(table_dir.glob("*.parquet"))

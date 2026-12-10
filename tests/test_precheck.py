@@ -12,6 +12,7 @@ from OMOP_MEDS import precheck as precheck_module
 from OMOP_MEDS.disclosure import Disclosure
 from OMOP_MEDS.omop_versions import get_schema_loader
 from OMOP_MEDS.precheck import (
+    format_report,
     describe_extension,
     end_before_start,
     machine,
@@ -136,6 +137,131 @@ def test_precheck_synthetic(synthetic: Path, tmp_path: Path):
     )
     assert any("concept_relationship" in w for w in report["warnings"])
     assert "++stage_cfg.omop_version=5.4" in report["recommended"]["overrides"]
+
+
+@pytest.fixture
+def hybrid(tmp_path: Path) -> Path:
+    """A 5.3 export (cdm_source says so) with 5.4 columns added: a 5.4 column on location, and visit_occurrence
+    under both its 5.3 and 5.4 names, the 5.4 one empty; date-only visit times beside an extension column of real
+    check-in times; conditions coded by standard concept, source concept only, and neither."""
+    d = tmp_path / "hybrid"
+    d.mkdir()
+    pl.DataFrame({"cdm_source_name": ["x"], "cdm_version": ["v5.3.1"]}).write_parquet(
+        d / "cdm_source.parquet"
+    )
+    pl.DataFrame(
+        {"person_id": range(1, 41), "year_of_birth": [1980] * 40}
+    ).write_parquet(d / "person.parquet")
+    pl.DataFrame({"location_id": [1, 2], "latitude": [40.8, 40.7]}).write_parquet(
+        d / "location.parquet"
+    )
+    n = 2000
+    start = datetime(2020, 1, 1)
+    pl.DataFrame(
+        {
+            "visit_occurrence_id": range(n),
+            "person_id": [1 + i % 40 for i in range(n)],
+            "visit_concept_id": [9201] * n,
+            "visit_start_date": [(start + timedelta(days=i)).date() for i in range(n)],
+            "visit_start_datetime": [start + timedelta(days=i) for i in range(n)],
+            "visit_end_date": [(start + timedelta(days=i)).date() for i in range(n)],
+            "visit_end_datetime": [start + timedelta(days=i) for i in range(n)],
+            "visit_type_concept_id": [32817] * n,
+            "admitting_source_value": ["ED"] * n,
+            "admitted_from_source_value": [None] * n,
+            "xtn_check_in_datetime": [
+                start + timedelta(days=i, hours=8, minutes=i % 60) if i % 2 else None
+                for i in range(n)
+            ],
+        },
+        schema_overrides={"admitted_from_source_value": pl.String},
+    ).write_parquet(d / "visit_occurrence.parquet")
+    pl.DataFrame(
+        {
+            "condition_occurrence_id": range(100),
+            "person_id": [1] * 100,
+            "condition_concept_id": [201826] * 60 + [0] * 40,
+            "condition_source_concept_id": [44819500] * 60 + [44819500] * 25 + [0] * 15,
+            "condition_start_date": [date(2020, 1, 1)] * 100,
+            "condition_type_concept_id": [32817] * 100,
+        }
+    ).write_parquet(d / "condition_occurrence.parquet")
+    return d
+
+
+def test_precheck_hybrid_export_and_expected_output(
+    hybrid: Path, monkeypatch, tmp_path: Path
+):
+    monkeypatch.chdir(tmp_path)
+    report = precheck(hybrid, Path(""))
+
+    version = report["omop_version"]
+    # The declared version, not the vote: location's 5.4 column and admitted_from_* are added beside 5.3's own.
+    assert (version["chosen"], version["reason"]) == (
+        "5.3",
+        "cdm_source declares 5.3, and no table contradicts it",
+    )
+    assert version["added_columns"] == {
+        "location": ["latitude"],
+        "visit_occurrence": ["admitted_from_source_value"],
+    }
+    assert version["contradicting_columns"] == {}
+    assert version["votes"]["5.4"] > version["votes"]["5.3"]
+    assert any("--output-dir is the current folder" in w for w in report["warnings"])
+
+    # Both names of a renamed pair: the conversion keeps the 5.4 name, empty here, and drops the filled 5.3 one.
+    (pair,) = report["columns_under_both_names"]["visit_occurrence"]
+    assert (pair["used"], pair["dropped"]) == (
+        "admitted_from_source_value",
+        "admitting_source_value",
+    )
+    assert pair["admitted_from_source_value"]["nulls_share"] == 1.0
+    assert any(
+        "both admitting_source_value and admitted_from_source_value" in w
+        and "uses admitted_from_source_value" in w
+        for w in report["warnings"]
+    )
+    assert "admitting_source_value" not in report["tables"]["visit_occurrence"].get(
+        "extension_columns", {}
+    )
+
+    out = report["expected_output"]
+    assert out["subjects"] == 40
+    assert out["codes"]["condition_occurrence"] == {
+        "standard_concept": 0.6,
+        "source_concept": 0.25,
+        "no_concept": 0.15,
+    }
+    assert (
+        out["date_only_times"]["visit_occurrence.visit_start_datetime"]["date_only"]
+        == 1.0
+    )
+    assert out["unused_precise_times"] == {
+        "visit_occurrence.xtn_check_in_datetime": 0.5
+    }
+    assert out["empty_optional_tables"]["visit_detail"] == "no visit-detail events"
+
+    text = format_report(report, Path("in"), None)
+    assert (
+        "Expected MEDS output" in text
+        and "condition_occurrence: 60.0% / 25.0% / 15.0%" in text
+    )
+    assert "visit_occurrence.xtn_check_in_datetime: in 50.0% of rows" in text
+    assert "type_concepts_with_unknown_midnights" in text
+
+
+def test_a_contradicted_declaration_falls_back_to_the_vote(hybrid: Path):
+    # visit_occurrence with only the 5.4 names contradicts a declared 5.3: the vote decides, and against the
+    # chosen 5.4 nothing contradicts.
+    fp = hybrid / "visit_occurrence.parquet"
+    pl.read_parquet(fp).drop("admitting_source_value").write_parquet(fp)
+    version = precheck(hybrid)["omop_version"]
+    assert version["chosen"] == "5.4"
+    assert (
+        version["reason"]
+        == "most tables fit 5.4 (cdm_source declares 5.3, contradicted by ['visit_occurrence'])"
+    )
+    assert version["contradicting_columns"] == {}
 
 
 def test_precheck_given_version_and_cli(synthetic: Path, tmp_path: Path, capsys):
@@ -392,6 +518,23 @@ def test_exact_distinct_streams_shards(tmp_path: Path):
     assert (stats["xtn_unit"]["nulls"], stats["xtn_flag"]["nulls"]) == (3, 3)
 
 
+def test_distinct_counts_are_estimated_in_tables_above_the_row_limit(tmp_path: Path):
+    """Above `exact_max_rows` rows, even few distinct values keep the estimate: an exact count takes a pass per
+    column over every row, minutes for each billion-row table."""
+    fp = tmp_path / "location.parquet"
+    pl.DataFrame({"location_id": range(40), "xtn_kind": ["a", "b"] * 20}).write_parquet(
+        fp
+    )
+    schema = get_schema_loader("5.4")
+
+    estimated = table_checks(fp, schema, [], ["xtn_kind"], exact_max_rows=39)
+    exact = table_checks(fp, schema, [], ["xtn_kind"], exact_max_rows=40)
+
+    assert estimated["extension_columns"]["xtn_kind"]["distinct_exact"] is False
+    assert exact["extension_columns"]["xtn_kind"]["distinct_exact"] is True
+    assert exact["extension_columns"]["xtn_kind"]["distinct"] == 2
+
+
 def test_precheck_demo(tmp_path: Path):
     shutil.copytree(DEMO, tmp_path / "demo")
     before = _snapshot(tmp_path / "demo")
@@ -432,7 +575,87 @@ def test_precheck_demo(tmp_path: Path):
     assert report["intermediate_bytes_estimate"] > 0
 
 
-def test_machine_reads_slurm_allocation(monkeypatch, tmp_path: Path):
+@pytest.fixture
+def no_scheduler(monkeypatch, tmp_path: Path):
+    """No SLURM or LSF variables and no cgroup, whatever machine the tests run on."""
+    for name in (
+        "SLURM_JOB_ID",
+        "SLURM_CPUS_PER_TASK",
+        "SLURM_MEM_PER_NODE",
+        "SLURM_MEM_PER_CPU",
+        "LSB_JOBID",
+        "LSB_DJOB_NUMPROC",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(precheck_module, "PROC_CGROUP", tmp_path / "no_proc_cgroup")
+
+
+def _cgroups(root: Path, monkeypatch, proc: str, files: dict[str, str]) -> None:
+    monkeypatch.setattr(precheck_module, "CGROUP_ROOT", root)
+    monkeypatch.setattr(precheck_module, "PROC_CGROUP", root / "proc_self_cgroup")
+    (root / "proc_self_cgroup").parent.mkdir(parents=True, exist_ok=True)
+    (root / "proc_self_cgroup").write_text(proc)
+    for name, value in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(value)
+
+
+def test_machine_reads_a_cgroup_v2_job_limit_set_on_a_parent(
+    no_scheduler, monkeypatch, tmp_path: Path
+):
+    # LSF and SLURM enforce a job's memory and CPUs through cgroups; the node's physical memory overstates them.
+    _cgroups(
+        tmp_path / "cg",
+        monkeypatch,
+        "0::/lsf/job.123/task\n",
+        {
+            "memory.max": "max",
+            "lsf/job.123/memory.max": str(2 * 2**30),
+            "lsf/job.123/cpu.max": "300000 100000",
+            "lsf/job.123/task/memory.max": "max",
+            "lsf/job.123/task/cpu.max": "max 100000",
+        },
+    )
+    monkeypatch.setenv("LSB_JOBID", "123")
+    hw = machine(None)
+    assert (hw["ram_bytes"], hw["ram_source"]) == (2 * 2**30, "cgroup memory limit")
+    assert hw["in_job"] and hw["cpu_source"] in (
+        "cgroup CPU quota",
+        "CPU affinity",
+        "os.cpu_count",
+    )
+    assert hw["cpus"] <= 3
+
+
+def test_machine_reads_cgroup_v1_limits(no_scheduler, monkeypatch, tmp_path: Path):
+    _cgroups(
+        tmp_path / "cg",
+        monkeypatch,
+        "5:cpuset:/job\n4:memory:/job\n3:cpu,cpuacct:/job\n",
+        {
+            "memory/memory.limit_in_bytes": "9223372036854771712",  # v1's "no limit"
+            "memory/job/memory.limit_in_bytes": str(2**30),
+            "cpu,cpuacct/job/cpu.cfs_quota_us": "150000",
+            "cpuset/job/cpu.cfs_quota_us": "100",  # not the cpu controller
+        },
+    )
+    assert precheck_module.cgroup_memory_limit() == 2**30
+    assert precheck_module.cgroup_cpu_limit() == 2
+
+
+def test_machine_takes_lsf_cpus_and_given_allocation(no_scheduler, monkeypatch):
+    monkeypatch.setenv("LSB_JOBID", "1")
+    monkeypatch.setenv("LSB_DJOB_NUMPROC", "8")
+    hw = machine(None)
+    assert (hw["cpus"], hw["cpu_source"]) == (8, "LSB_DJOB_NUMPROC")
+    # LSF without cgroup enforcement shows no memory limit: the job's own is given.
+    assert hw["ram_source"] == "physical memory"
+    given = machine(None, cpus=32, memory_gb=200)
+    assert (given["cpus"], given["ram_bytes"]) == (32, 200 * 2**30)
+    assert (given["cpu_source"], given["ram_source"]) == ("--cpus", "--memory-gb")
+
+
+def test_machine_reads_slurm_allocation(no_scheduler, monkeypatch, tmp_path: Path):
     monkeypatch.setenv("SLURM_CPUS_PER_TASK", "8")
     monkeypatch.delenv("SLURM_MEM_PER_NODE", raising=False)
     monkeypatch.setenv("SLURM_MEM_PER_CPU", "4096")
@@ -443,7 +666,14 @@ def test_machine_reads_slurm_allocation(monkeypatch, tmp_path: Path):
 
 @pytest.mark.parametrize(
     "ram_gib, cpus, threads, batch_rows",
-    [(32, 8, 5, None), (64, 4, 4, None), (12, 16, 2, 5_000_000), (2, 4, 1, 1_000_000)],
+    [
+        (24, 8, 4, None),
+        (32, 8, 5, 13_000_000),
+        (64, 4, 4, 26_000_000),
+        (200, 8, 8, 80_000_000),  # at most 8 times the defaults
+        (12, 16, 2, 5_000_000),
+        (2, 4, 1, 1_000_000),
+    ],
 )
 def test_recommend_changes_performance_settings_only(
     ram_gib, cpus, threads, batch_rows
@@ -472,3 +702,57 @@ def test_recommend_changes_performance_settings_only(
         batch_rows is not None
     )
     assert any("free at the output dir" in w for w in warnings)
+    assert not any("--memory-gb" in w for w in warnings)
+
+
+def test_recommend_warns_when_a_job_shows_only_physical_memory():
+    report = {
+        "omop_version": {"chosen": "5.4"},
+        "midnights": {"value": "false"},
+        "machine": {
+            "cpus": 8,
+            "ram_bytes": 2**40,
+            "ram_source": "physical memory",
+            "in_job": True,
+        },
+        "warnings": [],
+    }
+    assert any("--memory-gb" in w for w in recommend(report)[1])
+
+
+def test_precheck_scans_each_table_once_and_logs_its_progress(
+    tmp_path: Path, monkeypatch, caplog
+):
+    # Every profile reads the same tables: one scan each per run spares re-reading every shard's footer, which
+    # on a shared filesystem takes long for tens of thousands of shards.
+    shutil.copytree(DEMO, tmp_path / "demo")
+    scans: list[str] = []
+    load = precheck_module.load_raw_file
+    monkeypatch.setattr(
+        precheck_module,
+        "load_raw_file",
+        lambda fp, schema: scans.append(fp.name) or load(fp, schema),
+    )
+
+    with caplog.at_level("INFO", logger="OMOP_MEDS.precheck"):
+        precheck(tmp_path / "demo")
+
+    assert sorted(scans) == sorted(set(scans))
+    assert precheck_module._SCANS is None
+    log = caplog.text
+    for i, step in enumerate(
+        [
+            "inventory",
+            "table_checks",
+            "midnight_decisions",
+            "end_before_start",
+            "source_value_fallback",
+            "source_value_lookup",
+            "visit_end_moves",
+        ],
+        1,
+    ):
+        assert f"[{i}/7] {step} done in" in log
+    assert "table_checks: observation" in log and "Pre-check done in" in log
+    # Steps, tables, counts and times only: no value of the demo's notes.
+    assert "note_text" not in log

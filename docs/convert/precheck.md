@@ -4,8 +4,17 @@ Before converting a new OMOP database, `OMOP_MEDS-precheck` (also installed as `
 settings ([#63](https://github.com/rvandewater/OMOP_MEDS/issues/63)):
 
 ```bash
-OMOP_MEDS-precheck --input-dir $OMOP_DIR --output-dir $MEDS_DIR [--omop-version 5.4] [--json report.json] [--exact]
+OMOP_MEDS-precheck --input-dir $OMOP_DIR --output-dir $MEDS_DIR [--omop-version 5.4] [--json report.json] [--exact] [--quiet] \
+    [--cpus 32] [--memory-gb 200]
 ```
+
+`--output-dir` is optional: it is only checked for free disk space and filled into the recommended command.
+
+While it runs, it logs its progress on stderr (the report goes to stdout): each of its seven steps as it starts,
+the table it is reading, and each step's time and the peak memory so far, with the time of day. On an export of
+thousands of shards on a shared filesystem (GPFS, NFS, Lustre), reading the shards' Parquet footers takes a large
+part of the time; they are read in parallel threads, and each table is scanned once per run. The log holds only
+steps, table names, counts, times and memory, never a value. `--quiet` leaves only warnings.
 
 After the conversion, the [post-check](postcheck.md) checks the finished dataset for leakage.
 
@@ -16,9 +25,23 @@ names and the names of type concepts: never a value from a data table, nor a pat
     footers; CSV rows are counted for the converted tables), upper-case headers and non-CDM columns
     (`xtn_*`, ...), and missing vocabulary tables;
 - the OMOP versions each table's columns fit, e.g. a 5.3-style `visit_detail` (`admitting_source_concept_id`) in a
-    5.4 export, and the version most tables fit (ties: the `cdm_source` version, then the lowest);
+    5.4 export, and the version chosen, with its `reason` and each version's `votes` (the tables it fits):
+    `--omop-version` if given; else the version `cdm_source` declares, unless a table contradicts it; else the
+    version most tables fit (ties: the `cdm_source` version, then the lowest). A table contradicts a version when it
+    has another version's columns in place of that version's own, none of which it has: a `visit_occurrence` with
+    `admitted_from_*` but no `admitting_source_*` contradicts 5.3. Columns of another version beside a version's own
+    do not: a 5.3 export with 5.4's `latitude` on `location`, or both names on `visit_occurrence`, is 5.3 with
+    columns added, which are kept as extension columns. The report lists them (`added_columns`,
+    `contradicting_columns`) against the chosen version;
+- `columns_under_both_names`: per converted table, the column pairs the conversion renames (a 5.3 name to its 5.4
+    one, `column_renames` of the pre-MEDS config) that the export has under both names, each profiled like an
+    extension column. The conversion keeps the new name's column and drops the old one; when the kept one has a
+    value in fewer rows than the dropped one (by more than 5 points), a warning says so;
 - per converted table, one streaming pass: its rows, and the share of concept 0 or null in its standard and source
-    concept columns (what `prefer_source` chooses between; the pre-check reports it and does not decide);
+    concept columns (what `prefer_source` chooses between; the pre-check reports it and does not decide), and from
+    them `codes`: the share of rows coded by their standard concept, by their source concept (no standard one), and
+    by neither (`UNK`, or the source value with `source_value_fallback`), with the default order (a standard
+    concept missing from the `concept` table also falls back, which the shares do not count);
 - per extension column (every column, of any table of the chosen OMOP version, converted or not, that is no CDM
     column of that version, compared case-insensitively: `xtn_*`, `load_table_id`, `trace_id`, ...), in the same
     streaming pass: its dtype, and the count and share of nulls, of 0 (numeric columns), and of empty or
@@ -62,9 +85,16 @@ names and the names of type concepts: never a value from a data table, nor a pat
     end of its date (23:59:59), an end date before the start date to the start (see
     [Ends before their starts](times.md#ends-before-their-starts)), and the [post-check](postcheck.md)'s
     `visit_end_before_start` checks that none is left in the output;
-- CPUs, RAM (inside a SLURM job, its allocation: `SLURM_CPUS_PER_TASK`, `SLURM_MEM_PER_NODE` or
-    `SLURM_MEM_PER_CPU`), and the free disk at the output dir, against a rough estimate of the intermediates
-    (about 50 bytes per row of the converted tables: INSPECT's 245M events needed about 12 GB).
+- CPUs, RAM and the free disk at the output dir, against a rough estimate of the intermediates (about 50 bytes
+    per row of the converted tables: INSPECT's 245M events needed about 12 GB). CPUs and RAM are a scheduler
+    job's allocation where the pre-check can see it, and say where they come from (`cpu_source`, `ram_source`):
+    - CPUs: `--cpus`, else SLURM's `SLURM_CPUS_PER_TASK`, else LSF's `LSB_DJOB_NUMPROC`, else the CPU affinity,
+        lowered to a cgroup CPU quota;
+    - RAM: `--memory-gb`, else SLURM's `SLURM_MEM_PER_NODE` or `SLURM_MEM_PER_CPU`, else the memory limit of the
+        process's cgroup (v1 or v2, the lowest on the way up: how LSF, SLURM and containers enforce a job's
+        memory), else the physical memory. LSF sets no variable for a job's memory: when it does not enforce it
+        through cgroups, the pre-check sees the node's memory and warns inside a job; pass the job's memory with
+        `--memory-gb` (and its cores with `--cpus`).
 
 Extension columns are reported as counts and shares only, never a value, example or minimum of a column.
 
@@ -72,7 +102,8 @@ The number of distinct values counts categories (how many department specialties
 is not suppressed. It is exact (a streaming `unique` of each such column, one column at a time, which holds only
 its distinct values) when the HyperLogLog estimate (`approx_n_unique`) is at most 10,000; above that (ID-like
 columns such as `trace_id`) it stays the estimate, which keeps memory bounded and can be off by a few percent, and
-the text report marks it `~`.
+the text report marks it `~`. In tables of more than 100M rows (`--exact-distinct-max-rows`), every distinct count
+stays the estimate: an exact count reads every row once per column, minutes for each billion-row table.
 
 The pre-check applies small-cell suppression to individual metrics using the same code as the
 [post-check](postcheck.md#privacy-shareable-and-exact-reports) (`OMOP_MEDS.disclosure`). Review the report before
@@ -118,8 +149,35 @@ report (synthetic data):
 The `--json` report has the same counts as fields (`nulls`, `nulls_share`, `zeros`, `empty`, `zero_strings`, ...,
 `distinct`, and `distinct_exact`, false for an estimate).
 
+## Expected output
+
+`expected_output` (in the text report: *Expected MEDS output*) says what the conversion will make of the input
+with the recommended settings, from what the pre-check measured:
+
+- `subjects` (the `person` rows) and the rows of each converted table (`source_rows`); the MEDS data has more
+    events, as visits, drugs and conditions also give end events;
+- `codes`: per table, where codes come from (see above);
+- `date_only_times`: per CDM datetime column, the share of its rows with a time, and of those the share whose time
+    the recommended `midnight_is_unknown_time` treats as unknown, which gives an event at the start or the end of
+    its day ([Date-only and midnight times](times.md)); birth times are left out, as they keep their time;
+- `unused_precise_times`: extension datetime columns with real times (fewer than 5% midnights, not judged to fill
+    unknown times) that the conversion does not read, on tables where a CDM datetime column is mostly dates
+    (more than half its times unknown), with the share of rows that have one. A site config can use them, e.g. a
+    check-in time as the visit start ([site pre-MEDS configs](../tutorials/custom-config.md#change-the-pre-meds-table-configs));
+- `billing_leak_guard_moves` and `visit_end_corrections`: the rows `billing_leak_guard` moves to their visit's end,
+    and the visits ending before they start that `omop_pre_meds` corrects, with the recommended setting;
+- `empty_optional_tables`: what an empty `care_site`, `visit_detail`, `note` or `provider` leaves out.
+
+The text report also shows the midnight profile by count of type concepts; the type concepts behind each verdict
+are in the JSON report (`midnight_decisions`, `midnights`). Without `--output-dir`, or with an empty one (an unset
+`$MEDS_DIR`), a warning says the disk check was skipped or measured the current folder.
+
+## Recommended settings
+
 It ends with the recommended settings as a `meds-extract-run` command. The data decides `omop_version`,
 `midnight_is_unknown_time` and whether to add `source_value_fallback=true`, the same on every machine; the machine decides only performance settings, which do
 not change the output: `POLARS_MAX_THREADS` (one thread per 6 GB of RAM, at most one per CPU: INSPECT converted
-well within 24 GB with 4 threads) and, below 24 GB of RAM, proportionally smaller pre-MEDS batches. The
+well within 24 GB with 4 threads) and pre-MEDS batches (`pre_meds_batch_input_rows` and
+`pre_meds_batching_row_threshold`) in proportion to the RAM against those 24 GB: smaller below, larger above (fewer
+batches run faster), at most 8 times the defaults (80M rows), an extrapolation from that one run. The
 recommendations are advice: nothing is applied.

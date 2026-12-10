@@ -17,16 +17,22 @@ import csv
 import gzip
 import json
 import logging
+import math
 import os
 import shutil
+import sys
 import tempfile
+import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 import yaml
+from omegaconf import OmegaConf
 from omop_schema.scan import table_name_from_path
 from pyarrow import parquet as pq
 
@@ -39,7 +45,11 @@ from .omop_versions import (
     normalize_omop_version,
 )
 from .pre_meds import decide_unknown_midnights, find_omop_root, unprefixed_view
-from .pre_meds_data_loader import ShardedTableDataLoader, load_raw_file
+from .pre_meds_data_loader import (
+    FOOTER_READ_THREADS,
+    ShardedTableDataLoader,
+    load_raw_file,
+)
 from .pre_meds_utils import (
     ADMISSION_ID,
     END_BEFORE_START_TABLES,
@@ -57,13 +67,28 @@ from .pre_meds_utils import (
 from .stages import PRE_MEDS_DEFAULTS, VOCABULARY_TABLES, _first_row
 from .unknown_times import describe, read_decisions
 
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
+
+# Progress goes to stderr, apart from the report on stdout: steps, table names, file counts, times and memory,
+# never a value.
+logger = logging.getLogger(__name__)
+
 #: Bytes of intermediates per row of the converted tables: converting INSPECT (about 245M events) needed about
 #: 12 GB of intermediates. A rough scale for the disk check, not a bound.
 BYTES_PER_ROW = 12e9 / 245e6
 #: RAM per Polars thread: INSPECT converted well within 24 GB with POLARS_MAX_THREADS=4, the one data point.
 RAM_PER_THREAD = 24 * 2**30 // 4
-#: Below this RAM, the batching defaults (`PRE_MEDS_DEFAULTS`) are scaled down in proportion.
+#: The batching defaults (`PRE_MEDS_DEFAULTS`) are scaled in proportion to RAM against this, ...
 KNOWN_GOOD_RAM = 24 * 2**30
+#: ... up to this many times the defaults: an extrapolation from the one known-good run, kept within an order of
+#: magnitude of it.
+MAX_BATCH_SCALE = 8
+#: Where cgroups (v1 and v2) are mounted, and the file naming the cgroup of this process.
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+PROC_CGROUP = Path("/proc/self/cgroup")
 #: Tables whose rows tell whether the source fills them (care sites, visit specialties, notes).
 POPULATED_TABLES = ("care_site", "visit_detail", "note", "provider")
 DATA_SUFFIXES = (".parquet", ".csv", ".csv.gz")
@@ -73,6 +98,24 @@ EXTENSION_COUNTS = ("nulls", "zeros", "empty", "zero_strings")
 #: streaming `unique` of each, whose memory is bounded by this many values; above it, ID-like columns keep the
 #: bounded-memory estimate.
 EXACT_DISTINCT_MAX = 10_000
+#: ... in tables of at most this many rows: an exact count takes a pass over every row per column, minutes for each
+#: billion-row table, while the estimate is close in this range (`--exact-distinct-max-rows`).
+EXACT_DISTINCT_MAX_ROWS = 100_000_000
+#: An extension datetime column with less than this share of midnights holds real times ...
+PRECISE_MIDNIGHT_SHARE = 0.05
+#: ... worth naming when a CDM datetime column of its table has more than this share of its times only as dates.
+COARSE_DATE_ONLY_SHARE = 0.5
+#: A column the conversion uses, of a pair it renames (5.3 and 5.4 names), filled in fewer rows than the column it
+#: drops by more than this share is warned about.
+RENAMED_FILL_GAP = 0.05
+#: What an empty optional table leaves out of the MEDS output.
+EMPTY_TABLE_EFFECT = {
+    "care_site": "no care site name (text_value) on visit events",
+    "visit_detail": "no visit-detail events",
+    "note": "no notes",
+    "provider": "no visit specialty (visit_specialty, VISIT_SPECIALTY//...)",
+}
+SITE_CONFIG_DOCS = "https://rvandewater.github.io/OMOP_MEDS/tutorials/custom-config/#change-the-pre-meds-table-configs"
 #: The share of a table's rows `source_value_fallback` would code above which the pre-check recommends it.
 SOURCE_VALUE_SHARE = 0.05
 #: The share of a table's rows without a concept but with a source value whose value is a code of one vocabulary
@@ -86,6 +129,81 @@ LOCAL_CONCEPT_ID = 2_000_000_000
 LOOKUP_TOP = 5
 
 
+#: The tables' scans during one pre-check run (`_scans_once`), so each profile reuses them rather than reading
+#: every shard's footer again; None outside a run.
+_SCANS: dict[tuple[Path, int], pl.LazyFrame | None] | None = None
+#: The step of the run being taken, for the progress log.
+_STEP = ""
+
+
+@contextmanager
+def _scans_once() -> Iterator[None]:
+    global _SCANS
+    _SCANS = {}
+    try:
+        yield
+    finally:
+        _SCANS = None
+
+
+def _scan(fp: Path, schema: Any) -> pl.LazyFrame | None:
+    """`load_raw_file`, scanned once per table in a pre-check run, and logged."""
+    if _SCANS is None:
+        return load_raw_file(fp, schema)
+    key, table = (fp, id(schema)), table_name_from_path(fp)
+    if key not in _SCANS:
+        start = time.monotonic()
+        _SCANS[key] = load_raw_file(fp, schema)
+        logger.info(
+            f"{_STEP}: {table} (footers of its files read in {_duration(start)})"
+        )
+    else:
+        logger.info(f"{_STEP}: {table}")
+    return _SCANS[key]
+
+
+def _duration(start: float) -> str:
+    seconds = int(time.monotonic() - start)
+    return f"{seconds // 3600}h{seconds // 60 % 60:02d}m{seconds % 60:02d}s"
+
+
+def _peak_memory() -> str:
+    if resource is None:
+        return "unknown"
+    peak = resource.getrusage(
+        resource.RUSAGE_SELF
+    ).ru_maxrss  # bytes on macOS, kilobytes on Linux
+    return f"{peak / (2**30 if sys.platform == 'darwin' else 2**20):.1f} GiB"
+
+
+class _Progress:
+    """Logs each step of the run as it starts, and its time and the peak memory so far as it ends."""
+
+    def __init__(self, steps: int) -> None:
+        self.steps, self.i, self.name = steps, 0, ""
+        self.run_start = self.start = time.monotonic()
+
+    def step(self, name: str) -> None:
+        global _STEP
+        self._finish()
+        self.i, self.name, self.start = self.i + 1, name, time.monotonic()
+        _STEP = name
+        logger.info(f"[{self.i}/{self.steps}] {name} ...")
+
+    def done(self) -> None:
+        self._finish()
+        logger.info(
+            f"Pre-check done in {_duration(self.run_start)}, peak memory {_peak_memory()}"
+        )
+
+    def _finish(self) -> None:
+        if self.name:
+            logger.info(
+                f"[{self.i}/{self.steps}] {self.name} done in {_duration(self.start)}, "
+                f"peak memory so far {_peak_memory()}"
+            )
+
+
 def _data_files(fp: Path) -> list[Path]:
     """The files `scan_table` reads of a table: its CSV files, else its Parquet files."""
     files = sorted(p for p in fp.rglob("*") if p.is_file()) if fp.is_dir() else [fp]
@@ -93,38 +211,55 @@ def _data_files(fp: Path) -> list[Path]:
     return [p for p in files if not p.name.lower().endswith(".parquet")] or files
 
 
-def _columns_and_rows(files: list[Path]) -> tuple[list[str], int | None]:
-    """The column names as written (union over shards), and the rows from Parquet footers (None for CSV)."""
-    names: dict[str, None] = {}
-    rows: int | None = 0
-    for fp in files:
-        if fp.name.lower().endswith(".parquet"):
-            meta = pq.ParquetFile(fp).metadata
-            names.update(dict.fromkeys(meta.schema.names))
-            rows += meta.num_rows
-        else:
-            opener = gzip.open if fp.name.lower().endswith(".gz") else open
-            with opener(fp, "rt", encoding="utf-8-sig", newline="") as f:
-                names.update(dict.fromkeys(next(csv.reader(f), [])))
-            rows = None
-    return list(names), rows
+def _file_header(fp: Path) -> tuple[list[str], int | None, int]:
+    """A data file's column names as written, its rows from the Parquet footer (None for CSV), and its size."""
+    size = fp.stat().st_size
+    if fp.name.lower().endswith(".parquet"):
+        meta = pq.ParquetFile(fp).metadata
+        return meta.schema.names, meta.num_rows, size
+    opener = gzip.open if fp.name.lower().endswith(".gz") else open
+    with opener(fp, "rt", encoding="utf-8-sig", newline="") as f:
+        return next(csv.reader(f), []), None, size
 
 
 def inventory(root: Path) -> dict[str, dict[str, Any]]:
-    """Per table (file or shard directory) in `root`: format, files, bytes, raw column names and Parquet rows."""
+    """Per table (file or shard directory) in `root`: format, files, bytes, raw column names (union over shards)
+    and Parquet rows. The files' footers and headers are read in `FOOTER_READ_THREADS` threads: on a shared
+    filesystem, one after another they add up to hours for an export of tens of thousands of shards."""
+    entries = {e: files for e in sorted(root.iterdir()) if (files := _data_files(e))}
+    every_file = [fp for files in entries.values() for fp in files]
+    threads = max(1, min(FOOTER_READ_THREADS, len(every_file)))
+    logger.info(
+        f"Reading the footers and headers of {len(every_file)} files of {len(entries)} tables "
+        f"({threads} threads)"
+    )
+    headers = {}
+    with ThreadPoolExecutor(threads) as pool:
+        for i, (fp, header) in enumerate(
+            zip(every_file, pool.map(_file_header, every_file)), 1
+        ):
+            headers[fp] = header
+            if (
+                len(every_file) >= 100
+                and i % (len(every_file) // 10) == 0
+                and i < len(every_file)
+            ):
+                logger.info(f"  {i}/{len(every_file)} files read")
     tables = {}
-    for entry in sorted(root.iterdir()):
-        files = _data_files(entry)
-        if not files:
-            continue
-        formats = sorted({f.name.lower().split(".", 1)[1] for f in files})
-        columns, rows = _columns_and_rows(files)
+    for entry, files in entries.items():
+        names: dict[str, None] = {}
+        rows: int | None = 0
+        for fp in files:
+            columns, file_rows, _ = headers[fp]
+            names.update(dict.fromkeys(columns))
+            rows = None if rows is None or file_rows is None else rows + file_rows
         tables[table_name_from_path(entry)] = {
-            "format": "/".join(formats) + (" shards" if entry.is_dir() else ""),
+            "format": "/".join(sorted({f.name.lower().split(".", 1)[1] for f in files}))
+            + (" shards" if entry.is_dir() else ""),
             "files": len(files),
-            "bytes": sum(f.stat().st_size for f in files),
+            "bytes": sum(headers[fp][2] for fp in files),
             "rows": rows,
-            "columns": columns,
+            "columns": list(names),
         }
     return tables
 
@@ -163,6 +298,45 @@ def choose_version(fits: dict[str, list[str]], hint: str | None) -> str:
     counts = Counter(v for vs in fits.values() for v in vs)
     order = list(SUPPORTED_OMOP_VERSIONS)
     return max(order, key=lambda v: (counts[v], v == hint, -order.index(v)))
+
+
+def version_evidence(
+    columns: dict[str, set[str]], version: str
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Per table, the CDM columns of other OMOP versions it has that `version`'s table lacks: `added` where they
+    sit beside `version`'s own columns (kept as extension columns, harmless), `contradicting` where they replace
+    columns only `version` has, none of which the table has (a rename: the export is likely another version).
+
+    Examples:
+        >>> cols = {"visit_occurrence": {"visit_occurrence_id", "admitting_source_value", "admitted_from_source_value"},
+        ...         "location": {"location_id", "latitude"}}
+        >>> version_evidence(cols, "5.3")
+        ({'location': ['latitude'], 'visit_occurrence': ['admitted_from_source_value']}, {})
+        >>> version_evidence({"visit_occurrence": {"admitted_from_source_value"}}, "5.3")[1]
+        {'visit_occurrence': ['admitted_from_source_value']}
+    """
+    schemas = {v: get_schema_loader(v) for v in SUPPORTED_OMOP_VERSIONS}
+    added: dict[str, list[str]] = {}
+    contradicting: dict[str, list[str]] = {}
+    for table in sorted(columns):
+        per_version = {
+            v: set(s.get_polars_schema(table))
+            for v, s in schemas.items()
+            if table in s.get_table_names()
+        }
+        if version not in per_version:
+            continue
+        mine = per_version[version]
+        others = set().union(*(c for v, c in per_version.items() if v != version))
+        theirs = sorted(columns[table] & (others - mine))
+        if not theirs:
+            continue
+        only_mine = mine - others
+        if only_mine and not columns[table] & only_mine:
+            contradicting[table] = theirs
+        else:
+            added[table] = theirs
+    return added, contradicting
 
 
 def describe_extension(stats: dict[str, Any]) -> str:
@@ -215,19 +389,31 @@ def table_checks(
     pair: list[str],
     extension: Sequence[str] = (),
     disclosure: Disclosure | None = None,
+    exact_max_rows: int | None = None,
 ) -> dict[str, Any]:
     """One streaming aggregate: the rows, the share of concept 0 or null in the standard and source concept
     columns `pair` (what `prefer_source` chooses between), and counts of the `extension` columns, as
-    `disclosure` (shareable by default) shows them."""
+    `disclosure` (shareable by default) shows them. Distinct counts are exact in tables of at most
+    `exact_max_rows` (`EXACT_DISTINCT_MAX_ROWS`) rows."""
     d = disclosure or Disclosure()
-    lf = load_raw_file(fp, schema)
+    lf = _scan(fp, schema)
     names = lf.collect_schema()
     present = [c for c in pair if c in names]
     ext = {c: (i, c.lower(), names[c.lower()]) for i, c in enumerate(extension)}
+    logger.info(
+        f"  one pass over its rows: row count, {len(present)} concept columns and {len(ext)} extension columns"
+    )
+    start = time.monotonic()
+    zero = {c: pl.col(c).fill_null(0) == 0 for c in present}
     row = (
         lf.select(
             pl.len().alias("rows"),
-            *((pl.col(c).fill_null(0) == 0).sum().alias(c) for c in present),
+            *(z.sum().alias(c) for c, z in zero.items()),
+            *(
+                [(zero[present[0]] & zero[present[1]]).sum().alias(":no_concept")]
+                if len(present) == 2
+                else []
+            ),
             *(
                 e
                 for i, name, dtype in ext.values()
@@ -238,15 +424,30 @@ def table_checks(
         .row(0, named=True)
     )
     rows = row["rows"]
+    logger.info(
+        f"  {rows} rows read in {_duration(start)}, peak memory so far {_peak_memory()}"
+    )
     shares = {c: d.share(row[c], rows) for c in present if rows}
     few = [
         c
         for c, (i, _, _) in ext.items()
         if row[f"{i}:distinct_approx"] <= EXACT_DISTINCT_MAX
     ]
+    limit = EXACT_DISTINCT_MAX_ROWS if exact_max_rows is None else exact_max_rows
+    if few and rows > limit:
+        logger.info(
+            f"  distinct counts of {len(few)} extension columns estimated: more than {limit} rows "
+            "(--exact-distinct-max-rows)"
+        )
+        few = []
     # A `unique` per column, not `n_unique()` in a select: the streaming engine holds a column's every row for
     # `n_unique()` (tens of GB for a billion-row table), but only its distinct values for `unique()`. One column at
     # a time: each query reads only its column, and queries run together would read every shard at once.
+    if few:
+        logger.info(
+            f"  exact distinct counts of {len(few)} extension columns, one column at a time"
+        )
+    start = time.monotonic()
     exact = {
         c: lf.select(pl.col(ext[c][1]))
         .drop_nulls()
@@ -256,6 +457,10 @@ def table_checks(
         .item()
         for c in few
     }
+    if few:
+        logger.info(
+            f"  exact distinct counts done in {_duration(start)}, peak memory so far {_peak_memory()}"
+        )
     stats = {}
     for c, (i, _, dtype) in ext.items():
         counts = {k: row[f"{i}:{k}"] for k in EXTENSION_COUNTS if f"{i}:{k}" in row}
@@ -278,9 +483,21 @@ def table_checks(
                 "distinct_exact": c in exact,
             }
         )
+    # The code of each row, with the default (standard first): its standard concept, else its source concept,
+    # else none (UNK, or its source value with source_value_fallback).
+    codes = (
+        {
+            "standard_concept": d.share(rows - row[present[0]], rows),
+            "source_concept": d.share(row[present[0]] - row[":no_concept"], rows),
+            "no_concept": d.share(row[":no_concept"], rows),
+        }
+        if len(present) == 2 and rows
+        else {}
+    )
     return (
         {"rows": rows}
         | ({"zero_or_null_concepts": shares} if shares else {})
+        | ({"codes": codes} if codes else {})
         | ({"extension_columns": stats} if stats else {})
     )
 
@@ -320,7 +537,7 @@ def visit_end_moves(
         return {}
     ends = visit_ends(
         correct_end_before_start(
-            load_raw_file(visit_fp, schema), END_BEFORE_START_TABLES["visit_occurrence"]
+            _scan(visit_fp, schema), END_BEFORE_START_TABLES["visit_occurrence"]
         )
     )
     moves = {}
@@ -328,7 +545,7 @@ def visit_end_moves(
         fp = get_table_path(root, t)
         if t in VISIT_TABLES or fp is None:
             continue
-        lf = load_raw_file(fp, schema)
+        lf = _scan(fp, schema)
         names = lf.collect_schema()
         known = known_at_visit_end(names, rules)
         if known is None or ADMISSION_ID not in names:
@@ -369,7 +586,7 @@ def source_value_fallback(
             continue
         frequent = pl.col("rows") >= min_count
         try:
-            lf = load_raw_file(fp, schema)
+            lf = _scan(fp, schema)
             counts = count_source_values(
                 lf, list(block.reference_cols), list(block.source_value_cols)
             )
@@ -436,7 +653,7 @@ def source_value_lookup_profile(
     concept_fp = get_table_path(root, "concept")
     if concept_fp is None:
         return {"tables": {}, "suggested_setting": None}
-    concept = load_raw_file(concept_fp, schema).select(
+    concept = _scan(concept_fp, schema).select(
         pl.col("concept_id").cast(pl.Int64),
         pl.col("vocabulary_id").cast(pl.String),
         pl.col("concept_code").cast(pl.String),
@@ -450,7 +667,7 @@ def source_value_lookup_profile(
             continue
         ref = list(block.reference_cols)
         try:
-            lf = load_raw_file(fp, schema)
+            lf = _scan(fp, schema)
             values = count_source_values(
                 lf, ref, list(block.source_value_cols)
             ).collect(engine="streaming")
@@ -573,7 +790,7 @@ def end_before_start(
         fp = get_table_path(root, t)
         if not tables.get(t) or fp is None:
             continue
-        lf = load_raw_file(fp, schema)
+        lf = _scan(fp, schema)
         if not _has_interval_columns(lf.collect_schema(), prefix):
             continue
         by_mode = {}
@@ -592,6 +809,207 @@ def end_before_start(
             )
         counted[t] = {"rows": tables[t], "by_midnight_is_unknown_time": by_mode}
     return counted
+
+
+def _strings(value: Any) -> set[str]:
+    """Every string in a nested config."""
+    if isinstance(value, str):
+        return {value}
+    if isinstance(value, dict):
+        return set().union(
+            *(_strings(v) | _strings(k) for k, v in value.items()), set()
+        )
+    if isinstance(value, (list, tuple)):
+        return set().union(*(_strings(v) for v in value), set())
+    return set()
+
+
+def _filled(stats: dict[str, Any]) -> float | None:
+    """The share of rows with a value (not null, 0, empty or "0"), or None when a count of it is suppressed."""
+    shares = [stats.get(f"{k}_share") for k in EXTENSION_COUNTS if k in stats]
+    if not shares or not all(isinstance(x, (int, float)) for x in shares):
+        return None
+    return round(1 - sum(shares), 4)
+
+
+def date_only_times(
+    decisions: list[dict], value: str
+) -> dict[tuple[str, str], dict[str, float]]:
+    """Per (table, column): the rows with a time, and the share of them `midnight_is_unknown_time: value` treats
+    as unknown (an event at a day boundary). Type concepts too small for their own decision follow the column's.
+
+    Examples:
+        >>> ds = [
+        ...     {"table": "x", "column": "x_datetime", "type_concept_id": None, "rows": 100, "midnight_share": 0.6,
+        ...      "unknown": True},
+        ...     {"table": "x", "column": "x_datetime", "type_concept_id": 1, "rows": 50, "midnight_share": 1.0,
+        ...      "unknown": True},
+        ...     {"table": "x", "column": "x_datetime", "type_concept_id": 2, "rows": 40, "midnight_share": 0.1,
+        ...      "unknown": False},
+        ... ]
+        >>> [date_only_times(ds, v)[("x", "x_datetime")]["unknown"] for v in ("false", "true", "auto")]
+        [0, 60.0, 56.0]
+    """
+    columns: dict[tuple[str, str], list[dict]] = {}
+    for d in decisions:
+        columns.setdefault((d["table"], d["column"]), []).append(d)
+    out = {}
+    for key, ds in columns.items():
+        overall = next(d for d in ds if d["type_concept_id"] is None)
+        midnight = overall["rows"] * overall["midnight_share"]
+        if value == "false":
+            unknown = 0
+        elif value == "true":
+            unknown = midnight
+        else:
+            typed = [d for d in ds if d["type_concept_id"] is not None]
+            unknown = sum(
+                d["rows"] * d["midnight_share"] for d in typed if d["unknown"]
+            )
+            rest = midnight - sum(d["rows"] * d["midnight_share"] for d in typed)
+            unknown += max(0.0, rest) if overall["unknown"] else 0
+        out[key] = {
+            "rows": overall["rows"],
+            "unknown": round(unknown, 1),
+            "midnight_share": overall["midnight_share"],
+            "judged_unknown": overall["unknown"],
+        }
+    return out
+
+
+def expected_output(
+    tables: dict[str, dict],
+    converted: list[str],
+    decisions: list[dict],
+    midnights: str,
+    pre_meds: Any,
+    schema: Any,
+    moves: dict[str, dict],
+    ends: dict[str, dict],
+    populated: dict[str, bool],
+    d: Disclosure,
+) -> dict[str, Any]:
+    """What the conversion will make of the input with the recommended settings, from what the pre-check measured:
+    subjects, rows, where codes come from, which times are dates only, real times it leaves unused, what the
+    leakage guards move, and what empty optional tables leave out."""
+    precision: dict[str, dict] = {}
+    unused: dict[str, Any] = {}
+    candidates = []
+    for (table, column), t in sorted(date_only_times(decisions, midnights).items()):
+        if (table, column) == ("person", "birth_datetime"):
+            continue  # MEDS_BIRTH keeps its time: THEMIS sets an unknown birth time to midnight
+        rows = tables.get(table, {}).get("rows") or 0
+        cdm = (
+            set(schema.get_polars_schema(table))
+            if table in schema.get_table_names()
+            else set()
+        )
+        entry = {
+            "rows_with_time": d.share(t["rows"], rows),
+            "date_only": d.share(round(t["unknown"]), t["rows"]),
+        }
+        if column in cdm:
+            precision[f"{table}.{column}"] = entry
+        elif t["midnight_share"] < PRECISE_MIDNIGHT_SHARE and not t["judged_unknown"]:
+            used = (
+                _strings(OmegaConf.to_container(pre_meds[table]))
+                if table in pre_meds
+                else set()
+            )
+            if column not in used:
+                candidates.append((table, column, entry["rows_with_time"]))
+    coarse = {
+        k.split(".")[0]
+        for k, e in precision.items()
+        if isinstance(e["date_only"], float) and e["date_only"] > COARSE_DATE_ONLY_SHARE
+    }
+    for table, column, share in candidates:
+        if table in coarse:
+            unused[f"{table}.{column}"] = share
+    rows = {t: tables[t]["rows"] for t in converted}
+    corrections = {
+        t: e["by_midnight_is_unknown_time"].get(midnights)
+        or e["by_midnight_is_unknown_time"].get("false")
+        for t, e in ends.items()
+    }
+    return {
+        "subjects": tables.get("person", {}).get("rows"),
+        "source_rows": rows,
+        "source_rows_total": sum(r for r in rows.values() if r)
+        if None not in rows.values()
+        else None,
+        "codes": {t: tables[t]["codes"] for t in converted if "codes" in tables[t]},
+        "date_only_times": precision,
+        "unused_precise_times": unused,
+        "billing_leak_guard_moves": {
+            t: {"moved": m["moved"], "moved_share": m.get("moved_share")}
+            for t, m in moves.items()
+            if m["moved"]
+        },
+        "visit_end_corrections": corrections,
+        "empty_optional_tables": {
+            t: EMPTY_TABLE_EFFECT[t] for t, has in populated.items() if not has
+        },
+    }
+
+
+def _pct(x: Any) -> str:
+    return (
+        f"{x:.1%}"
+        if isinstance(x, (int, float)) and not isinstance(x, bool)
+        else str(x)
+    )
+
+
+def describe_expected(out: dict[str, Any]) -> list[str]:
+    """The expected output as lines for the text report."""
+    lines = ["Expected MEDS output, with the recommended settings:"]
+    if out["subjects"] is not None:
+        lines.append(f"  subjects: {out['subjects']} (person rows)")
+    if out["source_rows_total"] is not None:
+        lines.append(
+            f"  source rows: {out['source_rows_total']} in {len(out['source_rows'])} tables; events are more, as "
+            "visits, drugs and conditions also give end events"
+        )
+    if out["codes"]:
+        lines.append(
+            "  codes: standard concept / source concept / no concept (UNK, or the source value with "
+            "source_value_fallback):"
+        )
+        for t, c in out["codes"].items():
+            lines.append(
+                f"    {t}: {_pct(c['standard_concept'])} / {_pct(c['source_concept'])} / {_pct(c['no_concept'])}"
+            )
+    if out["date_only_times"]:
+        lines.append(
+            "  times only as dates (midnights treated as unknown: an event at the start or end of its "
+            "day), of the rows with a time:"
+        )
+        for k, e in out["date_only_times"].items():
+            lines.append(
+                f"    {k}: {_pct(e['date_only'])} (rows with a time: {_pct(e['rows_with_time'])})"
+            )
+    if out["unused_precise_times"]:
+        lines.append(
+            "  real times in extension columns the conversion does not use, on tables whose times are "
+            f"mostly dates (a site config can use them: {SITE_CONFIG_DOCS}):"
+        )
+        for k, share in out["unused_precise_times"].items():
+            lines.append(f"    {k}: in {_pct(share)} of rows")
+    for t, m in out["billing_leak_guard_moves"].items():
+        share = f" ({_pct(m['moved_share'])})" if m["moved_share"] is not None else ""
+        lines.append(
+            f"  billing_leak_guard moves {m['moved']} rows of {t}{share} to their visit's end"
+        )
+    for t, c in out["visit_end_corrections"].items():
+        if c and (c.get("end_time_before_start") or c.get("end_date_before_start")):
+            lines.append(
+                f"  {t} ending before it starts, corrected: {c.get('end_time_before_start')} end times, "
+                f"{c.get('end_date_before_start')} end dates"
+            )
+    for t, effect in out["empty_optional_tables"].items():
+        lines.append(f"  {t} is empty: {effect}")
+    return lines
 
 
 def recommend_midnights(decisions: list[dict]) -> dict[str, Any]:
@@ -619,30 +1037,101 @@ def recommend_midnights(decisions: list[dict]) -> dict[str, Any]:
     return {"value": value, "reason": reason, "unknown": unknown, "kept": kept}
 
 
-def machine(output_dir: Path | None) -> dict[str, Any]:
-    """CPUs and RAM (the SLURM allocation when inside a job), and free disk at `output_dir`."""
+def _cgroup_values(name_v2: str, name_v1: str) -> list[str]:
+    """The contents of a cgroup control file in the cgroup of this process and every cgroup above it (a job's
+    limit is often set on a parent of the process's cgroup), from cgroup v2 (`<root>/<path>/<name_v2>`) or v1
+    (`<root>/<controller>/<path>/<name_v1>`)."""
+    try:
+        lines = PROC_CGROUP.read_text().splitlines()
+    except OSError:
+        return []
+    controller = name_v1.split(".", 1)[0]
+    values = []
+    for line in lines:
+        _, controllers, path = line.split(":", 2)
+        if controllers == "":
+            base, name = CGROUP_ROOT, name_v2
+        elif controller in controllers.split(","):
+            base, name = CGROUP_ROOT / controllers, name_v1
+        else:
+            continue
+        cgroup = Path(path)
+        for directory in (cgroup, *cgroup.parents):
+            try:
+                values.append(
+                    (base / directory.relative_to("/") / name).read_text().strip()
+                )
+            except (OSError, ValueError):
+                continue
+    return values
+
+
+def cgroup_memory_limit() -> int | None:
+    """The memory limit of this process's cgroup, in bytes: what LSF, SLURM or a container enforce through
+    cgroups, which the node's physical memory overstates. None without one."""
+    limits = [
+        int(v)
+        for v in _cgroup_values("memory.max", "memory.limit_in_bytes")
+        if v.isdigit()
+    ]
+    # cgroup v1 writes "no limit" as a number near 2**63.
+    limits = [b for b in limits if b < 2**60]
+    return min(limits) if limits else None
+
+
+def cgroup_cpu_limit() -> int | None:
+    """The CPUs the CPU quota of this process's cgroup allows (rounded up), or None without a quota (cgroup v1
+    is taken to use the default period of 100 ms)."""
+    quotas = []
+    for value in _cgroup_values("cpu.max", "cpu.cfs_quota_us"):
+        quota, _, period = value.partition(" ")
+        if quota.isdigit():
+            quotas.append(int(quota) / int(period or 100_000))
+    return max(1, math.ceil(min(quotas))) if quotas else None
+
+
+def machine(
+    output_dir: Path | None, cpus: int | None = None, memory_gb: float | None = None
+) -> dict[str, Any]:
+    """CPUs and RAM, and free disk at `output_dir`. CPUs and RAM are those given, else the job's allocation
+    (SLURM's or LSF's variables, the cgroup's limits), else the machine's."""
     env = os.environ
-    if env.get("SLURM_CPUS_PER_TASK", "").isdigit():
+    in_job = "SLURM_JOB_ID" in env or "LSB_JOBID" in env
+    if cpus:
+        cpu_source = "--cpus"
+    elif env.get("SLURM_CPUS_PER_TASK", "").isdigit():
         cpus, cpu_source = int(env["SLURM_CPUS_PER_TASK"]), "SLURM_CPUS_PER_TASK"
+    elif env.get("LSB_DJOB_NUMPROC", "").isdigit():
+        cpus, cpu_source = int(env["LSB_DJOB_NUMPROC"]), "LSB_DJOB_NUMPROC"
     elif hasattr(os, "sched_getaffinity"):
         cpus, cpu_source = len(os.sched_getaffinity(0)), "CPU affinity"
     else:
         cpus, cpu_source = os.cpu_count() or 1, "os.cpu_count"
+    if cpu_source != "--cpus" and (quota := cgroup_cpu_limit()) and quota < cpus:
+        cpus, cpu_source = quota, "cgroup CPU quota"
+    physical = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     # SLURM gives memory in megabytes.
-    if env.get("SLURM_MEM_PER_NODE", "").isdigit():
+    if memory_gb:
+        ram, ram_source = int(memory_gb * 2**30), "--memory-gb"
+    elif env.get("SLURM_MEM_PER_NODE", "").isdigit():
         ram, ram_source = int(env["SLURM_MEM_PER_NODE"]) * 2**20, "SLURM_MEM_PER_NODE"
     elif env.get("SLURM_MEM_PER_CPU", "").isdigit():
         ram = int(env["SLURM_MEM_PER_CPU"]) * 2**20 * cpus
         ram_source = "SLURM_MEM_PER_CPU"
+    elif (limit := cgroup_memory_limit()) and limit < physical:
+        ram, ram_source = limit, "cgroup memory limit"
     else:
-        ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-        ram_source = "physical memory"
+        ram, ram_source = physical, "physical memory"
     info = {
         "cpus": cpus,
         "cpu_source": cpu_source,
         "ram_bytes": ram,
         "ram_source": ram_source,
+        "in_job": in_job,
     }
+    logger.info(
+        f"CPUs {cpus} ({cpu_source}), memory {ram / 2**30:.1f} GiB ({ram_source})"
+    )
     if output_dir is not None:
         existing = next(p for p in (output_dir, *output_dir.parents) if p.exists())
         info["output_free_bytes"] = shutil.disk_usage(existing).free
@@ -684,10 +1173,17 @@ def recommend(report: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         )
     # Performance only. Threads: as many as the CPUs and the RAM per thread of the one known-good run allow.
     threads = max(1, min(hw["cpus"], hw["ram_bytes"] // RAM_PER_THREAD))
-    if hw["ram_bytes"] < KNOWN_GOOD_RAM:
-        # Less RAM than the known-good run: batch the large tables in proportionally smaller batches.
-        rows = PRE_MEDS_DEFAULTS["pre_meds_batch_input_rows"]
-        scaled = max(10**6, rows * hw["ram_bytes"] // KNOWN_GOOD_RAM // 10**6 * 10**6)
+    if hw.get("in_job") and hw["ram_source"] == "physical memory":
+        warnings.append(
+            "Inside a scheduler job, only the node's physical memory is visible, not the job's limit: pass the "
+            "job's memory and CPUs with --memory-gb and --cpus for settings that fit the job."
+        )
+    # Batch the large tables in batches in proportion to the RAM against the known-good run's: smaller below
+    # it, larger (up to MAX_BATCH_SCALE times the defaults, in fewer batches, which run faster) above it.
+    rows = PRE_MEDS_DEFAULTS["pre_meds_batch_input_rows"]
+    scaled = rows * hw["ram_bytes"] // KNOWN_GOOD_RAM // 10**6 * 10**6
+    scaled = max(10**6, min(rows * MAX_BATCH_SCALE, scaled))
+    if scaled != rows:
         overrides += [
             f"++stage_cfg.pre_meds_batching_row_threshold={scaled}",
             f"++stage_cfg.pre_meds_batch_input_rows={scaled}",
@@ -708,15 +1204,35 @@ def precheck(
     omop_version: str | None = None,
     exact: bool = False,
     min_cell: int = MIN_CELL,
+    cpus: int | None = None,
+    memory_gb: float | None = None,
+    exact_distinct_max_rows: int | None = None,
 ) -> dict[str, Any]:
     """The pre-check report of the OMOP tables in `input_dir` (see the module docstring): shareable, or with
-    `exact` every count (see `Disclosure`)."""
+    `exact` every count (see `Disclosure`). `cpus` and `memory_gb` are the job's, when not visible."""
     d = Disclosure(exact, min_cell)
     found = find_omop_root(input_dir)
-    with tempfile.TemporaryDirectory() as tmp:
+    progress = _Progress(7)
+    logger.info(
+        f"POLARS_MAX_THREADS={pl.thread_pool_size()}, footer read threads {FOOTER_READ_THREADS}"
+    )
+    with tempfile.TemporaryDirectory() as tmp, _scans_once():
         root = unprefixed_view(found, Path(tmp) / "view")
+        progress.step("inventory")
         tables = inventory(root)
         warnings = []
+        if output_dir is None:
+            warnings.append(
+                "No --output-dir: the free disk space for the intermediates was not checked."
+            )
+        elif str(output_dir) in ("", "."):
+            warnings.append(
+                "--output-dir is the current folder (is $MEDS_DIR empty?): the disk check and the recommended "
+                "command use it."
+            )
+        columns = {
+            t: {c.lower() for c in info["columns"]} for t, info in tables.items()
+        }
         fits = {
             t: fs
             for t, info in tables.items()
@@ -733,12 +1249,55 @@ def precheck(
             hint = normalize_omop_version(source.get("cdm_version", "").lstrip("vV"))
         except ValueError:
             hint = None
-        chosen = normalize_omop_version(omop_version or choose_version(fits, hint))
-        misfits = sorted(t for t, vs in fits.items() if chosen not in vs)
-        if misfits:
+        # The declared version (cdm_source) unless a table contradicts it (another version's renamed columns in
+        # place of its own); else the version most tables fit. Columns of another version beside a version's own
+        # are added columns, kept as extension columns, and do not count against it.
+        hint_contradicted = version_evidence(columns, hint)[1] if hint else {}
+        votes = Counter(v for vs in fits.values() for v in vs)
+        if omop_version:
+            chosen, reason = (
+                normalize_omop_version(omop_version),
+                "given (--omop-version)",
+            )
+        elif hint and not hint_contradicted:
+            chosen, reason = (
+                hint,
+                f"cdm_source declares {hint}, and no table contradicts it",
+            )
+        else:
+            chosen = choose_version(fits, hint)
+            reason = f"most tables fit {chosen} " + (
+                f"(cdm_source declares {hint}, contradicted by {sorted(hint_contradicted)})"
+                if hint
+                else "(cdm_source declares no version)"
+            )
+        added, contradicting = version_evidence(columns, chosen)
+        if contradicting:
+            warnings.append(
+                f"Tables whose columns do not fit OMOP {chosen}, with another version's columns in place of its "
+                "own: "
+                + ", ".join(
+                    f"{t} (fits {fits[t] or 'none'}) {c}"
+                    for t, c in contradicting.items()
+                )
+            )
+        if added:
+            warnings.append(
+                f"Tables whose columns do not fit OMOP {chosen} alone, with columns of another version added (kept "
+                "as extension columns): "
+                + ", ".join(
+                    f"{t} (fits {fits[t] or 'none'}) {c}" for t, c in added.items()
+                )
+            )
+        missing = sorted(
+            t
+            for t, vs in fits.items()
+            if chosen not in vs and t not in added | contradicting
+        )
+        if missing:
             warnings.append(
                 f"Tables whose columns do not fit OMOP {chosen}: "
-                + ", ".join(f"{t} (fits {fits[t] or 'none'})" for t in misfits)
+                + ", ".join(f"{t} (fits {fits[t] or 'none'})" for t in missing)
             )
         schema = get_schema_loader(chosen)
         for t, info in tables.items():
@@ -755,40 +1314,70 @@ def precheck(
             del info["columns"]
         pre_meds = load_pre_meds_tables(chosen)
         converted = sorted(tables.keys() & {*pre_meds, "death"})
+        # Pairs the conversion renames (5.3 and 5.4 names) that the export has under both names: the conversion
+        # keeps the new name's column and drops the old one, so both are profiled.
+        both_names = {
+            t: [
+                (old, new)
+                for old, new in (
+                    OmegaConf.to_container(pre_meds[t]).get("column_renames") or {}
+                ).items()
+                if old in columns[t] and new in columns[t]
+            ]
+            for t in converted
+            if t in pre_meds
+        }
+        both_names = {t: pairs for t, pairs in both_names.items() if pairs}
         extended = {t for t, info in tables.items() if info.get("non_cdm_columns")}
         unreadable = set()
+        both_names_stats: dict[str, dict[str, dict]] = {}
+        progress.step("table_checks")
         for t in sorted({*converted, *POPULATED_TABLES, *extended} & tables.keys()):
             ref = list(pre_meds[t].reference_cols) if t in pre_meds else []
             pair = (
                 ref if len(ref) == 2 and ref[1].endswith("_source_concept_id") else []
             )
+            extension = tables[t].get("non_cdm_columns", [])
+            known = {c.lower() for c in extension}
+            renamed = [c for pr in both_names.get(t, []) for c in pr if c not in known]
             try:
                 tables[t] |= table_checks(
                     get_table_path(root, t),
                     schema,
                     pair,
-                    tables[t].get("non_cdm_columns", []),
+                    [*extension, *renamed],
                     d,
+                    exact_distinct_max_rows,
                 )
+                profiled = tables[t].get("extension_columns", {})
+                for c in renamed:
+                    both_names_stats.setdefault(t, {})[c] = profiled.pop(c)
+                if t in both_names and not profiled:
+                    tables[t].pop("extension_columns", None)
             except (pl.exceptions.PolarsError, OSError, ValueError) as e:
                 unreadable.add(t)
                 # The type only: a message may quote a value.
                 warnings.append(
                     f"{t} could not be read ({type(e).__name__}); a run would fail on it too."
                 )
+        progress.step("midnight_decisions")
         midnight_rules, decisions = midnight_decisions(
             root, schema, converted, Path(tmp)
         )
         midnights = recommend_midnights(decisions)
         readable = {t: tables[t]["rows"] for t in converted if t not in unreadable}
+        progress.step("end_before_start")
         ends = end_before_start(
             root, schema, readable, midnights["value"], midnight_rules, d
         )
+        progress.step("source_value_fallback")
         fallback = source_value_fallback(
             root, schema, pre_meds, converted, disclosure=d
         )
+        progress.step("source_value_lookup")
         lookup = source_value_lookup_profile(root, schema, pre_meds, converted, d)
         rules = load_pre_meds_config(chosen)[1].get("known_at_visit_end") or {}
+        progress.step("visit_end_moves")
         moves = visit_end_moves(root, schema, converted, dict(rules), d)
         if any(m["moved"] for m in moves.values()):
             warnings.append(
@@ -797,6 +1386,34 @@ def precheck(
                 "during the stay unless billing_leak_guard (on by default) moves them to that end; keep it on "
                 "(see visit_end_moves)."
             )
+        renamed_columns = {}
+        for t, pairs in both_names.items():
+            stats = {
+                c: s for c, s in tables[t].get("extension_columns", {}).items()
+            } | both_names_stats.get(t, {})
+            stats = {c.lower(): s for c, s in stats.items()}
+            renamed_columns[t] = []
+            for old, new in pairs:
+                entry = {
+                    "used": new,
+                    "dropped": old,
+                    new: stats.get(new),
+                    old: stats.get(old),
+                }
+                renamed_columns[t].append(entry)
+                f_new, f_old = (
+                    _filled(stats.get(new) or {}),
+                    _filled(stats.get(old) or {}),
+                )
+                if (
+                    f_new is not None
+                    and f_old is not None
+                    and f_new < f_old - RENAMED_FILL_GAP
+                ):
+                    warnings.append(
+                        f"{t} has both {old} and {new}: the conversion uses {new} (a value in {f_new:.0%} of rows) "
+                        f"and drops {old} (a value in {f_old:.0%})."
+                    )
         missing_vocab = [t for t in VOCABULARY_TABLES if t not in tables]
         if missing_vocab:
             warnings.append(
@@ -807,10 +1424,15 @@ def precheck(
             "disclosure": d.describe(),
             "omop_version": {
                 "chosen": chosen,
+                "reason": reason,
                 "given": omop_version,
                 "cdm_source": source.get("cdm_version"),
+                "votes": {v: votes[v] for v in SUPPORTED_OMOP_VERSIONS},
+                "added_columns": added,
+                "contradicting_columns": contradicting,
                 "fitting_versions": {t: fits[t] for t in sorted(fits)},
             },
+            "columns_under_both_names": renamed_columns,
             "prefixed_file_names": root != found,
             "tables": tables,
             "converted_tables": converted,
@@ -830,10 +1452,24 @@ def precheck(
             "intermediate_bytes_estimate": (
                 int(sum(rows) * BYTES_PER_ROW) if None not in rows else None
             ),
-            "machine": machine(output_dir),
+            "machine": machine(output_dir, cpus, memory_gb),
             "warnings": warnings,
         }
+        populated = report["populated"]
+        report["expected_output"] = expected_output(
+            tables,
+            converted,
+            decisions,
+            midnights["value"],
+            pre_meds,
+            schema,
+            moves,
+            ends,
+            populated,
+            d,
+        )
     report["recommended"], report["warnings"] = recommend(report)
+    progress.done()
     return report
 
 
@@ -842,7 +1478,17 @@ def format_report(
 ) -> str:
     """The report as YAML (the midnight decisions as sentences), and the recommended settings as a command."""
     shown = {
-        k: v for k, v in report.items() if k not in ("midnight_decisions", "warnings")
+        k: v
+        for k, v in report.items()
+        if k not in ("midnight_decisions", "warnings", "expected_output")
+    }
+    # The per-column times are in the expected output; the type concepts behind them are in the JSON report.
+    m = report["midnights"]
+    shown["midnights"] = {
+        "value": m["value"],
+        "reason": m["reason"],
+        "type_concepts_with_unknown_midnights": len(m["unknown"]),
+        "type_concepts_with_real_midnights": len(m["kept"]),
     }
     # Extension columns on one line each, in place of their bare names.
     shown["tables"] = {t: dict(info) for t, info in report["tables"].items()}
@@ -859,6 +1505,7 @@ def format_report(
         [
             # Unwrapped: one line per extension column.
             yaml.safe_dump(shown, sort_keys=False, width=2**16).rstrip(),
+            *describe_expected(report["expected_output"]),
             *(f"WARNING: {w}" for w in report["warnings"]),
             f"{env} meds-extract-run spec=OMOP output_dir={output_dir or '$MEDS_DIR'} "
             f'do_download=false input_dir={input_dir} "overrides=[{overrides}]"',
@@ -891,10 +1538,46 @@ def main(argv: list[str] | None = None) -> None:
         default=MIN_CELL,
         help=f"smallest count a shareable report shows (default {MIN_CELL})",
     )
+    parser.add_argument(
+        "--cpus",
+        type=int,
+        help="the job's CPUs, when the pre-check cannot see them (default: SLURM's or LSF's variables, the "
+        "cgroup's CPU quota or CPU affinity)",
+    )
+    parser.add_argument(
+        "--memory-gb",
+        type=float,
+        help="the job's memory in GiB, when the pre-check cannot see it (default: SLURM's variables, the cgroup's "
+        "memory limit or the physical memory)",
+    )
+    parser.add_argument(
+        "--exact-distinct-max-rows",
+        type=int,
+        default=EXACT_DISTINCT_MAX_ROWS,
+        help="count the distinct values of extension columns exactly in tables of at most this many rows; "
+        f"estimate them above (default {EXACT_DISTINCT_MAX_ROWS})",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="no progress log on stderr (steps, tables, times and memory), only warnings",
+    )
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
+    logging.basicConfig(
+        level=logging.WARNING,
+        format="%(asctime)s %(levelname)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    logger.setLevel(logging.WARNING if args.quiet else logging.INFO)
     report = precheck(
-        args.input_dir, args.output_dir, args.omop_version, args.exact, args.min_cell
+        args.input_dir,
+        args.output_dir,
+        args.omop_version,
+        args.exact,
+        args.min_cell,
+        args.cpus,
+        args.memory_gb,
+        args.exact_distinct_max_rows,
     )
     if args.json:
         args.json.write_text(json.dumps(report, indent=2))
