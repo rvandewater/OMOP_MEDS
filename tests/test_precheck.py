@@ -12,6 +12,7 @@ from OMOP_MEDS import precheck as precheck_module
 from OMOP_MEDS.disclosure import Disclosure
 from OMOP_MEDS.omop_versions import get_schema_loader
 from OMOP_MEDS.precheck import (
+    format_report,
     describe_extension,
     end_before_start,
     machine,
@@ -136,6 +137,131 @@ def test_precheck_synthetic(synthetic: Path, tmp_path: Path):
     )
     assert any("concept_relationship" in w for w in report["warnings"])
     assert "++stage_cfg.omop_version=5.4" in report["recommended"]["overrides"]
+
+
+@pytest.fixture
+def hybrid(tmp_path: Path) -> Path:
+    """A 5.3 export (cdm_source says so) with 5.4 columns added: a 5.4 column on location, and visit_occurrence
+    under both its 5.3 and 5.4 names, the 5.4 one empty; date-only visit times beside an extension column of real
+    check-in times; conditions coded by standard concept, source concept only, and neither."""
+    d = tmp_path / "hybrid"
+    d.mkdir()
+    pl.DataFrame({"cdm_source_name": ["x"], "cdm_version": ["v5.3.1"]}).write_parquet(
+        d / "cdm_source.parquet"
+    )
+    pl.DataFrame(
+        {"person_id": range(1, 41), "year_of_birth": [1980] * 40}
+    ).write_parquet(d / "person.parquet")
+    pl.DataFrame({"location_id": [1, 2], "latitude": [40.8, 40.7]}).write_parquet(
+        d / "location.parquet"
+    )
+    n = 2000
+    start = datetime(2020, 1, 1)
+    pl.DataFrame(
+        {
+            "visit_occurrence_id": range(n),
+            "person_id": [1 + i % 40 for i in range(n)],
+            "visit_concept_id": [9201] * n,
+            "visit_start_date": [(start + timedelta(days=i)).date() for i in range(n)],
+            "visit_start_datetime": [start + timedelta(days=i) for i in range(n)],
+            "visit_end_date": [(start + timedelta(days=i)).date() for i in range(n)],
+            "visit_end_datetime": [start + timedelta(days=i) for i in range(n)],
+            "visit_type_concept_id": [32817] * n,
+            "admitting_source_value": ["ED"] * n,
+            "admitted_from_source_value": [None] * n,
+            "xtn_check_in_datetime": [
+                start + timedelta(days=i, hours=8, minutes=i % 60) if i % 2 else None
+                for i in range(n)
+            ],
+        },
+        schema_overrides={"admitted_from_source_value": pl.String},
+    ).write_parquet(d / "visit_occurrence.parquet")
+    pl.DataFrame(
+        {
+            "condition_occurrence_id": range(100),
+            "person_id": [1] * 100,
+            "condition_concept_id": [201826] * 60 + [0] * 40,
+            "condition_source_concept_id": [44819500] * 60 + [44819500] * 25 + [0] * 15,
+            "condition_start_date": [date(2020, 1, 1)] * 100,
+            "condition_type_concept_id": [32817] * 100,
+        }
+    ).write_parquet(d / "condition_occurrence.parquet")
+    return d
+
+
+def test_precheck_hybrid_export_and_expected_output(
+    hybrid: Path, monkeypatch, tmp_path: Path
+):
+    monkeypatch.chdir(tmp_path)
+    report = precheck(hybrid, Path(""))
+
+    version = report["omop_version"]
+    # The declared version, not the vote: location's 5.4 column and admitted_from_* are added beside 5.3's own.
+    assert (version["chosen"], version["reason"]) == (
+        "5.3",
+        "cdm_source declares 5.3, and no table contradicts it",
+    )
+    assert version["added_columns"] == {
+        "location": ["latitude"],
+        "visit_occurrence": ["admitted_from_source_value"],
+    }
+    assert version["contradicting_columns"] == {}
+    assert version["votes"]["5.4"] > version["votes"]["5.3"]
+    assert any("--output-dir is the current folder" in w for w in report["warnings"])
+
+    # Both names of a renamed pair: the conversion keeps the 5.4 name, empty here, and drops the filled 5.3 one.
+    (pair,) = report["columns_under_both_names"]["visit_occurrence"]
+    assert (pair["used"], pair["dropped"]) == (
+        "admitted_from_source_value",
+        "admitting_source_value",
+    )
+    assert pair["admitted_from_source_value"]["nulls_share"] == 1.0
+    assert any(
+        "both admitting_source_value and admitted_from_source_value" in w
+        and "uses admitted_from_source_value" in w
+        for w in report["warnings"]
+    )
+    assert "admitting_source_value" not in report["tables"]["visit_occurrence"].get(
+        "extension_columns", {}
+    )
+
+    out = report["expected_output"]
+    assert out["subjects"] == 40
+    assert out["codes"]["condition_occurrence"] == {
+        "standard_concept": 0.6,
+        "source_concept": 0.25,
+        "no_concept": 0.15,
+    }
+    assert (
+        out["date_only_times"]["visit_occurrence.visit_start_datetime"]["date_only"]
+        == 1.0
+    )
+    assert out["unused_precise_times"] == {
+        "visit_occurrence.xtn_check_in_datetime": 0.5
+    }
+    assert out["empty_optional_tables"]["visit_detail"] == "no visit-detail events"
+
+    text = format_report(report, Path("in"), None)
+    assert (
+        "Expected MEDS output" in text
+        and "condition_occurrence: 60.0% / 25.0% / 15.0%" in text
+    )
+    assert "visit_occurrence.xtn_check_in_datetime: in 50.0% of rows" in text
+    assert "type_concepts_with_unknown_midnights" in text
+
+
+def test_a_contradicted_declaration_falls_back_to_the_vote(hybrid: Path):
+    # visit_occurrence with only the 5.4 names contradicts a declared 5.3: the vote decides, and against the
+    # chosen 5.4 nothing contradicts.
+    fp = hybrid / "visit_occurrence.parquet"
+    pl.read_parquet(fp).drop("admitting_source_value").write_parquet(fp)
+    version = precheck(hybrid)["omop_version"]
+    assert version["chosen"] == "5.4"
+    assert (
+        version["reason"]
+        == "most tables fit 5.4 (cdm_source declares 5.3, contradicted by ['visit_occurrence'])"
+    )
+    assert version["contradicting_columns"] == {}
 
 
 def test_precheck_given_version_and_cli(synthetic: Path, tmp_path: Path, capsys):
