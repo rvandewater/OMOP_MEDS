@@ -69,9 +69,10 @@ names and the names of type concepts: never a value from a data table, nor a pat
 Extension columns are reported as counts and shares only, never a value, example or minimum of a column.
 
 The number of distinct values counts categories (how many department specialties there are), not people, so it
-is not suppressed. It is exact (`n_unique`, in a second streaming pass over only those columns) when the
-HyperLogLog estimate (`approx_n_unique`) is at most 10,000; above that (ID-like columns such as `trace_id`) it
-stays the estimate, which keeps memory bounded and can be off by a few percent, and the text report marks it `~`.
+is not suppressed. It is exact (a streaming `unique` of each such column, one column at a time, which holds only
+its distinct values) when the HyperLogLog estimate (`approx_n_unique`) is at most 10,000; above that (ID-like
+columns such as `trace_id`) it stays the estimate, which keeps memory bounded and can be off by a few percent, and
+the text report marks it `~`.
 
 The pre-check applies small-cell suppression to individual metrics using the same code as the
 [post-check](postcheck.md#privacy-shareable-and-exact-reports) (`OMOP_MEDS.disclosure`). Review the report before

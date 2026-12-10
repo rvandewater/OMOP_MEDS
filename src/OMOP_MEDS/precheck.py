@@ -69,8 +69,9 @@ POPULATED_TABLES = ("care_site", "visit_detail", "note", "provider")
 DATA_SUFFIXES = (".parquet", ".csv", ".csv.gz")
 #: The counts reported of an extension column: nulls, 0 (numbers), and empty and "0" (text).
 EXTENSION_COUNTS = ("nulls", "zeros", "empty", "zero_strings")
-#: Extension columns with at most this many distinct values (HyperLogLog estimate) are counted exactly, in a
-#: second streaming pass over only those columns; above it, ID-like columns keep the bounded-memory estimate.
+#: Extension columns with at most this many distinct values (HyperLogLog estimate) are counted exactly, by a
+#: streaming `unique` of each, whose memory is bounded by this many values; above it, ID-like columns keep the
+#: bounded-memory estimate.
 EXACT_DISTINCT_MAX = 10_000
 #: The share of a table's rows `source_value_fallback` would code above which the pre-check recommends it.
 SOURCE_VALUE_SHARE = 0.05
@@ -243,13 +244,18 @@ def table_checks(
         for c, (i, _, _) in ext.items()
         if row[f"{i}:distinct_approx"] <= EXACT_DISTINCT_MAX
     ]
-    exact = (
-        lf.select(*(pl.col(ext[c][1]).drop_nulls().n_unique().alias(c) for c in few))
+    # A `unique` per column, not `n_unique()` in a select: the streaming engine holds a column's every row for
+    # `n_unique()` (tens of GB for a billion-row table), but only its distinct values for `unique()`. One column at
+    # a time: each query reads only its column, and queries run together would read every shard at once.
+    exact = {
+        c: lf.select(pl.col(ext[c][1]))
+        .drop_nulls()
+        .unique()
+        .select(pl.len())
         .collect(engine="streaming")
-        .row(0, named=True)
-        if few
-        else {}
-    )
+        .item()
+        for c in few
+    }
     stats = {}
     for c, (i, _, dtype) in ext.items():
         counts = {k: row[f"{i}:{k}"] for k in EXTENSION_COUNTS if f"{i}:{k}" in row}

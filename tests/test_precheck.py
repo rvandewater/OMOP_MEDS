@@ -359,6 +359,39 @@ def test_distinct_estimate_above_exact_max(tmp_path: Path, monkeypatch):
     assert describe_extension(stats).endswith(f"~{stats['distinct']} distinct")
 
 
+def test_exact_distinct_streams_shards(tmp_path: Path):
+    """Exact distinct counts of extension columns read across shards, ignore nulls, and keep their dtypes: a
+    regression test for the `n_unique()` pass that held every row of a billion-row `measurement` in memory."""
+    shards = tmp_path / "measurement"
+    shards.mkdir()
+    for i in range(3):
+        pl.DataFrame(
+            {
+                "measurement_id": range(i * 40, (i + 1) * 40),
+                "xtn_unit": [None, *(["mg", "ml", f"u{i}"] * 13)],
+                "xtn_flag": [None, *([0, 1] * 19), 2 + i],
+            }
+        ).write_parquet(shards / f"{i:05d}.parquet")
+    checks = table_checks(
+        shards,
+        get_schema_loader("5.4"),
+        [],
+        ["xtn_unit", "xtn_flag"],
+        Disclosure(exact=True),
+    )
+    stats = checks["extension_columns"]
+    assert checks["rows"] == 120
+    assert (stats["xtn_unit"]["distinct"], stats["xtn_unit"]["distinct_exact"]) == (
+        5,
+        True,
+    )
+    assert (stats["xtn_flag"]["distinct"], stats["xtn_flag"]["distinct_exact"]) == (
+        5,
+        True,
+    )
+    assert (stats["xtn_unit"]["nulls"], stats["xtn_flag"]["nulls"]) == (3, 3)
+
+
 def test_precheck_demo(tmp_path: Path):
     shutil.copytree(DEMO, tmp_path / "demo")
     before = _snapshot(tmp_path / "demo")
