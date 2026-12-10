@@ -17,6 +17,7 @@ import csv
 import gzip
 import json
 import logging
+import math
 import os
 import shutil
 import sys
@@ -79,8 +80,14 @@ logger = logging.getLogger(__name__)
 BYTES_PER_ROW = 12e9 / 245e6
 #: RAM per Polars thread: INSPECT converted well within 24 GB with POLARS_MAX_THREADS=4, the one data point.
 RAM_PER_THREAD = 24 * 2**30 // 4
-#: Below this RAM, the batching defaults (`PRE_MEDS_DEFAULTS`) are scaled down in proportion.
+#: The batching defaults (`PRE_MEDS_DEFAULTS`) are scaled in proportion to RAM against this, ...
 KNOWN_GOOD_RAM = 24 * 2**30
+#: ... up to this many times the defaults: an extrapolation from the one known-good run, kept within an order of
+#: magnitude of it.
+MAX_BATCH_SCALE = 8
+#: Where cgroups (v1 and v2) are mounted, and the file naming the cgroup of this process.
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+PROC_CGROUP = Path("/proc/self/cgroup")
 #: Tables whose rows tell whether the source fills them (care sites, visit specialties, notes).
 POPULATED_TABLES = ("care_site", "visit_detail", "note", "provider")
 DATA_SUFFIXES = (".parquet", ".csv", ".csv.gz")
@@ -333,6 +340,10 @@ def table_checks(
     names = lf.collect_schema()
     present = [c for c in pair if c in names]
     ext = {c: (i, c.lower(), names[c.lower()]) for i, c in enumerate(extension)}
+    logger.info(
+        f"  one pass over its rows: row count, {len(present)} concept columns and {len(ext)} extension columns"
+    )
+    start = time.monotonic()
     row = (
         lf.select(
             pl.len().alias("rows"),
@@ -347,6 +358,9 @@ def table_checks(
         .row(0, named=True)
     )
     rows = row["rows"]
+    logger.info(
+        f"  {rows} rows read in {_duration(start)}, peak memory so far {_peak_memory()}"
+    )
     shares = {c: d.share(row[c], rows) for c in present if rows}
     few = [
         c
@@ -360,6 +374,7 @@ def table_checks(
         logger.info(
             f"  exact distinct counts of {len(few)} extension columns, one column at a time"
         )
+    start = time.monotonic()
     exact = {
         c: lf.select(pl.col(ext[c][1]))
         .drop_nulls()
@@ -369,6 +384,10 @@ def table_checks(
         .item()
         for c in few
     }
+    if few:
+        logger.info(
+            f"  exact distinct counts done in {_duration(start)}, peak memory so far {_peak_memory()}"
+        )
     stats = {}
     for c, (i, _, dtype) in ext.items():
         counts = {k: row[f"{i}:{k}"] for k in EXTENSION_COUNTS if f"{i}:{k}" in row}
@@ -732,30 +751,101 @@ def recommend_midnights(decisions: list[dict]) -> dict[str, Any]:
     return {"value": value, "reason": reason, "unknown": unknown, "kept": kept}
 
 
-def machine(output_dir: Path | None) -> dict[str, Any]:
-    """CPUs and RAM (the SLURM allocation when inside a job), and free disk at `output_dir`."""
+def _cgroup_values(name_v2: str, name_v1: str) -> list[str]:
+    """The contents of a cgroup control file in the cgroup of this process and every cgroup above it (a job's
+    limit is often set on a parent of the process's cgroup), from cgroup v2 (`<root>/<path>/<name_v2>`) or v1
+    (`<root>/<controller>/<path>/<name_v1>`)."""
+    try:
+        lines = PROC_CGROUP.read_text().splitlines()
+    except OSError:
+        return []
+    controller = name_v1.split(".", 1)[0]
+    values = []
+    for line in lines:
+        _, controllers, path = line.split(":", 2)
+        if controllers == "":
+            base, name = CGROUP_ROOT, name_v2
+        elif controller in controllers.split(","):
+            base, name = CGROUP_ROOT / controllers, name_v1
+        else:
+            continue
+        cgroup = Path(path)
+        for directory in (cgroup, *cgroup.parents):
+            try:
+                values.append(
+                    (base / directory.relative_to("/") / name).read_text().strip()
+                )
+            except (OSError, ValueError):
+                continue
+    return values
+
+
+def cgroup_memory_limit() -> int | None:
+    """The memory limit of this process's cgroup, in bytes: what LSF, SLURM or a container enforce through
+    cgroups, which the node's physical memory overstates. None without one."""
+    limits = [
+        int(v)
+        for v in _cgroup_values("memory.max", "memory.limit_in_bytes")
+        if v.isdigit()
+    ]
+    # cgroup v1 writes "no limit" as a number near 2**63.
+    limits = [b for b in limits if b < 2**60]
+    return min(limits) if limits else None
+
+
+def cgroup_cpu_limit() -> int | None:
+    """The CPUs the CPU quota of this process's cgroup allows (rounded up), or None without a quota (cgroup v1
+    is taken to use the default period of 100 ms)."""
+    quotas = []
+    for value in _cgroup_values("cpu.max", "cpu.cfs_quota_us"):
+        quota, _, period = value.partition(" ")
+        if quota.isdigit():
+            quotas.append(int(quota) / int(period or 100_000))
+    return max(1, math.ceil(min(quotas))) if quotas else None
+
+
+def machine(
+    output_dir: Path | None, cpus: int | None = None, memory_gb: float | None = None
+) -> dict[str, Any]:
+    """CPUs and RAM, and free disk at `output_dir`. CPUs and RAM are those given, else the job's allocation
+    (SLURM's or LSF's variables, the cgroup's limits), else the machine's."""
     env = os.environ
-    if env.get("SLURM_CPUS_PER_TASK", "").isdigit():
+    in_job = "SLURM_JOB_ID" in env or "LSB_JOBID" in env
+    if cpus:
+        cpu_source = "--cpus"
+    elif env.get("SLURM_CPUS_PER_TASK", "").isdigit():
         cpus, cpu_source = int(env["SLURM_CPUS_PER_TASK"]), "SLURM_CPUS_PER_TASK"
+    elif env.get("LSB_DJOB_NUMPROC", "").isdigit():
+        cpus, cpu_source = int(env["LSB_DJOB_NUMPROC"]), "LSB_DJOB_NUMPROC"
     elif hasattr(os, "sched_getaffinity"):
         cpus, cpu_source = len(os.sched_getaffinity(0)), "CPU affinity"
     else:
         cpus, cpu_source = os.cpu_count() or 1, "os.cpu_count"
+    if cpu_source != "--cpus" and (quota := cgroup_cpu_limit()) and quota < cpus:
+        cpus, cpu_source = quota, "cgroup CPU quota"
+    physical = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     # SLURM gives memory in megabytes.
-    if env.get("SLURM_MEM_PER_NODE", "").isdigit():
+    if memory_gb:
+        ram, ram_source = int(memory_gb * 2**30), "--memory-gb"
+    elif env.get("SLURM_MEM_PER_NODE", "").isdigit():
         ram, ram_source = int(env["SLURM_MEM_PER_NODE"]) * 2**20, "SLURM_MEM_PER_NODE"
     elif env.get("SLURM_MEM_PER_CPU", "").isdigit():
         ram = int(env["SLURM_MEM_PER_CPU"]) * 2**20 * cpus
         ram_source = "SLURM_MEM_PER_CPU"
+    elif (limit := cgroup_memory_limit()) and limit < physical:
+        ram, ram_source = limit, "cgroup memory limit"
     else:
-        ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-        ram_source = "physical memory"
+        ram, ram_source = physical, "physical memory"
     info = {
         "cpus": cpus,
         "cpu_source": cpu_source,
         "ram_bytes": ram,
         "ram_source": ram_source,
+        "in_job": in_job,
     }
+    logger.info(
+        f"CPUs {cpus} ({cpu_source}), memory {ram / 2**30:.1f} GiB ({ram_source})"
+    )
     if output_dir is not None:
         existing = next(p for p in (output_dir, *output_dir.parents) if p.exists())
         info["output_free_bytes"] = shutil.disk_usage(existing).free
@@ -797,10 +887,17 @@ def recommend(report: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         )
     # Performance only. Threads: as many as the CPUs and the RAM per thread of the one known-good run allow.
     threads = max(1, min(hw["cpus"], hw["ram_bytes"] // RAM_PER_THREAD))
-    if hw["ram_bytes"] < KNOWN_GOOD_RAM:
-        # Less RAM than the known-good run: batch the large tables in proportionally smaller batches.
-        rows = PRE_MEDS_DEFAULTS["pre_meds_batch_input_rows"]
-        scaled = max(10**6, rows * hw["ram_bytes"] // KNOWN_GOOD_RAM // 10**6 * 10**6)
+    if hw.get("in_job") and hw["ram_source"] == "physical memory":
+        warnings.append(
+            "Inside a scheduler job, only the node's physical memory is visible, not the job's limit: pass the "
+            "job's memory and CPUs with --memory-gb and --cpus for settings that fit the job."
+        )
+    # Batch the large tables in batches in proportion to the RAM against the known-good run's: smaller below
+    # it, larger (up to MAX_BATCH_SCALE times the defaults, in fewer batches, which run faster) above it.
+    rows = PRE_MEDS_DEFAULTS["pre_meds_batch_input_rows"]
+    scaled = rows * hw["ram_bytes"] // KNOWN_GOOD_RAM // 10**6 * 10**6
+    scaled = max(10**6, min(rows * MAX_BATCH_SCALE, scaled))
+    if scaled != rows:
         overrides += [
             f"++stage_cfg.pre_meds_batching_row_threshold={scaled}",
             f"++stage_cfg.pre_meds_batch_input_rows={scaled}",
@@ -821,9 +918,11 @@ def precheck(
     omop_version: str | None = None,
     exact: bool = False,
     min_cell: int = MIN_CELL,
+    cpus: int | None = None,
+    memory_gb: float | None = None,
 ) -> dict[str, Any]:
     """The pre-check report of the OMOP tables in `input_dir` (see the module docstring): shareable, or with
-    `exact` every count (see `Disclosure`)."""
+    `exact` every count (see `Disclosure`). `cpus` and `memory_gb` are the job's, when not visible."""
     d = Disclosure(exact, min_cell)
     found = find_omop_root(input_dir)
     progress = _Progress(7)
@@ -954,7 +1053,7 @@ def precheck(
             "intermediate_bytes_estimate": (
                 int(sum(rows) * BYTES_PER_ROW) if None not in rows else None
             ),
-            "machine": machine(output_dir),
+            "machine": machine(output_dir, cpus, memory_gb),
             "warnings": warnings,
         }
     report["recommended"], report["warnings"] = recommend(report)
@@ -1017,6 +1116,18 @@ def main(argv: list[str] | None = None) -> None:
         help=f"smallest count a shareable report shows (default {MIN_CELL})",
     )
     parser.add_argument(
+        "--cpus",
+        type=int,
+        help="the job's CPUs, when the pre-check cannot see them (default: SLURM's or LSF's variables, the "
+        "cgroup's CPU quota or CPU affinity)",
+    )
+    parser.add_argument(
+        "--memory-gb",
+        type=float,
+        help="the job's memory in GiB, when the pre-check cannot see it (default: SLURM's variables, the cgroup's "
+        "memory limit or the physical memory)",
+    )
+    parser.add_argument(
         "--quiet",
         action="store_true",
         help="no progress log on stderr (steps, tables, times and memory), only warnings",
@@ -1029,7 +1140,13 @@ def main(argv: list[str] | None = None) -> None:
     )
     logger.setLevel(logging.WARNING if args.quiet else logging.INFO)
     report = precheck(
-        args.input_dir, args.output_dir, args.omop_version, args.exact, args.min_cell
+        args.input_dir,
+        args.output_dir,
+        args.omop_version,
+        args.exact,
+        args.min_cell,
+        args.cpus,
+        args.memory_gb,
     )
     if args.json:
         args.json.write_text(json.dumps(report, indent=2))

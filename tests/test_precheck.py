@@ -432,7 +432,87 @@ def test_precheck_demo(tmp_path: Path):
     assert report["intermediate_bytes_estimate"] > 0
 
 
-def test_machine_reads_slurm_allocation(monkeypatch, tmp_path: Path):
+@pytest.fixture
+def no_scheduler(monkeypatch, tmp_path: Path):
+    """No SLURM or LSF variables and no cgroup, whatever machine the tests run on."""
+    for name in (
+        "SLURM_JOB_ID",
+        "SLURM_CPUS_PER_TASK",
+        "SLURM_MEM_PER_NODE",
+        "SLURM_MEM_PER_CPU",
+        "LSB_JOBID",
+        "LSB_DJOB_NUMPROC",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(precheck_module, "PROC_CGROUP", tmp_path / "no_proc_cgroup")
+
+
+def _cgroups(root: Path, monkeypatch, proc: str, files: dict[str, str]) -> None:
+    monkeypatch.setattr(precheck_module, "CGROUP_ROOT", root)
+    monkeypatch.setattr(precheck_module, "PROC_CGROUP", root / "proc_self_cgroup")
+    (root / "proc_self_cgroup").parent.mkdir(parents=True, exist_ok=True)
+    (root / "proc_self_cgroup").write_text(proc)
+    for name, value in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(value)
+
+
+def test_machine_reads_a_cgroup_v2_job_limit_set_on_a_parent(
+    no_scheduler, monkeypatch, tmp_path: Path
+):
+    # LSF and SLURM enforce a job's memory and CPUs through cgroups; the node's physical memory overstates them.
+    _cgroups(
+        tmp_path / "cg",
+        monkeypatch,
+        "0::/lsf/job.123/task\n",
+        {
+            "memory.max": "max",
+            "lsf/job.123/memory.max": str(2 * 2**30),
+            "lsf/job.123/cpu.max": "300000 100000",
+            "lsf/job.123/task/memory.max": "max",
+            "lsf/job.123/task/cpu.max": "max 100000",
+        },
+    )
+    monkeypatch.setenv("LSB_JOBID", "123")
+    hw = machine(None)
+    assert (hw["ram_bytes"], hw["ram_source"]) == (2 * 2**30, "cgroup memory limit")
+    assert hw["in_job"] and hw["cpu_source"] in (
+        "cgroup CPU quota",
+        "CPU affinity",
+        "os.cpu_count",
+    )
+    assert hw["cpus"] <= 3
+
+
+def test_machine_reads_cgroup_v1_limits(no_scheduler, monkeypatch, tmp_path: Path):
+    _cgroups(
+        tmp_path / "cg",
+        monkeypatch,
+        "5:cpuset:/job\n4:memory:/job\n3:cpu,cpuacct:/job\n",
+        {
+            "memory/memory.limit_in_bytes": "9223372036854771712",  # v1's "no limit"
+            "memory/job/memory.limit_in_bytes": str(2**30),
+            "cpu,cpuacct/job/cpu.cfs_quota_us": "150000",
+            "cpuset/job/cpu.cfs_quota_us": "100",  # not the cpu controller
+        },
+    )
+    assert precheck_module.cgroup_memory_limit() == 2**30
+    assert precheck_module.cgroup_cpu_limit() == 2
+
+
+def test_machine_takes_lsf_cpus_and_given_allocation(no_scheduler, monkeypatch):
+    monkeypatch.setenv("LSB_JOBID", "1")
+    monkeypatch.setenv("LSB_DJOB_NUMPROC", "8")
+    hw = machine(None)
+    assert (hw["cpus"], hw["cpu_source"]) == (8, "LSB_DJOB_NUMPROC")
+    # LSF without cgroup enforcement shows no memory limit: the job's own is given.
+    assert hw["ram_source"] == "physical memory"
+    given = machine(None, cpus=32, memory_gb=200)
+    assert (given["cpus"], given["ram_bytes"]) == (32, 200 * 2**30)
+    assert (given["cpu_source"], given["ram_source"]) == ("--cpus", "--memory-gb")
+
+
+def test_machine_reads_slurm_allocation(no_scheduler, monkeypatch, tmp_path: Path):
     monkeypatch.setenv("SLURM_CPUS_PER_TASK", "8")
     monkeypatch.delenv("SLURM_MEM_PER_NODE", raising=False)
     monkeypatch.setenv("SLURM_MEM_PER_CPU", "4096")
@@ -443,7 +523,14 @@ def test_machine_reads_slurm_allocation(monkeypatch, tmp_path: Path):
 
 @pytest.mark.parametrize(
     "ram_gib, cpus, threads, batch_rows",
-    [(32, 8, 5, None), (64, 4, 4, None), (12, 16, 2, 5_000_000), (2, 4, 1, 1_000_000)],
+    [
+        (24, 8, 4, None),
+        (32, 8, 5, 13_000_000),
+        (64, 4, 4, 26_000_000),
+        (200, 8, 8, 80_000_000),  # at most 8 times the defaults
+        (12, 16, 2, 5_000_000),
+        (2, 4, 1, 1_000_000),
+    ],
 )
 def test_recommend_changes_performance_settings_only(
     ram_gib, cpus, threads, batch_rows
@@ -472,6 +559,22 @@ def test_recommend_changes_performance_settings_only(
         batch_rows is not None
     )
     assert any("free at the output dir" in w for w in warnings)
+    assert not any("--memory-gb" in w for w in warnings)
+
+
+def test_recommend_warns_when_a_job_shows_only_physical_memory():
+    report = {
+        "omop_version": {"chosen": "5.4"},
+        "midnights": {"value": "false"},
+        "machine": {
+            "cpus": 8,
+            "ram_bytes": 2**40,
+            "ram_source": "physical memory",
+            "in_job": True,
+        },
+        "warnings": [],
+    }
+    assert any("--memory-gb" in w for w in recommend(report)[1])
 
 
 def test_precheck_scans_each_table_once_and_logs_its_progress(

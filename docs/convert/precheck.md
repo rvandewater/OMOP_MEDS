@@ -4,7 +4,8 @@ Before converting a new OMOP database, `OMOP_MEDS-precheck` (also installed as `
 settings ([#63](https://github.com/rvandewater/OMOP_MEDS/issues/63)):
 
 ```bash
-OMOP_MEDS-precheck --input-dir $OMOP_DIR --output-dir $MEDS_DIR [--omop-version 5.4] [--json report.json] [--exact] [--quiet]
+OMOP_MEDS-precheck --input-dir $OMOP_DIR --output-dir $MEDS_DIR [--omop-version 5.4] [--json report.json] [--exact] [--quiet] \
+    [--cpus 32] [--memory-gb 200]
 ```
 
 `--output-dir` is optional: it is only checked for free disk space and filled into the recommended command.
@@ -70,9 +71,16 @@ names and the names of type concepts: never a value from a data table, nor a pat
     end of its date (23:59:59), an end date before the start date to the start (see
     [Ends before their starts](times.md#ends-before-their-starts)), and the [post-check](postcheck.md)'s
     `visit_end_before_start` checks that none is left in the output;
-- CPUs, RAM (inside a SLURM job, its allocation: `SLURM_CPUS_PER_TASK`, `SLURM_MEM_PER_NODE` or
-    `SLURM_MEM_PER_CPU`), and the free disk at the output dir, against a rough estimate of the intermediates
-    (about 50 bytes per row of the converted tables: INSPECT's 245M events needed about 12 GB).
+- CPUs, RAM and the free disk at the output dir, against a rough estimate of the intermediates (about 50 bytes
+    per row of the converted tables: INSPECT's 245M events needed about 12 GB). CPUs and RAM are a scheduler
+    job's allocation where the pre-check can see it, and say where they come from (`cpu_source`, `ram_source`):
+    - CPUs: `--cpus`, else SLURM's `SLURM_CPUS_PER_TASK`, else LSF's `LSB_DJOB_NUMPROC`, else the CPU affinity,
+        lowered to a cgroup CPU quota;
+    - RAM: `--memory-gb`, else SLURM's `SLURM_MEM_PER_NODE` or `SLURM_MEM_PER_CPU`, else the memory limit of the
+        process's cgroup (v1 or v2, the lowest on the way up: how LSF, SLURM and containers enforce a job's
+        memory), else the physical memory. LSF sets no variable for a job's memory: when it does not enforce it
+        through cgroups, the pre-check sees the node's memory and warns inside a job; pass the job's memory with
+        `--memory-gb` (and its cores with `--cpus`).
 
 Extension columns are reported as counts and shares only, never a value, example or minimum of a column.
 
@@ -129,5 +137,7 @@ The `--json` report has the same counts as fields (`nulls`, `nulls_share`, `zero
 It ends with the recommended settings as a `meds-extract-run` command. The data decides `omop_version`,
 `midnight_is_unknown_time` and whether to add `source_value_fallback=true`, the same on every machine; the machine decides only performance settings, which do
 not change the output: `POLARS_MAX_THREADS` (one thread per 6 GB of RAM, at most one per CPU: INSPECT converted
-well within 24 GB with 4 threads) and, below 24 GB of RAM, proportionally smaller pre-MEDS batches. The
+well within 24 GB with 4 threads) and pre-MEDS batches (`pre_meds_batch_input_rows` and
+`pre_meds_batching_row_threshold`) in proportion to the RAM against those 24 GB: smaller below, larger above (fewer
+batches run faster), at most 8 times the defaults (80M rows), an extrapolation from that one run. The
 recommendations are advice: nothing is applied.
