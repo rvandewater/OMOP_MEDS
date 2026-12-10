@@ -54,7 +54,9 @@ names and the names of type concepts: never a value from a data table, nor a pat
 - `visit_end_moves`: per table with rows known only at their visit's end (billing and claim records, discharge
     diagnoses), how many [`billing_leak_guard`](record-type.md#billing-and-discharge-times-billing_leak_guard)
     moves to that end (on by default; `moved`: dated before it) and leaves (`not_moved`: no visit end, or already at
-    or after it), suppressed like the other counts, with a warning when any would move;
+    or after it), suppressed like the other counts, with a warning when any would move. It does not count the
+    [copies without a visit](record-type.md#copies-without-a-visit) the guard drops, which need the codes the
+    conversion builds;
 - `source_value_fallback`: per converted table with `source_value_cols`, of its rows with no concept at all but
     with a source value, how many
     [`source_value_fallback`](../reference/codes.md#source-values-omop_table_source) would code (`coded`: their

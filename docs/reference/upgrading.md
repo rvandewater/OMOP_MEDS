@@ -4,6 +4,23 @@ What changes when you upgrade, release by release, and what to do about it. A da
 comparable to one built by another: rebuild both arms of a comparison with the same version
 (`metadata/dataset.json` records it, see [Provenance](../convert/provenance.md)).
 
+## Upgrading to the next release
+
+The release after 0.7.0 (its version is set when it is tagged) changes the conversion's output for sites whose exports
+record billing codes both with and without a visit.
+
+### Event counts
+
+- **Billing rows without a visit that copy a billing row with a visit are dropped** ([#122](https://github.com/rvandewater/OMOP_MEDS/issues/122)): with
+    `billing_leak_guard` on (the default), a row known only at its visit's end (a billing or claim record, a
+    discharge diagnosis) without a `visit_occurrence_id` is dropped when a row of the same table known only at its
+    visit's end, with a visit, has the same person, time and code. 0.7.0 moved that row to its visit's end but kept
+    its copy on the source's date, so the code was still visible before the visit ended. Builds whose exports
+    have such copies (e.g. diagnoses from both encounter and hospital-account lists) lose those events; FEMR up to
+    June 2024, behind EHRSHOT and INSPECT, drops them too. Rows without a visit that copy nothing are kept, and
+    nothing changes with `billing_leak_guard=false`. The pre-MEDS step logs how many rows each table loses. See
+    [Copies without a visit](../convert/record-type.md#copies-without-a-visit).
+
 ## Upgrading to 0.7.0
 
 0.7.0 changes codes, event times, values and the output's columns, so task definitions, predicates and models made
