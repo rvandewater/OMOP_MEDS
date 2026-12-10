@@ -392,6 +392,23 @@ def test_exact_distinct_streams_shards(tmp_path: Path):
     assert (stats["xtn_unit"]["nulls"], stats["xtn_flag"]["nulls"]) == (3, 3)
 
 
+def test_distinct_counts_are_estimated_in_tables_above_the_row_limit(tmp_path: Path):
+    """Above `exact_max_rows` rows, even few distinct values keep the estimate: an exact count takes a pass per
+    column over every row, minutes for each billion-row table."""
+    fp = tmp_path / "location.parquet"
+    pl.DataFrame({"location_id": range(40), "xtn_kind": ["a", "b"] * 20}).write_parquet(
+        fp
+    )
+    schema = get_schema_loader("5.4")
+
+    estimated = table_checks(fp, schema, [], ["xtn_kind"], exact_max_rows=39)
+    exact = table_checks(fp, schema, [], ["xtn_kind"], exact_max_rows=40)
+
+    assert estimated["extension_columns"]["xtn_kind"]["distinct_exact"] is False
+    assert exact["extension_columns"]["xtn_kind"]["distinct_exact"] is True
+    assert exact["extension_columns"]["xtn_kind"]["distinct"] == 2
+
+
 def test_precheck_demo(tmp_path: Path):
     shutil.copytree(DEMO, tmp_path / "demo")
     before = _snapshot(tmp_path / "demo")

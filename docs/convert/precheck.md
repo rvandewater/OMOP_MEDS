@@ -88,7 +88,8 @@ The number of distinct values counts categories (how many department specialties
 is not suppressed. It is exact (a streaming `unique` of each such column, one column at a time, which holds only
 its distinct values) when the HyperLogLog estimate (`approx_n_unique`) is at most 10,000; above that (ID-like
 columns such as `trace_id`) it stays the estimate, which keeps memory bounded and can be off by a few percent, and
-the text report marks it `~`.
+the text report marks it `~`. In tables of more than 100M rows (`--exact-distinct-max-rows`), every distinct count
+stays the estimate: an exact count reads every row once per column, minutes for each billion-row table.
 
 The pre-check applies small-cell suppression to individual metrics using the same code as the
 [post-check](postcheck.md#privacy-shareable-and-exact-reports) (`OMOP_MEDS.disclosure`). Review the report before

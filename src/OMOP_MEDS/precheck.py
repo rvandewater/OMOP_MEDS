@@ -97,6 +97,9 @@ EXTENSION_COUNTS = ("nulls", "zeros", "empty", "zero_strings")
 #: streaming `unique` of each, whose memory is bounded by this many values; above it, ID-like columns keep the
 #: bounded-memory estimate.
 EXACT_DISTINCT_MAX = 10_000
+#: ... in tables of at most this many rows: an exact count takes a pass over every row per column, minutes for each
+#: billion-row table, while the estimate is close in this range (`--exact-distinct-max-rows`).
+EXACT_DISTINCT_MAX_ROWS = 100_000_000
 #: The share of a table's rows `source_value_fallback` would code above which the pre-check recommends it.
 SOURCE_VALUE_SHARE = 0.05
 #: The share of a table's rows without a concept but with a source value whose value is a code of one vocabulary
@@ -331,10 +334,12 @@ def table_checks(
     pair: list[str],
     extension: Sequence[str] = (),
     disclosure: Disclosure | None = None,
+    exact_max_rows: int | None = None,
 ) -> dict[str, Any]:
     """One streaming aggregate: the rows, the share of concept 0 or null in the standard and source concept
     columns `pair` (what `prefer_source` chooses between), and counts of the `extension` columns, as
-    `disclosure` (shareable by default) shows them."""
+    `disclosure` (shareable by default) shows them. Distinct counts are exact in tables of at most
+    `exact_max_rows` (`EXACT_DISTINCT_MAX_ROWS`) rows."""
     d = disclosure or Disclosure()
     lf = _scan(fp, schema)
     names = lf.collect_schema()
@@ -367,6 +372,13 @@ def table_checks(
         for c, (i, _, _) in ext.items()
         if row[f"{i}:distinct_approx"] <= EXACT_DISTINCT_MAX
     ]
+    limit = EXACT_DISTINCT_MAX_ROWS if exact_max_rows is None else exact_max_rows
+    if few and rows > limit:
+        logger.info(
+            f"  distinct counts of {len(few)} extension columns estimated: more than {limit} rows "
+            "(--exact-distinct-max-rows)"
+        )
+        few = []
     # A `unique` per column, not `n_unique()` in a select: the streaming engine holds a column's every row for
     # `n_unique()` (tens of GB for a billion-row table), but only its distinct values for `unique()`. One column at
     # a time: each query reads only its column, and queries run together would read every shard at once.
@@ -920,6 +932,7 @@ def precheck(
     min_cell: int = MIN_CELL,
     cpus: int | None = None,
     memory_gb: float | None = None,
+    exact_distinct_max_rows: int | None = None,
 ) -> dict[str, Any]:
     """The pre-check report of the OMOP tables in `input_dir` (see the module docstring): shareable, or with
     `exact` every count (see `Disclosure`). `cpus` and `memory_gb` are the job's, when not visible."""
@@ -987,6 +1000,7 @@ def precheck(
                     pair,
                     tables[t].get("non_cdm_columns", []),
                     d,
+                    exact_distinct_max_rows,
                 )
             except (pl.exceptions.PolarsError, OSError, ValueError) as e:
                 unreadable.add(t)
@@ -1128,6 +1142,13 @@ def main(argv: list[str] | None = None) -> None:
         "memory limit or the physical memory)",
     )
     parser.add_argument(
+        "--exact-distinct-max-rows",
+        type=int,
+        default=EXACT_DISTINCT_MAX_ROWS,
+        help="count the distinct values of extension columns exactly in tables of at most this many rows; "
+        f"estimate them above (default {EXACT_DISTINCT_MAX_ROWS})",
+    )
+    parser.add_argument(
         "--quiet",
         action="store_true",
         help="no progress log on stderr (steps, tables, times and memory), only warnings",
@@ -1147,6 +1168,7 @@ def main(argv: list[str] | None = None) -> None:
         args.min_cell,
         args.cpus,
         args.memory_gb,
+        args.exact_distinct_max_rows,
     )
     if args.json:
         args.json.write_text(json.dumps(report, indent=2))
