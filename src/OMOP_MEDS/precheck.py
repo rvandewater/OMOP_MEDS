@@ -32,6 +32,7 @@ from typing import Any
 
 import polars as pl
 import yaml
+from omegaconf import OmegaConf
 from omop_schema.scan import table_name_from_path
 from pyarrow import parquet as pq
 
@@ -100,6 +101,21 @@ EXACT_DISTINCT_MAX = 10_000
 #: ... in tables of at most this many rows: an exact count takes a pass over every row per column, minutes for each
 #: billion-row table, while the estimate is close in this range (`--exact-distinct-max-rows`).
 EXACT_DISTINCT_MAX_ROWS = 100_000_000
+#: An extension datetime column with less than this share of midnights holds real times ...
+PRECISE_MIDNIGHT_SHARE = 0.05
+#: ... worth naming when a CDM datetime column of its table has more than this share of its times only as dates.
+COARSE_DATE_ONLY_SHARE = 0.5
+#: A column the conversion uses, of a pair it renames (5.3 and 5.4 names), filled in fewer rows than the column it
+#: drops by more than this share is warned about.
+RENAMED_FILL_GAP = 0.05
+#: What an empty optional table leaves out of the MEDS output.
+EMPTY_TABLE_EFFECT = {
+    "care_site": "no care site name (text_value) on visit events",
+    "visit_detail": "no visit-detail events",
+    "note": "no notes",
+    "provider": "no visit specialty (visit_specialty, VISIT_SPECIALTY//...)",
+}
+SITE_CONFIG_DOCS = "https://rvandewater.github.io/OMOP_MEDS/tutorials/custom-config/#change-the-pre-meds-table-configs"
 #: The share of a table's rows `source_value_fallback` would code above which the pre-check recommends it.
 SOURCE_VALUE_SHARE = 0.05
 #: The share of a table's rows without a concept but with a source value whose value is a code of one vocabulary
@@ -284,6 +300,45 @@ def choose_version(fits: dict[str, list[str]], hint: str | None) -> str:
     return max(order, key=lambda v: (counts[v], v == hint, -order.index(v)))
 
 
+def version_evidence(
+    columns: dict[str, set[str]], version: str
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Per table, the CDM columns of other OMOP versions it has that `version`'s table lacks: `added` where they
+    sit beside `version`'s own columns (kept as extension columns, harmless), `contradicting` where they replace
+    columns only `version` has, none of which the table has (a rename: the export is likely another version).
+
+    Examples:
+        >>> cols = {"visit_occurrence": {"visit_occurrence_id", "admitting_source_value", "admitted_from_source_value"},
+        ...         "location": {"location_id", "latitude"}}
+        >>> version_evidence(cols, "5.3")
+        ({'location': ['latitude'], 'visit_occurrence': ['admitted_from_source_value']}, {})
+        >>> version_evidence({"visit_occurrence": {"admitted_from_source_value"}}, "5.3")[1]
+        {'visit_occurrence': ['admitted_from_source_value']}
+    """
+    schemas = {v: get_schema_loader(v) for v in SUPPORTED_OMOP_VERSIONS}
+    added: dict[str, list[str]] = {}
+    contradicting: dict[str, list[str]] = {}
+    for table in sorted(columns):
+        per_version = {
+            v: set(s.get_polars_schema(table))
+            for v, s in schemas.items()
+            if table in s.get_table_names()
+        }
+        if version not in per_version:
+            continue
+        mine = per_version[version]
+        others = set().union(*(c for v, c in per_version.items() if v != version))
+        theirs = sorted(columns[table] & (others - mine))
+        if not theirs:
+            continue
+        only_mine = mine - others
+        if only_mine and not columns[table] & only_mine:
+            contradicting[table] = theirs
+        else:
+            added[table] = theirs
+    return added, contradicting
+
+
 def describe_extension(stats: dict[str, Any]) -> str:
     """The aggregates of an extension column on one line.
 
@@ -349,10 +404,16 @@ def table_checks(
         f"  one pass over its rows: row count, {len(present)} concept columns and {len(ext)} extension columns"
     )
     start = time.monotonic()
+    zero = {c: pl.col(c).fill_null(0) == 0 for c in present}
     row = (
         lf.select(
             pl.len().alias("rows"),
-            *((pl.col(c).fill_null(0) == 0).sum().alias(c) for c in present),
+            *(z.sum().alias(c) for c, z in zero.items()),
+            *(
+                [(zero[present[0]] & zero[present[1]]).sum().alias(":no_concept")]
+                if len(present) == 2
+                else []
+            ),
             *(
                 e
                 for i, name, dtype in ext.values()
@@ -422,9 +483,21 @@ def table_checks(
                 "distinct_exact": c in exact,
             }
         )
+    # The code of each row, with the default (standard first): its standard concept, else its source concept,
+    # else none (UNK, or its source value with source_value_fallback).
+    codes = (
+        {
+            "standard_concept": d.share(rows - row[present[0]], rows),
+            "source_concept": d.share(row[present[0]] - row[":no_concept"], rows),
+            "no_concept": d.share(row[":no_concept"], rows),
+        }
+        if len(present) == 2 and rows
+        else {}
+    )
     return (
         {"rows": rows}
         | ({"zero_or_null_concepts": shares} if shares else {})
+        | ({"codes": codes} if codes else {})
         | ({"extension_columns": stats} if stats else {})
     )
 
@@ -738,6 +811,207 @@ def end_before_start(
     return counted
 
 
+def _strings(value: Any) -> set[str]:
+    """Every string in a nested config."""
+    if isinstance(value, str):
+        return {value}
+    if isinstance(value, dict):
+        return set().union(
+            *(_strings(v) | _strings(k) for k, v in value.items()), set()
+        )
+    if isinstance(value, (list, tuple)):
+        return set().union(*(_strings(v) for v in value), set())
+    return set()
+
+
+def _filled(stats: dict[str, Any]) -> float | None:
+    """The share of rows with a value (not null, 0, empty or "0"), or None when a count of it is suppressed."""
+    shares = [stats.get(f"{k}_share") for k in EXTENSION_COUNTS if k in stats]
+    if not shares or not all(isinstance(x, (int, float)) for x in shares):
+        return None
+    return round(1 - sum(shares), 4)
+
+
+def date_only_times(
+    decisions: list[dict], value: str
+) -> dict[tuple[str, str], dict[str, float]]:
+    """Per (table, column): the rows with a time, and the share of them `midnight_is_unknown_time: value` treats
+    as unknown (an event at a day boundary). Type concepts too small for their own decision follow the column's.
+
+    Examples:
+        >>> ds = [
+        ...     {"table": "x", "column": "x_datetime", "type_concept_id": None, "rows": 100, "midnight_share": 0.6,
+        ...      "unknown": True},
+        ...     {"table": "x", "column": "x_datetime", "type_concept_id": 1, "rows": 50, "midnight_share": 1.0,
+        ...      "unknown": True},
+        ...     {"table": "x", "column": "x_datetime", "type_concept_id": 2, "rows": 40, "midnight_share": 0.1,
+        ...      "unknown": False},
+        ... ]
+        >>> [date_only_times(ds, v)[("x", "x_datetime")]["unknown"] for v in ("false", "true", "auto")]
+        [0, 60.0, 56.0]
+    """
+    columns: dict[tuple[str, str], list[dict]] = {}
+    for d in decisions:
+        columns.setdefault((d["table"], d["column"]), []).append(d)
+    out = {}
+    for key, ds in columns.items():
+        overall = next(d for d in ds if d["type_concept_id"] is None)
+        midnight = overall["rows"] * overall["midnight_share"]
+        if value == "false":
+            unknown = 0
+        elif value == "true":
+            unknown = midnight
+        else:
+            typed = [d for d in ds if d["type_concept_id"] is not None]
+            unknown = sum(
+                d["rows"] * d["midnight_share"] for d in typed if d["unknown"]
+            )
+            rest = midnight - sum(d["rows"] * d["midnight_share"] for d in typed)
+            unknown += max(0.0, rest) if overall["unknown"] else 0
+        out[key] = {
+            "rows": overall["rows"],
+            "unknown": round(unknown, 1),
+            "midnight_share": overall["midnight_share"],
+            "judged_unknown": overall["unknown"],
+        }
+    return out
+
+
+def expected_output(
+    tables: dict[str, dict],
+    converted: list[str],
+    decisions: list[dict],
+    midnights: str,
+    pre_meds: Any,
+    schema: Any,
+    moves: dict[str, dict],
+    ends: dict[str, dict],
+    populated: dict[str, bool],
+    d: Disclosure,
+) -> dict[str, Any]:
+    """What the conversion will make of the input with the recommended settings, from what the pre-check measured:
+    subjects, rows, where codes come from, which times are dates only, real times it leaves unused, what the
+    leakage guards move, and what empty optional tables leave out."""
+    precision: dict[str, dict] = {}
+    unused: dict[str, Any] = {}
+    candidates = []
+    for (table, column), t in sorted(date_only_times(decisions, midnights).items()):
+        if (table, column) == ("person", "birth_datetime"):
+            continue  # MEDS_BIRTH keeps its time: THEMIS sets an unknown birth time to midnight
+        rows = tables.get(table, {}).get("rows") or 0
+        cdm = (
+            set(schema.get_polars_schema(table))
+            if table in schema.get_table_names()
+            else set()
+        )
+        entry = {
+            "rows_with_time": d.share(t["rows"], rows),
+            "date_only": d.share(round(t["unknown"]), t["rows"]),
+        }
+        if column in cdm:
+            precision[f"{table}.{column}"] = entry
+        elif t["midnight_share"] < PRECISE_MIDNIGHT_SHARE and not t["judged_unknown"]:
+            used = (
+                _strings(OmegaConf.to_container(pre_meds[table]))
+                if table in pre_meds
+                else set()
+            )
+            if column not in used:
+                candidates.append((table, column, entry["rows_with_time"]))
+    coarse = {
+        k.split(".")[0]
+        for k, e in precision.items()
+        if isinstance(e["date_only"], float) and e["date_only"] > COARSE_DATE_ONLY_SHARE
+    }
+    for table, column, share in candidates:
+        if table in coarse:
+            unused[f"{table}.{column}"] = share
+    rows = {t: tables[t]["rows"] for t in converted}
+    corrections = {
+        t: e["by_midnight_is_unknown_time"].get(midnights)
+        or e["by_midnight_is_unknown_time"].get("false")
+        for t, e in ends.items()
+    }
+    return {
+        "subjects": tables.get("person", {}).get("rows"),
+        "source_rows": rows,
+        "source_rows_total": sum(r for r in rows.values() if r)
+        if None not in rows.values()
+        else None,
+        "codes": {t: tables[t]["codes"] for t in converted if "codes" in tables[t]},
+        "date_only_times": precision,
+        "unused_precise_times": unused,
+        "billing_leak_guard_moves": {
+            t: {"moved": m["moved"], "moved_share": m.get("moved_share")}
+            for t, m in moves.items()
+            if m["moved"]
+        },
+        "visit_end_corrections": corrections,
+        "empty_optional_tables": {
+            t: EMPTY_TABLE_EFFECT[t] for t, has in populated.items() if not has
+        },
+    }
+
+
+def _pct(x: Any) -> str:
+    return (
+        f"{x:.1%}"
+        if isinstance(x, (int, float)) and not isinstance(x, bool)
+        else str(x)
+    )
+
+
+def describe_expected(out: dict[str, Any]) -> list[str]:
+    """The expected output as lines for the text report."""
+    lines = ["Expected MEDS output, with the recommended settings:"]
+    if out["subjects"] is not None:
+        lines.append(f"  subjects: {out['subjects']} (person rows)")
+    if out["source_rows_total"] is not None:
+        lines.append(
+            f"  source rows: {out['source_rows_total']} in {len(out['source_rows'])} tables; events are more, as "
+            "visits, drugs and conditions also give end events"
+        )
+    if out["codes"]:
+        lines.append(
+            "  codes: standard concept / source concept / no concept (UNK, or the source value with "
+            "source_value_fallback):"
+        )
+        for t, c in out["codes"].items():
+            lines.append(
+                f"    {t}: {_pct(c['standard_concept'])} / {_pct(c['source_concept'])} / {_pct(c['no_concept'])}"
+            )
+    if out["date_only_times"]:
+        lines.append(
+            "  times only as dates (midnights treated as unknown: an event at the start or end of its "
+            "day), of the rows with a time:"
+        )
+        for k, e in out["date_only_times"].items():
+            lines.append(
+                f"    {k}: {_pct(e['date_only'])} (rows with a time: {_pct(e['rows_with_time'])})"
+            )
+    if out["unused_precise_times"]:
+        lines.append(
+            "  real times in extension columns the conversion does not use, on tables whose times are "
+            f"mostly dates (a site config can use them: {SITE_CONFIG_DOCS}):"
+        )
+        for k, share in out["unused_precise_times"].items():
+            lines.append(f"    {k}: in {_pct(share)} of rows")
+    for t, m in out["billing_leak_guard_moves"].items():
+        share = f" ({_pct(m['moved_share'])})" if m["moved_share"] is not None else ""
+        lines.append(
+            f"  billing_leak_guard moves {m['moved']} rows of {t}{share} to their visit's end"
+        )
+    for t, c in out["visit_end_corrections"].items():
+        if c and (c.get("end_time_before_start") or c.get("end_date_before_start")):
+            lines.append(
+                f"  {t} ending before it starts, corrected: {c.get('end_time_before_start')} end times, "
+                f"{c.get('end_date_before_start')} end dates"
+            )
+    for t, effect in out["empty_optional_tables"].items():
+        lines.append(f"  {t} is empty: {effect}")
+    return lines
+
+
 def recommend_midnights(decisions: list[dict]) -> dict[str, Any]:
     """`midnight_is_unknown_time` for the data, from the `auto` decisions of the columns and type concepts that
     have midnights: `true` when all of them fill unknown times with midnight, `false` when none does, and
@@ -947,6 +1221,18 @@ def precheck(
         progress.step("inventory")
         tables = inventory(root)
         warnings = []
+        if output_dir is None:
+            warnings.append(
+                "No --output-dir: the free disk space for the intermediates was not checked."
+            )
+        elif str(output_dir) in ("", "."):
+            warnings.append(
+                "--output-dir is the current folder (is $MEDS_DIR empty?): the disk check and the recommended "
+                "command use it."
+            )
+        columns = {
+            t: {c.lower() for c in info["columns"]} for t, info in tables.items()
+        }
         fits = {
             t: fs
             for t, info in tables.items()
@@ -963,12 +1249,55 @@ def precheck(
             hint = normalize_omop_version(source.get("cdm_version", "").lstrip("vV"))
         except ValueError:
             hint = None
-        chosen = normalize_omop_version(omop_version or choose_version(fits, hint))
-        misfits = sorted(t for t, vs in fits.items() if chosen not in vs)
-        if misfits:
+        # The declared version (cdm_source) unless a table contradicts it (another version's renamed columns in
+        # place of its own); else the version most tables fit. Columns of another version beside a version's own
+        # are added columns, kept as extension columns, and do not count against it.
+        hint_contradicted = version_evidence(columns, hint)[1] if hint else {}
+        votes = Counter(v for vs in fits.values() for v in vs)
+        if omop_version:
+            chosen, reason = (
+                normalize_omop_version(omop_version),
+                "given (--omop-version)",
+            )
+        elif hint and not hint_contradicted:
+            chosen, reason = (
+                hint,
+                f"cdm_source declares {hint}, and no table contradicts it",
+            )
+        else:
+            chosen = choose_version(fits, hint)
+            reason = f"most tables fit {chosen} " + (
+                f"(cdm_source declares {hint}, contradicted by {sorted(hint_contradicted)})"
+                if hint
+                else "(cdm_source declares no version)"
+            )
+        added, contradicting = version_evidence(columns, chosen)
+        if contradicting:
+            warnings.append(
+                f"Tables whose columns do not fit OMOP {chosen}, with another version's columns in place of its "
+                "own: "
+                + ", ".join(
+                    f"{t} (fits {fits[t] or 'none'}) {c}"
+                    for t, c in contradicting.items()
+                )
+            )
+        if added:
+            warnings.append(
+                f"Tables whose columns do not fit OMOP {chosen} alone, with columns of another version added (kept "
+                "as extension columns): "
+                + ", ".join(
+                    f"{t} (fits {fits[t] or 'none'}) {c}" for t, c in added.items()
+                )
+            )
+        missing = sorted(
+            t
+            for t, vs in fits.items()
+            if chosen not in vs and t not in added | contradicting
+        )
+        if missing:
             warnings.append(
                 f"Tables whose columns do not fit OMOP {chosen}: "
-                + ", ".join(f"{t} (fits {fits[t] or 'none'})" for t in misfits)
+                + ", ".join(f"{t} (fits {fits[t] or 'none'})" for t in missing)
             )
         schema = get_schema_loader(chosen)
         for t, info in tables.items():
@@ -985,23 +1314,46 @@ def precheck(
             del info["columns"]
         pre_meds = load_pre_meds_tables(chosen)
         converted = sorted(tables.keys() & {*pre_meds, "death"})
+        # Pairs the conversion renames (5.3 and 5.4 names) that the export has under both names: the conversion
+        # keeps the new name's column and drops the old one, so both are profiled.
+        both_names = {
+            t: [
+                (old, new)
+                for old, new in (
+                    OmegaConf.to_container(pre_meds[t]).get("column_renames") or {}
+                ).items()
+                if old in columns[t] and new in columns[t]
+            ]
+            for t in converted
+            if t in pre_meds
+        }
+        both_names = {t: pairs for t, pairs in both_names.items() if pairs}
         extended = {t for t, info in tables.items() if info.get("non_cdm_columns")}
         unreadable = set()
+        both_names_stats: dict[str, dict[str, dict]] = {}
         progress.step("table_checks")
         for t in sorted({*converted, *POPULATED_TABLES, *extended} & tables.keys()):
             ref = list(pre_meds[t].reference_cols) if t in pre_meds else []
             pair = (
                 ref if len(ref) == 2 and ref[1].endswith("_source_concept_id") else []
             )
+            extension = tables[t].get("non_cdm_columns", [])
+            known = {c.lower() for c in extension}
+            renamed = [c for pr in both_names.get(t, []) for c in pr if c not in known]
             try:
                 tables[t] |= table_checks(
                     get_table_path(root, t),
                     schema,
                     pair,
-                    tables[t].get("non_cdm_columns", []),
+                    [*extension, *renamed],
                     d,
                     exact_distinct_max_rows,
                 )
+                profiled = tables[t].get("extension_columns", {})
+                for c in renamed:
+                    both_names_stats.setdefault(t, {})[c] = profiled.pop(c)
+                if t in both_names and not profiled:
+                    tables[t].pop("extension_columns", None)
             except (pl.exceptions.PolarsError, OSError, ValueError) as e:
                 unreadable.add(t)
                 # The type only: a message may quote a value.
@@ -1034,6 +1386,34 @@ def precheck(
                 "during the stay unless billing_leak_guard (on by default) moves them to that end; keep it on "
                 "(see visit_end_moves)."
             )
+        renamed_columns = {}
+        for t, pairs in both_names.items():
+            stats = {
+                c: s for c, s in tables[t].get("extension_columns", {}).items()
+            } | both_names_stats.get(t, {})
+            stats = {c.lower(): s for c, s in stats.items()}
+            renamed_columns[t] = []
+            for old, new in pairs:
+                entry = {
+                    "used": new,
+                    "dropped": old,
+                    new: stats.get(new),
+                    old: stats.get(old),
+                }
+                renamed_columns[t].append(entry)
+                f_new, f_old = (
+                    _filled(stats.get(new) or {}),
+                    _filled(stats.get(old) or {}),
+                )
+                if (
+                    f_new is not None
+                    and f_old is not None
+                    and f_new < f_old - RENAMED_FILL_GAP
+                ):
+                    warnings.append(
+                        f"{t} has both {old} and {new}: the conversion uses {new} (a value in {f_new:.0%} of rows) "
+                        f"and drops {old} (a value in {f_old:.0%})."
+                    )
         missing_vocab = [t for t in VOCABULARY_TABLES if t not in tables]
         if missing_vocab:
             warnings.append(
@@ -1044,10 +1424,15 @@ def precheck(
             "disclosure": d.describe(),
             "omop_version": {
                 "chosen": chosen,
+                "reason": reason,
                 "given": omop_version,
                 "cdm_source": source.get("cdm_version"),
+                "votes": {v: votes[v] for v in SUPPORTED_OMOP_VERSIONS},
+                "added_columns": added,
+                "contradicting_columns": contradicting,
                 "fitting_versions": {t: fits[t] for t in sorted(fits)},
             },
+            "columns_under_both_names": renamed_columns,
             "prefixed_file_names": root != found,
             "tables": tables,
             "converted_tables": converted,
@@ -1070,6 +1455,19 @@ def precheck(
             "machine": machine(output_dir, cpus, memory_gb),
             "warnings": warnings,
         }
+        populated = report["populated"]
+        report["expected_output"] = expected_output(
+            tables,
+            converted,
+            decisions,
+            midnights["value"],
+            pre_meds,
+            schema,
+            moves,
+            ends,
+            populated,
+            d,
+        )
     report["recommended"], report["warnings"] = recommend(report)
     progress.done()
     return report
@@ -1080,7 +1478,17 @@ def format_report(
 ) -> str:
     """The report as YAML (the midnight decisions as sentences), and the recommended settings as a command."""
     shown = {
-        k: v for k, v in report.items() if k not in ("midnight_decisions", "warnings")
+        k: v
+        for k, v in report.items()
+        if k not in ("midnight_decisions", "warnings", "expected_output")
+    }
+    # The per-column times are in the expected output; the type concepts behind them are in the JSON report.
+    m = report["midnights"]
+    shown["midnights"] = {
+        "value": m["value"],
+        "reason": m["reason"],
+        "type_concepts_with_unknown_midnights": len(m["unknown"]),
+        "type_concepts_with_real_midnights": len(m["kept"]),
     }
     # Extension columns on one line each, in place of their bare names.
     shown["tables"] = {t: dict(info) for t, info in report["tables"].items()}
@@ -1097,6 +1505,7 @@ def format_report(
         [
             # Unwrapped: one line per extension column.
             yaml.safe_dump(shown, sort_keys=False, width=2**16).rstrip(),
+            *describe_expected(report["expected_output"]),
             *(f"WARNING: {w}" for w in report["warnings"]),
             f"{env} meds-extract-run spec=OMOP output_dir={output_dir or '$MEDS_DIR'} "
             f'do_download=false input_dir={input_dir} "overrides=[{overrides}]"',

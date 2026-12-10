@@ -25,9 +25,23 @@ names and the names of type concepts: never a value from a data table, nor a pat
     footers; CSV rows are counted for the converted tables), upper-case headers and non-CDM columns
     (`xtn_*`, ...), and missing vocabulary tables;
 - the OMOP versions each table's columns fit, e.g. a 5.3-style `visit_detail` (`admitting_source_concept_id`) in a
-    5.4 export, and the version most tables fit (ties: the `cdm_source` version, then the lowest);
+    5.4 export, and the version chosen, with its `reason` and each version's `votes` (the tables it fits):
+    `--omop-version` if given; else the version `cdm_source` declares, unless a table contradicts it; else the
+    version most tables fit (ties: the `cdm_source` version, then the lowest). A table contradicts a version when it
+    has another version's columns in place of that version's own, none of which it has: a `visit_occurrence` with
+    `admitted_from_*` but no `admitting_source_*` contradicts 5.3. Columns of another version beside a version's own
+    do not: a 5.3 export with 5.4's `latitude` on `location`, or both names on `visit_occurrence`, is 5.3 with
+    columns added, which are kept as extension columns. The report lists them (`added_columns`,
+    `contradicting_columns`) against the chosen version;
+- `columns_under_both_names`: per converted table, the column pairs the conversion renames (a 5.3 name to its 5.4
+    one, `column_renames` of the pre-MEDS config) that the export has under both names, each profiled like an
+    extension column. The conversion keeps the new name's column and drops the old one; when the kept one has a
+    value in fewer rows than the dropped one (by more than 5 points), a warning says so;
 - per converted table, one streaming pass: its rows, and the share of concept 0 or null in its standard and source
-    concept columns (what `prefer_source` chooses between; the pre-check reports it and does not decide);
+    concept columns (what `prefer_source` chooses between; the pre-check reports it and does not decide), and from
+    them `codes`: the share of rows coded by their standard concept, by their source concept (no standard one), and
+    by neither (`UNK`, or the source value with `source_value_fallback`), with the default order (a standard
+    concept missing from the `concept` table also falls back, which the shares do not count);
 - per extension column (every column, of any table of the chosen OMOP version, converted or not, that is no CDM
     column of that version, compared case-insensitively: `xtn_*`, `load_table_id`, `trace_id`, ...), in the same
     streaming pass: its dtype, and the count and share of nulls, of 0 (numeric columns), and of empty or
@@ -134,6 +148,31 @@ report (synthetic data):
 
 The `--json` report has the same counts as fields (`nulls`, `nulls_share`, `zeros`, `empty`, `zero_strings`, ...,
 `distinct`, and `distinct_exact`, false for an estimate).
+
+## Expected output
+
+`expected_output` (in the text report: *Expected MEDS output*) says what the conversion will make of the input
+with the recommended settings, from what the pre-check measured:
+
+- `subjects` (the `person` rows) and the rows of each converted table (`source_rows`); the MEDS data has more
+    events, as visits, drugs and conditions also give end events;
+- `codes`: per table, where codes come from (see above);
+- `date_only_times`: per CDM datetime column, the share of its rows with a time, and of those the share whose time
+    the recommended `midnight_is_unknown_time` treats as unknown, which gives an event at the start or the end of
+    its day ([Date-only and midnight times](times.md)); birth times are left out, as they keep their time;
+- `unused_precise_times`: extension datetime columns with real times (fewer than 5% midnights, not judged to fill
+    unknown times) that the conversion does not read, on tables where a CDM datetime column is mostly dates
+    (more than half its times unknown), with the share of rows that have one. A site config can use them, e.g. a
+    check-in time as the visit start ([site pre-MEDS configs](../tutorials/custom-config.md#change-the-pre-meds-table-configs));
+- `billing_leak_guard_moves` and `visit_end_corrections`: the rows `billing_leak_guard` moves to their visit's end,
+    and the visits ending before they start that `omop_pre_meds` corrects, with the recommended setting;
+- `empty_optional_tables`: what an empty `care_site`, `visit_detail`, `note` or `provider` leaves out.
+
+The text report also shows the midnight profile by count of type concepts; the type concepts behind each verdict
+are in the JSON report (`midnight_decisions`, `midnights`). Without `--output-dir`, or with an empty one (an unset
+`$MEDS_DIR`), a warning says the disk check was skipped or measured the current folder.
+
+## Recommended settings
 
 It ends with the recommended settings as a `meds-extract-run` command. The data decides `omop_version`,
 `midnight_is_unknown_time` and whether to add `source_value_fallback=true`, the same on every machine; the machine decides only performance settings, which do
