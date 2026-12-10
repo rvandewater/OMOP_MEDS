@@ -1,6 +1,7 @@
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Iterator
+from typing import Iterable, Iterator
 import polars as pl
 from omop_schema.scan import scan_table
 from omop_schema.schema.base import OMOPSchemaBase
@@ -9,6 +10,11 @@ from polars._typing import SelectorType
 from pyarrow import parquet as pq
 
 logger = logging.getLogger(__name__)
+
+# Parquet footers read at once. On a shared filesystem (GPFS, NFS, Lustre) each footer read waits for the file
+# server, so the footers of thousands of shards read one after another add those waits up; pyarrow releases the
+# GIL while it reads, so threads overlap them.
+FOOTER_READ_THREADS = 32
 
 
 def _parquet_rows(path: Path) -> int | None:
@@ -23,6 +29,16 @@ def _parquet_rows(path: Path) -> int | None:
             f"Cannot read the Parquet footer of {path} ({type(e).__name__}: {e})."
         )
         return None
+
+
+def parquet_rows(paths: Iterable[Path]) -> dict[Path, int | None]:
+    """The footer row count of each Parquet file (None when unreadable, see `_parquet_rows`), read in
+    `FOOTER_READ_THREADS` threads."""
+    paths = list(paths)
+    if len(paths) <= 1:
+        return {path: _parquet_rows(path) for path in paths}
+    with ThreadPoolExecutor(min(FOOTER_READ_THREADS, len(paths))) as pool:
+        return dict(zip(paths, pool.map(_parquet_rows, paths)))
 
 
 def _parquet_shards(directory: Path) -> list[Path]:
@@ -112,6 +128,13 @@ class ShardedTableDataLoader:
         self.batch_mode = batch_mode
         self.batch_size_shards = max(1, int(batch_size_shards))
         self.batch_input_rows = max(0, int(batch_input_rows))
+        # Footer row counts by shard, read once: deciding whether to batch, estimating and building the batches
+        # all need them.
+        self._rows: dict[Path, int | None] = {}
+
+    def _shard_rows(self, paths: list[Path]) -> list[int | None]:
+        self._rows |= parquet_rows(p for p in paths if p not in self._rows)
+        return [self._rows[p] for p in paths]
 
     def load_table(self, fp: Path) -> pl.LazyFrame | None:
         """Load a table with existing non-batched semantics."""
@@ -157,7 +180,7 @@ class ShardedTableDataLoader:
         if not parquet_files:
             return None
 
-        rows = [_parquet_rows(path) for path in parquet_files]
+        rows = self._shard_rows(parquet_files)
         return None if None in rows else sum(rows)
 
     def estimate_batches(self, fp: Path) -> int | None:
@@ -201,9 +224,9 @@ class ShardedTableDataLoader:
             batches: list[list[Path]] = []
             current: list[Path] = []
             current_rows = 0
-            for path in parquet_files:
+            for path, rows in zip(parquet_files, self._shard_rows(parquet_files)):
                 # A shard whose footer cannot be read counts as empty here; reading it fails loudly later.
-                shard_rows = _parquet_rows(path) or 0
+                shard_rows = rows or 0
 
                 if current and current_rows >= self.batch_input_rows:
                     batches.append(current)

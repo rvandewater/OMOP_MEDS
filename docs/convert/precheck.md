@@ -4,8 +4,16 @@ Before converting a new OMOP database, `OMOP_MEDS-precheck` (also installed as `
 settings ([#63](https://github.com/rvandewater/OMOP_MEDS/issues/63)):
 
 ```bash
-OMOP_MEDS-precheck --input-dir $OMOP_DIR --output-dir $MEDS_DIR [--omop-version 5.4] [--json report.json] [--exact]
+OMOP_MEDS-precheck --input-dir $OMOP_DIR --output-dir $MEDS_DIR [--omop-version 5.4] [--json report.json] [--exact] [--quiet]
 ```
+
+`--output-dir` is optional: it is only checked for free disk space and filled into the recommended command.
+
+While it runs, it logs its progress on stderr (the report goes to stdout): each of its seven steps as it starts,
+the table it is reading, and each step's time and the peak memory so far, with the time of day. On an export of
+thousands of shards on a shared filesystem (GPFS, NFS, Lustre), reading the shards' Parquet footers takes a large
+part of the time; they are read in parallel threads, and each table is scanned once per run. The log holds only
+steps, table names, counts, times and memory, never a value. `--quiet` leaves only warnings.
 
 After the conversion, the [post-check](postcheck.md) checks the finished dataset for leakage.
 

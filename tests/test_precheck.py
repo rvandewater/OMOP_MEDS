@@ -472,3 +472,41 @@ def test_recommend_changes_performance_settings_only(
         batch_rows is not None
     )
     assert any("free at the output dir" in w for w in warnings)
+
+
+def test_precheck_scans_each_table_once_and_logs_its_progress(
+    tmp_path: Path, monkeypatch, caplog
+):
+    # Every profile reads the same tables: one scan each per run spares re-reading every shard's footer, which
+    # on a shared filesystem takes long for tens of thousands of shards.
+    shutil.copytree(DEMO, tmp_path / "demo")
+    scans: list[str] = []
+    load = precheck_module.load_raw_file
+    monkeypatch.setattr(
+        precheck_module,
+        "load_raw_file",
+        lambda fp, schema: scans.append(fp.name) or load(fp, schema),
+    )
+
+    with caplog.at_level("INFO", logger="OMOP_MEDS.precheck"):
+        precheck(tmp_path / "demo")
+
+    assert sorted(scans) == sorted(set(scans))
+    assert precheck_module._SCANS is None
+    log = caplog.text
+    for i, step in enumerate(
+        [
+            "inventory",
+            "table_checks",
+            "midnight_decisions",
+            "end_before_start",
+            "source_value_fallback",
+            "source_value_lookup",
+            "visit_end_moves",
+        ],
+        1,
+    ):
+        assert f"[{i}/7] {step} done in" in log
+    assert "table_checks: observation" in log and "Pre-check done in" in log
+    # Steps, tables, counts and times only: no value of the demo's notes.
+    assert "note_text" not in log

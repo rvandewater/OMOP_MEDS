@@ -19,9 +19,13 @@ import json
 import logging
 import os
 import shutil
+import sys
 import tempfile
+import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +43,11 @@ from .omop_versions import (
     normalize_omop_version,
 )
 from .pre_meds import decide_unknown_midnights, find_omop_root, unprefixed_view
-from .pre_meds_data_loader import ShardedTableDataLoader, load_raw_file
+from .pre_meds_data_loader import (
+    FOOTER_READ_THREADS,
+    ShardedTableDataLoader,
+    load_raw_file,
+)
 from .pre_meds_utils import (
     ADMISSION_ID,
     END_BEFORE_START_TABLES,
@@ -56,6 +64,15 @@ from .pre_meds_utils import (
 )
 from .stages import PRE_MEDS_DEFAULTS, VOCABULARY_TABLES, _first_row
 from .unknown_times import describe, read_decisions
+
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
+
+# Progress goes to stderr, apart from the report on stdout: steps, table names, file counts, times and memory,
+# never a value.
+logger = logging.getLogger(__name__)
 
 #: Bytes of intermediates per row of the converted tables: converting INSPECT (about 245M events) needed about
 #: 12 GB of intermediates. A rough scale for the disk check, not a bound.
@@ -86,6 +103,81 @@ LOCAL_CONCEPT_ID = 2_000_000_000
 LOOKUP_TOP = 5
 
 
+#: The tables' scans during one pre-check run (`_scans_once`), so each profile reuses them rather than reading
+#: every shard's footer again; None outside a run.
+_SCANS: dict[tuple[Path, int], pl.LazyFrame | None] | None = None
+#: The step of the run being taken, for the progress log.
+_STEP = ""
+
+
+@contextmanager
+def _scans_once() -> Iterator[None]:
+    global _SCANS
+    _SCANS = {}
+    try:
+        yield
+    finally:
+        _SCANS = None
+
+
+def _scan(fp: Path, schema: Any) -> pl.LazyFrame | None:
+    """`load_raw_file`, scanned once per table in a pre-check run, and logged."""
+    if _SCANS is None:
+        return load_raw_file(fp, schema)
+    key, table = (fp, id(schema)), table_name_from_path(fp)
+    if key not in _SCANS:
+        start = time.monotonic()
+        _SCANS[key] = load_raw_file(fp, schema)
+        logger.info(
+            f"{_STEP}: {table} (footers of its files read in {_duration(start)})"
+        )
+    else:
+        logger.info(f"{_STEP}: {table}")
+    return _SCANS[key]
+
+
+def _duration(start: float) -> str:
+    seconds = int(time.monotonic() - start)
+    return f"{seconds // 3600}h{seconds // 60 % 60:02d}m{seconds % 60:02d}s"
+
+
+def _peak_memory() -> str:
+    if resource is None:
+        return "unknown"
+    peak = resource.getrusage(
+        resource.RUSAGE_SELF
+    ).ru_maxrss  # bytes on macOS, kilobytes on Linux
+    return f"{peak / (2**30 if sys.platform == 'darwin' else 2**20):.1f} GiB"
+
+
+class _Progress:
+    """Logs each step of the run as it starts, and its time and the peak memory so far as it ends."""
+
+    def __init__(self, steps: int) -> None:
+        self.steps, self.i, self.name = steps, 0, ""
+        self.run_start = self.start = time.monotonic()
+
+    def step(self, name: str) -> None:
+        global _STEP
+        self._finish()
+        self.i, self.name, self.start = self.i + 1, name, time.monotonic()
+        _STEP = name
+        logger.info(f"[{self.i}/{self.steps}] {name} ...")
+
+    def done(self) -> None:
+        self._finish()
+        logger.info(
+            f"Pre-check done in {_duration(self.run_start)}, peak memory {_peak_memory()}"
+        )
+
+    def _finish(self) -> None:
+        if self.name:
+            logger.info(
+                f"[{self.i}/{self.steps}] {self.name} done in {_duration(self.start)}, "
+                f"peak memory so far {_peak_memory()}"
+            )
+
+
 def _data_files(fp: Path) -> list[Path]:
     """The files `scan_table` reads of a table: its CSV files, else its Parquet files."""
     files = sorted(p for p in fp.rglob("*") if p.is_file()) if fp.is_dir() else [fp]
@@ -93,38 +185,55 @@ def _data_files(fp: Path) -> list[Path]:
     return [p for p in files if not p.name.lower().endswith(".parquet")] or files
 
 
-def _columns_and_rows(files: list[Path]) -> tuple[list[str], int | None]:
-    """The column names as written (union over shards), and the rows from Parquet footers (None for CSV)."""
-    names: dict[str, None] = {}
-    rows: int | None = 0
-    for fp in files:
-        if fp.name.lower().endswith(".parquet"):
-            meta = pq.ParquetFile(fp).metadata
-            names.update(dict.fromkeys(meta.schema.names))
-            rows += meta.num_rows
-        else:
-            opener = gzip.open if fp.name.lower().endswith(".gz") else open
-            with opener(fp, "rt", encoding="utf-8-sig", newline="") as f:
-                names.update(dict.fromkeys(next(csv.reader(f), [])))
-            rows = None
-    return list(names), rows
+def _file_header(fp: Path) -> tuple[list[str], int | None, int]:
+    """A data file's column names as written, its rows from the Parquet footer (None for CSV), and its size."""
+    size = fp.stat().st_size
+    if fp.name.lower().endswith(".parquet"):
+        meta = pq.ParquetFile(fp).metadata
+        return meta.schema.names, meta.num_rows, size
+    opener = gzip.open if fp.name.lower().endswith(".gz") else open
+    with opener(fp, "rt", encoding="utf-8-sig", newline="") as f:
+        return next(csv.reader(f), []), None, size
 
 
 def inventory(root: Path) -> dict[str, dict[str, Any]]:
-    """Per table (file or shard directory) in `root`: format, files, bytes, raw column names and Parquet rows."""
+    """Per table (file or shard directory) in `root`: format, files, bytes, raw column names (union over shards)
+    and Parquet rows. The files' footers and headers are read in `FOOTER_READ_THREADS` threads: on a shared
+    filesystem, one after another they add up to hours for an export of tens of thousands of shards."""
+    entries = {e: files for e in sorted(root.iterdir()) if (files := _data_files(e))}
+    every_file = [fp for files in entries.values() for fp in files]
+    threads = max(1, min(FOOTER_READ_THREADS, len(every_file)))
+    logger.info(
+        f"Reading the footers and headers of {len(every_file)} files of {len(entries)} tables "
+        f"({threads} threads)"
+    )
+    headers = {}
+    with ThreadPoolExecutor(threads) as pool:
+        for i, (fp, header) in enumerate(
+            zip(every_file, pool.map(_file_header, every_file)), 1
+        ):
+            headers[fp] = header
+            if (
+                len(every_file) >= 100
+                and i % (len(every_file) // 10) == 0
+                and i < len(every_file)
+            ):
+                logger.info(f"  {i}/{len(every_file)} files read")
     tables = {}
-    for entry in sorted(root.iterdir()):
-        files = _data_files(entry)
-        if not files:
-            continue
-        formats = sorted({f.name.lower().split(".", 1)[1] for f in files})
-        columns, rows = _columns_and_rows(files)
+    for entry, files in entries.items():
+        names: dict[str, None] = {}
+        rows: int | None = 0
+        for fp in files:
+            columns, file_rows, _ = headers[fp]
+            names.update(dict.fromkeys(columns))
+            rows = None if rows is None or file_rows is None else rows + file_rows
         tables[table_name_from_path(entry)] = {
-            "format": "/".join(formats) + (" shards" if entry.is_dir() else ""),
+            "format": "/".join(sorted({f.name.lower().split(".", 1)[1] for f in files}))
+            + (" shards" if entry.is_dir() else ""),
             "files": len(files),
-            "bytes": sum(f.stat().st_size for f in files),
+            "bytes": sum(headers[fp][2] for fp in files),
             "rows": rows,
-            "columns": columns,
+            "columns": list(names),
         }
     return tables
 
@@ -220,7 +329,7 @@ def table_checks(
     columns `pair` (what `prefer_source` chooses between), and counts of the `extension` columns, as
     `disclosure` (shareable by default) shows them."""
     d = disclosure or Disclosure()
-    lf = load_raw_file(fp, schema)
+    lf = _scan(fp, schema)
     names = lf.collect_schema()
     present = [c for c in pair if c in names]
     ext = {c: (i, c.lower(), names[c.lower()]) for i, c in enumerate(extension)}
@@ -247,6 +356,10 @@ def table_checks(
     # A `unique` per column, not `n_unique()` in a select: the streaming engine holds a column's every row for
     # `n_unique()` (tens of GB for a billion-row table), but only its distinct values for `unique()`. One column at
     # a time: each query reads only its column, and queries run together would read every shard at once.
+    if few:
+        logger.info(
+            f"  exact distinct counts of {len(few)} extension columns, one column at a time"
+        )
     exact = {
         c: lf.select(pl.col(ext[c][1]))
         .drop_nulls()
@@ -320,7 +433,7 @@ def visit_end_moves(
         return {}
     ends = visit_ends(
         correct_end_before_start(
-            load_raw_file(visit_fp, schema), END_BEFORE_START_TABLES["visit_occurrence"]
+            _scan(visit_fp, schema), END_BEFORE_START_TABLES["visit_occurrence"]
         )
     )
     moves = {}
@@ -328,7 +441,7 @@ def visit_end_moves(
         fp = get_table_path(root, t)
         if t in VISIT_TABLES or fp is None:
             continue
-        lf = load_raw_file(fp, schema)
+        lf = _scan(fp, schema)
         names = lf.collect_schema()
         known = known_at_visit_end(names, rules)
         if known is None or ADMISSION_ID not in names:
@@ -369,7 +482,7 @@ def source_value_fallback(
             continue
         frequent = pl.col("rows") >= min_count
         try:
-            lf = load_raw_file(fp, schema)
+            lf = _scan(fp, schema)
             counts = count_source_values(
                 lf, list(block.reference_cols), list(block.source_value_cols)
             )
@@ -436,7 +549,7 @@ def source_value_lookup_profile(
     concept_fp = get_table_path(root, "concept")
     if concept_fp is None:
         return {"tables": {}, "suggested_setting": None}
-    concept = load_raw_file(concept_fp, schema).select(
+    concept = _scan(concept_fp, schema).select(
         pl.col("concept_id").cast(pl.Int64),
         pl.col("vocabulary_id").cast(pl.String),
         pl.col("concept_code").cast(pl.String),
@@ -450,7 +563,7 @@ def source_value_lookup_profile(
             continue
         ref = list(block.reference_cols)
         try:
-            lf = load_raw_file(fp, schema)
+            lf = _scan(fp, schema)
             values = count_source_values(
                 lf, ref, list(block.source_value_cols)
             ).collect(engine="streaming")
@@ -573,7 +686,7 @@ def end_before_start(
         fp = get_table_path(root, t)
         if not tables.get(t) or fp is None:
             continue
-        lf = load_raw_file(fp, schema)
+        lf = _scan(fp, schema)
         if not _has_interval_columns(lf.collect_schema(), prefix):
             continue
         by_mode = {}
@@ -713,8 +826,13 @@ def precheck(
     `exact` every count (see `Disclosure`)."""
     d = Disclosure(exact, min_cell)
     found = find_omop_root(input_dir)
-    with tempfile.TemporaryDirectory() as tmp:
+    progress = _Progress(7)
+    logger.info(
+        f"POLARS_MAX_THREADS={pl.thread_pool_size()}, footer read threads {FOOTER_READ_THREADS}"
+    )
+    with tempfile.TemporaryDirectory() as tmp, _scans_once():
         root = unprefixed_view(found, Path(tmp) / "view")
+        progress.step("inventory")
         tables = inventory(root)
         warnings = []
         fits = {
@@ -757,6 +875,7 @@ def precheck(
         converted = sorted(tables.keys() & {*pre_meds, "death"})
         extended = {t for t, info in tables.items() if info.get("non_cdm_columns")}
         unreadable = set()
+        progress.step("table_checks")
         for t in sorted({*converted, *POPULATED_TABLES, *extended} & tables.keys()):
             ref = list(pre_meds[t].reference_cols) if t in pre_meds else []
             pair = (
@@ -776,19 +895,24 @@ def precheck(
                 warnings.append(
                     f"{t} could not be read ({type(e).__name__}); a run would fail on it too."
                 )
+        progress.step("midnight_decisions")
         midnight_rules, decisions = midnight_decisions(
             root, schema, converted, Path(tmp)
         )
         midnights = recommend_midnights(decisions)
         readable = {t: tables[t]["rows"] for t in converted if t not in unreadable}
+        progress.step("end_before_start")
         ends = end_before_start(
             root, schema, readable, midnights["value"], midnight_rules, d
         )
+        progress.step("source_value_fallback")
         fallback = source_value_fallback(
             root, schema, pre_meds, converted, disclosure=d
         )
+        progress.step("source_value_lookup")
         lookup = source_value_lookup_profile(root, schema, pre_meds, converted, d)
         rules = load_pre_meds_config(chosen)[1].get("known_at_visit_end") or {}
+        progress.step("visit_end_moves")
         moves = visit_end_moves(root, schema, converted, dict(rules), d)
         if any(m["moved"] for m in moves.values()):
             warnings.append(
@@ -834,6 +958,7 @@ def precheck(
             "warnings": warnings,
         }
     report["recommended"], report["warnings"] = recommend(report)
+    progress.done()
     return report
 
 
@@ -891,8 +1016,18 @@ def main(argv: list[str] | None = None) -> None:
         default=MIN_CELL,
         help=f"smallest count a shareable report shows (default {MIN_CELL})",
     )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="no progress log on stderr (steps, tables, times and memory), only warnings",
+    )
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
+    logging.basicConfig(
+        level=logging.WARNING,
+        format="%(asctime)s %(levelname)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    logger.setLevel(logging.WARNING if args.quiet else logging.INFO)
     report = precheck(
         args.input_dir, args.output_dir, args.omop_version, args.exact, args.min_cell
     )
