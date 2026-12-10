@@ -31,7 +31,7 @@ classifiers = [
 dependencies = [
   "MEDS-extract[download]>=0.9.2,<0.10",
   "sumeds>=0.6.11,<0.7",
-  "hydra-core", "loguru", "polars>=2.1", "omop_schema>=0.1.0", "meds~=0.4.1",
+  "hydra-core", "loguru", "polars>=2.1", "omop_schema>=0.2.0", "meds~=0.4.1",
   "tqdm"
 ]
 

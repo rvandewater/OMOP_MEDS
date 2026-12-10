@@ -1165,7 +1165,7 @@ requires-dist = [
     { name = "mkdocs-literate-nav", marker = "extra == 'docs'", specifier = ">=0.6" },
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.5,<10" },
     { name = "mkdocstrings", extras = ["python"], marker = "extra == 'docs'", specifier = ">=0.26" },
-    { name = "omop-schema", specifier = ">=0.1.0" },
+    { name = "omop-schema", specifier = ">=0.2.0" },
     { name = "polars", specifier = ">=2.1" },
     { name = "polars", extras = ["rt64"], marker = "extra == 'large-data'", specifier = ">=2.1" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = "<4" },
@@ -1180,15 +1180,15 @@ provides-extras = ["dev", "tests", "local-parallelism", "slurm-parallelism", "la
 
 [[package]]
 name = "omop-schema"
-version = "0.1.0"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pyarrow" },
     { name = "rich" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/00/be/714581b614ec815736bf705b2c0bb028827da38e1cc27cc19cb96585a896/omop_schema-0.1.0.tar.gz", hash = "sha256:e9e9335310681bd94ed0fcfb046ec91852a65ce785910c0d3f556d3d051de033", size = 43291, upload-time = "2026-11-03T22:43:46.826Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/64/24/b67aac54e6d6226d7a2a36a2efaded08bf55676d34516e697f5d261baed6/omop_schema-0.2.0.tar.gz", hash = "sha256:6c71479e736356e46e965a992fc6c3648045be723a979edc4d155d47ccd91207", size = 45919, upload-time = "2026-12-10T17:26:40.085Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f3/2b/d35881aaa6237d2d6b027991b43beffd2a90d101d05eb254723ee1a64fce/omop_schema-0.1.0-py3-none-any.whl", hash = "sha256:f04b6d6b4aa1d58c3f41cdccd4289576ddd721c0cc3745b65cc9d6e8c6cc5e60", size = 24943, upload-time = "2026-11-03T22:43:45.201Z" },
+    { url = "https://files.pythonhosted.org/packages/31/bc/47f6f7c29ada142dc342bf6fc86cd596fe20d9507142c12d6da47dc54016/omop_schema-0.2.0-py3-none-any.whl", hash = "sha256:e0cb5f1e20487614b20d8a568a7d19897a04f1e25d3ed9d4b9ced8f635e8c006", size = 26488, upload-time = "2026-12-10T17:26:39.058Z" },
 ]
 
 [[package]]
