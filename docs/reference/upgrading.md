@@ -4,8 +4,14 @@ What changes when you upgrade, release by release, and what to do about it. A da
 comparable to one built by another: rebuild both arms of a comparison with the same version
 (`metadata/dataset.json` records it, see [Provenance](../convert/provenance.md)).
 
-## Upgrading to the next release (0.x.y)
+## Upgrading to the next release
 
+### Event counts
+
+- **Billing copies without a visit are dropped** ([#122](https://github.com/rvandewater/OMOP_MEDS/issues/122),
+    [#129](https://github.com/rvandewater/OMOP_MEDS/pull/129)): `billing_leak_guard` now also drops a billing row
+    without a visit when a billing row of the same table with a visit has the same person, time and code; before, the
+    copy stayed on its original date (see [Copies without a visit](../convert/record-type.md#copies-without-a-visit)).
 - **Visit specialty**: a provider whose `specialty_concept_id` is 0 now falls back to its `specialty_source_value`,
     or gets no specialty, instead of the code `VISIT_SPECIALTY//None//No matching concept`
     ([#130](https://github.com/rvandewater/OMOP_MEDS/pull/130)).

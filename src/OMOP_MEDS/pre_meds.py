@@ -53,6 +53,8 @@ from .pre_meds_utils import (
     add_record_type,
     move_to_visit_end,
     visit_ends,
+    billing_copy_keys,
+    drop_billing_copies_from_files,
     SOURCE_VALUE,
     frequent_source_values,
     source_value_lookup,
@@ -928,11 +930,16 @@ def main(cfg: DictConfig) -> None:
         )
     visit_end_lookup: pl.LazyFrame | bool | None = None
 
-    def maybe_move_to_visit_end(table_df: pl.LazyFrame) -> pl.LazyFrame:
-        """`move_to_visit_end` with the visits' ends, if `billing_leak_guard` is on and there is a visit table."""
+    def maybe_move_to_visit_end(
+        table_df: pl.LazyFrame,
+    ) -> tuple[pl.LazyFrame, pl.LazyFrame | None]:
+        """`move_to_visit_end` with the visits' ends, if `billing_leak_guard` is on and there is a visit table, and
+        the copy keys of the rows it can move, taken before it moves them (`billing_copy_keys`; None if the guard
+        moves nothing in the table): a row without a visit with one of these keys is dropped once the table is
+        written (`drop_billing_copies_from_files`)."""
         nonlocal visit_end_lookup
         if not leak_guard_rules or visit_end_lookup is False:
-            return table_df
+            return table_df, None
         if visit_end_lookup is None:
             visit_fp = get_table_path(OMOP_input_dir, "visit_occurrence")
             visit_df = data_loader.load_table(visit_fp) if visit_fp else None
@@ -941,7 +948,7 @@ def main(cfg: DictConfig) -> None:
                     "billing_leak_guard: no visit_occurrence table, so no row is moved to its visit's end."
                 )
                 visit_end_lookup = False
-                return table_df
+                return table_df, None
             # The visits' ends as their end events have them: unknown midnights nulled and an end before the start
             # corrected, as for the visit_occurrence rows themselves.
             visit_end_lookup = visit_ends(
@@ -950,16 +957,23 @@ def main(cfg: DictConfig) -> None:
                     END_BEFORE_START_TABLES["visit_occurrence"],
                 )
             )
-        return move_to_visit_end(table_df, visit_end_lookup, leak_guard_rules)
+        return (
+            move_to_visit_end(table_df, visit_end_lookup, leak_guard_rules),
+            billing_copy_keys(table_df, leak_guard_rules),
+        )
 
-    def join_event_context(table: str, table_df: pl.LazyFrame) -> pl.LazyFrame:
+    def join_event_context(
+        table: str, table_df: pl.LazyFrame
+    ) -> tuple[pl.LazyFrame, pl.LazyFrame | None]:
         """Context the spec reads beyond the table's own columns. Every table gets `record_type`. A visit or
         visit_detail table gets its care site's name and its provider's specialty (`visit_specialty`), the other
         `PROVIDER_TABLES` the specialty of the event's own provider (`provider_specialty`). With
-        `billing_leak_guard`, the rows of the other tables known only at their visit's end are moved there. A device
+        `billing_leak_guard`, the rows of the other tables known only at their visit's end are moved there, and the
+        copy keys of those with a visit are returned too (else None; see `maybe_move_to_visit_end`). A device
         exposure's quantity goes to its start or its end (`split_value_at_end`). A CDM 5.3 procedure has a null end.
         `person` gets each person's birth time and gender as the persons kept have them (`get_patient_link`), for
         the spec's MEDS_BIRTH and GENDER events."""
+        copy_keys = None
         table_df = add_record_type(table_df, concept_df if record_type else None)
         if table == "person":
             # One row per person: a person with several death rows repeats in the persons kept.
@@ -983,7 +997,7 @@ def main(cfg: DictConfig) -> None:
                     {"visit_specialty": "provider_specialty"},
                     cfg["provider_specialty"],
                 )
-            table_df = maybe_move_to_visit_end(table_df)
+            table_df, copy_keys = maybe_move_to_visit_end(table_df)
         if table in VALUE_AT_END_TABLES:
             # After the leak guard, which can move the start and end.
             table_df = split_value_at_end(table_df, *VALUE_AT_END_TABLES[table])
@@ -996,7 +1010,57 @@ def main(cfg: DictConfig) -> None:
                 for c, dtype in PROCEDURE_END_COLUMNS.items()
                 if c not in schema
             )
-        return table_df
+        return table_df, copy_keys
+
+    def drop_visitless_copies(
+        table: str, parts: list[Path], linked_keys: list[Path], work_dir: Path
+    ) -> list[Path]:
+        """With `billing_leak_guard`, drops from the written `parts` of `table` each row known only at its visit's
+        end that has no visit and copies such a row with a visit (same person, time of its first event and code;
+        `drop_billing_copies_from_files`): its original is moved to the visit's end, and the copy would stay before
+        it. FEMR up to June 2024, behind EHRSHOT and INSPECT, drops these copies too. Returns the parts left with
+        rows; the others are deleted."""
+        if not linked_keys:
+            return parts
+        dropped = drop_billing_copies_from_files(
+            parts, linked_keys, leak_guard_rules, work_dir, row_group_size=128_000
+        )
+        if dropped:
+            logger.info(
+                f"billing_leak_guard: dropped {dropped:,} rows of {table} without a visit that copy a row with a "
+                "visit (same person, time and code), which is moved to its visit's end."
+            )
+        kept = []
+        for fp in parts:
+            if pq.ParquetFile(fp).metadata.num_rows:
+                kept.append(fp)
+            else:
+                fp.unlink()
+        return kept
+
+    def write_dropping_visitless_copies(
+        table: str, df: pl.LazyFrame, copy_keys: pl.LazyFrame, out_fp: Path
+    ) -> int:
+        """`sink_parquet_atomic(df, out_fp, skip_empty=True)`, without the rows `drop_visitless_copies` drops: the
+        table and its copy keys are written in one pass, the copies dropped before `out_fp` is published."""
+        work_dir = out_fp.parent / f".{table}_billing_copies"
+        shutil.rmtree(work_dir, ignore_errors=True)
+        work_dir.mkdir(parents=True)
+        # Staged under the output's name, outside the Parquet globs until it is complete and published.
+        staged, keys_fp = work_dir / out_fp.name, work_dir / "keys.parquet"
+        pl.collect_all(
+            [
+                df.sink_parquet(staged, row_group_size=128_000, lazy=True),
+                copy_keys.sink_parquet(keys_fp, lazy=True),
+            ]
+        )
+        rows = 0
+        if pq.ParquetFile(staged).metadata.num_rows:
+            for fp in drop_visitless_copies(table, [staged], [keys_fp], work_dir):
+                rows = pq.ParquetFile(fp).metadata.num_rows
+                fp.replace(out_fp)
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return rows
 
     def write_through(table: str, columns: list[str], keys: list[list[str]]) -> None:
         """Write a table the spec reads but no preprocessor produces, typically a join target (provider,
@@ -1107,6 +1171,10 @@ def main(cfg: DictConfig) -> None:
             temp_out_dir.mkdir(parents=True, exist_ok=True)
 
             written_parts: list[Path] = []
+            # The copy keys of each batch (`drop_visitless_copies`), outside the parts' directory.
+            keys_dir = out_fp.parent / f".{tbl_prefix}_billing_copies"
+            shutil.rmtree(keys_dir, ignore_errors=True)
+            linked_keys: list[Path] = []
             batch_iter = data_loader.iter_table_batches(tbl_prefix, in_fp)
             estimated_batches = data_loader.estimate_batches(in_fp)
 
@@ -1121,19 +1189,35 @@ def main(cfg: DictConfig) -> None:
                 ),
                 start=1,
             ):
-                processed_df = join_event_context(
+                processed_df, copy_keys = join_event_context(
                     tbl_prefix, fn(df, concept_df, patient_df)
                 )
 
                 processed_df = processed_df.with_columns(table_name=pl.lit(tbl_prefix))
                 part_fp = temp_out_dir / f"part_{batch_idx:05d}.parquet"
-                processed_df.sink_parquet(part_fp, row_group_size=128_000)
+                sinks = [
+                    processed_df.sink_parquet(
+                        part_fp, row_group_size=128_000, lazy=True
+                    )
+                ]
+                if copy_keys is not None:
+                    # In the same pass as the part: the keys are taken before the leak guard moves the rows.
+                    keys_dir.mkdir(parents=True, exist_ok=True)
+                    linked_keys.append(keys_dir / f"part_{batch_idx:05d}.parquet")
+                    sinks.append(copy_keys.sink_parquet(linked_keys[-1], lazy=True))
+                pl.collect_all(sinks)
                 # A zero-row parquet file still has a footer, so check rows, not bytes: an all-empty table is
                 # then skipped like in the non-batched path below instead of being written as empty parts.
                 if part_fp.exists() and pq.ParquetFile(part_fp).metadata.num_rows > 0:
                     written_parts.append(part_fp)
                 elif part_fp.exists():
                     part_fp.unlink()
+
+            # Before the parts are published: a copy and its original may be in different batches.
+            written_parts = drop_visitless_copies(
+                tbl_prefix, written_parts, linked_keys, keys_dir
+            )
+            shutil.rmtree(keys_dir, ignore_errors=True)
 
             if not written_parts:
                 logger.warning(
@@ -1162,12 +1246,18 @@ def main(cfg: DictConfig) -> None:
                 )
                 continue
 
-            processed_df = join_event_context(
+            processed_df, copy_keys = join_event_context(
                 tbl_prefix, fn(df, concept_df, patient_df)
-            ).with_columns(table_name=pl.lit(tbl_prefix))
-            rows = sink_parquet_atomic(
-                processed_df, out_fp, row_group_size=128_000, skip_empty=True
             )
+            processed_df = processed_df.with_columns(table_name=pl.lit(tbl_prefix))
+            if copy_keys is None:
+                rows = sink_parquet_atomic(
+                    processed_df, out_fp, row_group_size=128_000, skip_empty=True
+                )
+            else:
+                rows = write_dropping_visitless_copies(
+                    tbl_prefix, processed_df, copy_keys, out_fp
+                )
             if not rows:
                 logger.warning(
                     f"Skipping {tbl_prefix} as it is empty after preprocessing (potentially due to filtering subjects)."
@@ -1212,7 +1302,7 @@ def main(cfg: DictConfig) -> None:
             continue
         # The same steps as for a table with rows, on no rows, give the table its full pre-MEDS schema.
         empty = pl.LazyFrame(schema=table_schema.get_polars_schema(table))
-        processed_df = join_event_context(table, fn(empty, concept_df, patient_df))
+        processed_df, _ = join_event_context(table, fn(empty, concept_df, patient_df))
         sink_parquet_atomic(
             processed_df.with_columns(table_name=pl.lit(table)),
             MEDS_input_dir / f"{table}.parquet",

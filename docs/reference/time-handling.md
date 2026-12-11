@@ -20,7 +20,9 @@ The rules that give every MEDS event its `time`. The reasoning is in
     `max(time, visit end)` by [`billing_leak_guard`](../convert/record-type.md#billing-and-discharge-times-billing_leak_guard)
     (on by default), after the rules above: every time of the row before its visit's end becomes that end. This
     applies to the conditions, drugs, devices, procedures, measurements, observations, notes and (CDM 5.5) specimens
-    of a visit (`visit_occurrence_id`), not to the visits themselves.
+    of a visit (`visit_occurrence_id`), not to the visits themselves. Such a row without a visit that copies one with
+    a visit (same person, time and code) is dropped: see
+    [Copies without a visit](../convert/record-type.md#copies-without-a-visit).
 7. `MEDS_BIRTH` is unchanged, and static facts (gender, race, ethnicity) have no time (`null`), as MEDS requires.
 
 OMOP requires an event's date but not its datetime
@@ -75,7 +77,8 @@ Billing and discharge rows of the clinical tables are then moved to their visit'
     nulled (`correct_end_before_start` in `OMOP_MEDS.pre_meds_utils`).
 - In `omop_pre_meds`: rows known only at their visit's end are moved there after the corrections above
     (`move_to_visit_end` in `OMOP_MEDS.pre_meds_utils`, with the rules `known_at_visit_end` of
-    `configs/pre_MEDS/common.yaml`).
+    `configs/pre_MEDS/common.yaml`), and their copies without a visit dropped (`billing_copy_keys`,
+    `drop_billing_copies_from_files`).
 - In `omop_pre_meds`: deaths and births in `OMOP_MEDS.pre_meds_utils.get_patient_link`, note times in
     `OMOP_MEDS.pre_meds_utils.build_preferred_event_datetime` (see the [API reference](../api/OMOP_MEDS/pre_meds_utils.md)).
 - Reading: DATE columns written with a midnight time are read as dates by `omop_schema`; text times are parsed as
