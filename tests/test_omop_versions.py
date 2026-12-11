@@ -228,7 +228,7 @@ def test_the_packaged_config_has_no_setting_that_drops_or_selects_columns_for_ev
         ),
         pytest.param(
             {"subject_id": "pid"},
-            r"site.yaml: `subject_id` is neither .* nor a shared setting \['known_at_visit_end', 'nlp_features'\]",
+            r"site.yaml: `subject_id` is neither .* nor a shared setting \['known_at_visit_end', 'nlp_features', 'placeholder_ids', 'placeholder_values'\]",
             id="setting_read_on_import",
         ),
         pytest.param(

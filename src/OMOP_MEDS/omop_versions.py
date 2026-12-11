@@ -27,6 +27,7 @@ __all__ = [
     "configured_columns",
     "datetime_cols",
     "milestone_datetime_cols",
+    "placeholder_settings",
     "get_schema_loader",
     "load_pre_meds_config",
     "load_pre_meds_tables",
@@ -40,6 +41,9 @@ DATETIME_COLS_KEYS = {"start": "start_datetime_cols", "end": "end_datetime_cols"
 #: The table block key that lists `*_datetime` columns a site spec times events of their own by, cleaned so that none
 #: precedes the row's start (`milestone_datetime_cols`).
 MILESTONE_DATETIME_COLS_KEY = "milestone_datetime_cols"
+#: The table block key that lists columns (e.g. site extensions) whose placeholder values (`placeholder_values`)
+#: are nulled; listed columns are kept.
+PLACEHOLDER_COLS_KEY = "placeholder_cols"
 TABLE_BLOCK_KEYS = frozenset(
     {
         "reference_cols",
@@ -55,11 +59,16 @@ TABLE_BLOCK_KEYS = frozenset(
         # CDM column (`datetime_cols`).
         *DATETIME_COLS_KEYS.values(),
         MILESTONE_DATETIME_COLS_KEY,
+        PLACEHOLDER_COLS_KEY,
     }
 )
 #: The `common.yaml` settings a site config may replace: those read on every run. The others (`subject_id`,
 #: `admission_id`, `raw_data_extensions`) are read once, on import, so a site could not change them.
-SITE_COMMON_KEYS = frozenset({"nlp_features", "known_at_visit_end"})
+#: `placeholder_values` (texts that mean "no value") and `placeholder_ids` (provider and care site IDs that mean
+#: "no row") are unset in `common.yaml`: nothing is a placeholder unless a site config says so.
+SITE_COMMON_KEYS = frozenset(
+    {"nlp_features", "known_at_visit_end", "placeholder_values", "placeholder_ids"}
+)
 #: Former shared settings a site config may still set, ignored with a warning. `metadata_cols_to_drop` never dropped
 #: a column (#87): the `output_data_cols` of each table block decide which columns reach the pre-MEDS tables.
 DEPRECATED_COMMON_KEYS = frozenset({"metadata_cols_to_drop"})
@@ -105,7 +114,11 @@ def configured_columns(block) -> dict[str, list[str]]:
         ],
         **{
             key: list(block.get(key) or [])
-            for key in (*DATETIME_COLS_KEYS.values(), MILESTONE_DATETIME_COLS_KEY)
+            for key in (
+                *DATETIME_COLS_KEYS.values(),
+                MILESTONE_DATETIME_COLS_KEY,
+                PLACEHOLDER_COLS_KEY,
+            )
         },
     }
 
@@ -156,6 +169,34 @@ def milestone_datetime_cols(
     if listed := _listed_datetime_cols(table, block, key):
         return _cdm_datetime(table, key, "start", cdm_columns, "compare with"), listed
     return None
+
+
+def placeholder_settings(common) -> tuple[list[str], list[int]]:
+    """The shared settings `placeholder_values` (texts that mean "no value", trimmed) and `placeholder_ids` (IDs
+    that mean "no row") of a pre-MEDS config's `common` settings; both empty unless a site config sets them.
+
+    Raises:
+        ValueError: If either is not a list, or an ID is not an integer.
+
+    Examples:
+        >>> placeholder_settings({"placeholder_values": [" UNKNOWN", ""], "placeholder_ids": [0]})
+        (['UNKNOWN', ''], [0])
+        >>> placeholder_settings({})
+        ([], [])
+    """
+    values, ids = (
+        common.get(k) or [] for k in ("placeholder_values", "placeholder_ids")
+    )
+    for key, listed in (("placeholder_values", values), ("placeholder_ids", ids)):
+        if isinstance(listed, str) or not isinstance(listed, Iterable):
+            raise ValueError(f"`{key}` must be a list; got {listed!r}.")
+    try:
+        ids = [int(i) for i in ids]
+    except (TypeError, ValueError) as e:
+        raise ValueError(
+            f"`placeholder_ids` must be integer IDs; got {list(ids)!r}."
+        ) from e
+    return [str(v).strip() for v in values], ids
 
 
 def _listed_datetime_cols(table: str, block, key: str) -> list[str]:

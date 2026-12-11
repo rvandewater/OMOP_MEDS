@@ -256,7 +256,8 @@ your site, write a **site pre-MEDS config** and point the `pre_meds_config` opti
 
 - **A table block replaces that table's whole block.** Copy the packaged block and edit it; a key you leave out is
     gone, not inherited. Every table the file does not name keeps its packaged block.
-- **A shared setting replaces that setting of `common.yaml`**: `nlp_features` or `known_at_visit_end`. The other
+- **A shared setting replaces that setting of `common.yaml`**: `nlp_features` or `known_at_visit_end`, or sets
+    `placeholder_values` or `placeholder_ids` ([below](#worked-example-placeholders-are-no-value)). The other
     shared settings (`subject_id`, `admission_id`, `raw_data_extensions`) cannot be changed. Columns are kept per
     table, so a top-level `output_data_cols` fails the run; the former `metadata_cols_to_drop` is ignored with a
     warning.
@@ -367,6 +368,23 @@ visit_occurrence:
 A visit without the time gets no such event. A milestone before its visit's start (after `start_datetime_cols`)
 is nulled first, as [the key](../reference/options.md#milestone-datetime-columns) describes: a spec cannot compare
 two columns, and such an event would reveal the stay's outcome or length at admission.
+
+### Worked example: placeholders are no value
+
+If your export fills missing texts with placeholders and points visits without a provider or care site at dummy
+rows with ID 0, declare them, so that they give no specialty, care site or department rather than a category of
+their own:
+
+```yaml title="site_pre_meds.yaml"
+placeholder_values: ['', UNKNOWN, No matching concept]
+placeholder_ids: [0]
+visit_occurrence:
+  # reference_cols, output_data_cols, ... as packaged
+  placeholder_cols: [xtn_hospital_service]
+```
+
+Values are compared trimmed and case-sensitively; see [the settings](../reference/options.md#placeholder-values-and-ids)
+for where they apply. The log counts the nulled values per table and column.
 
 A change that is useful beyond your site belongs in the packaged configs: edit
 `src/OMOP_MEDS/configs/pre_MEDS/omop_<version>.yaml` in a fork, in every version whose CDM has the table, run

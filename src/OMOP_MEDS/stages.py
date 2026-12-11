@@ -342,6 +342,7 @@ def _write_settings(
         "splits": _split_settings(cfg),
         "midnight_decisions": read_decisions(out_dir) or [],
         "datetime_cols": _datetime_cols(omop_version, options["pre_meds_config"]),
+        **_placeholders(omop_version, options["pre_meds_config"]),
         # The rules the guard applied, which a site config may change.
         "known_at_visit_end": OmegaConf.to_container(
             load_pre_meds_config(omop_version, options["pre_meds_config"])[1].get(
@@ -541,6 +542,28 @@ def _datetime_cols(omop_version: str, site_config: str | None) -> dict:
         }:
             out[table] = lists
     return out
+
+
+def _placeholders(omop_version: str, site_config: str | None) -> dict:
+    """The placeholders a site config sets: `placeholder_values`, `placeholder_ids` and, per table, the
+    `placeholder_cols` of its block (each empty, so left out, unless set)."""
+    from .omop_versions import (
+        PLACEHOLDER_COLS_KEY,
+        load_pre_meds_config,
+        placeholder_settings,
+    )
+
+    tables, common = load_pre_meds_config(omop_version, site_config)
+    values, ids = placeholder_settings(common)
+    return {
+        "placeholder_values": values,
+        "placeholder_ids": ids,
+        "placeholder_cols": {
+            table: list(block[PLACEHOLDER_COLS_KEY])
+            for table, block in tables.items()
+            if block.get(PLACEHOLDER_COLS_KEY)
+        },
+    }
 
 
 def _install_kind(package: str) -> str | None:

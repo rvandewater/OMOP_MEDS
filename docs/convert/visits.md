@@ -108,6 +108,13 @@ A visit without a provider, or whose provider has no specialty, has neither: the
 duplicated provider row cannot multiply visits (the lookup keeps one row per provider), and a missing `provider`
 table gives a warning and no specialty. Turn it off with `"overrides=['++stage_cfg.visit_specialty=false']"`.
 
+A specialty text such as `UNKNOWN` or `''`, or a dummy provider (often ID 0) that visits without a provider point
+to, would still become a specialty, and so a category that selecting events by specialty matches. A site pre-MEDS
+config can declare these as [`placeholder_values` and `placeholder_ids`](../reference/options.md#placeholder-values-and-ids)
+(none by default): a visit whose provider's specialty is a placeholder, or whose provider is a placeholder ID, then
+has no specialty event or column, as a visit without one. The same settings null placeholder care site names and
+leave out a dummy care site.
+
 The events of conditions, drugs, procedures, measurements, observations, devices and notes name their own provider
 too, often another one than the visit's. With `provider_specialty` (off by default), they carry its specialty, coded
 the same way, in a `provider_specialty` [extension column](../getting-started/output.md); there is no event of it. The
