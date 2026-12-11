@@ -20,8 +20,6 @@ from omop_schema.utils import get_schema_loader
 from OMOP_MEDS.pre_meds_utils import (
     SUBJECT_ID,
     build_preferred_event_datetime,
-    calculate_nlp_features,
-    extract_nlp_features,
     get_patient_link,
     get_table_path,
     join_concept,
@@ -31,18 +29,6 @@ from OMOP_MEDS.pre_meds import unprefixed_view
 from OMOP_MEDS.utils import finish_codes_metadata
 
 SCHEMA_LOADER = get_schema_loader(5.3)
-ALL_NLP_FEATURES = [
-    "word_count",
-    "char_count",
-    "sentence_count",
-    "avg_word_length",
-    "avg_sentence_length",
-    "punctuation_count",
-    "digit_count",
-    "uppercase_count",
-    "unique_word_count",
-    "lexical_diversity",
-]
 
 
 # --- get_table_path / build_preferred_event_datetime ------------------------------------------------------
@@ -492,42 +478,6 @@ def test_set_up_metadata_without_concept_relationship_gives_codes_no_parents(
     codes = pl.read_parquet(out / "codes.parquet")
     assert codes.height == pl.read_csv(raw / "concept.csv").height
     assert codes["parent_codes"].null_count() == codes.height
-
-
-# --- NLP features -----------------------------------------------------------------------------------------
-
-
-def test_calculate_nlp_features_defaults_to_every_feature():
-    features = calculate_nlp_features("Pain improved. BP 120/80!")
-
-    assert list(features) == [f"feature_{f}" for f in ALL_NLP_FEATURES]
-    assert features["feature_word_count"] == 4
-    assert features["feature_sentence_count"] == 2
-    assert features["feature_digit_count"] == 5
-    assert features["feature_uppercase_count"] == 3
-
-
-def test_extract_nlp_features_defaults_use_table_name_prefix_and_all_features():
-    notes = pl.LazyFrame({SUBJECT_ID: [1, 2], "note_text": ["Short note.", ""]})
-
-    out = extract_nlp_features("note", "note_text")(notes, PERSONS).collect()
-
-    assert set(out.columns) == {f"note_feature_{f}" for f in ALL_NLP_FEATURES} | {
-        SUBJECT_ID
-    }
-    assert out.sort(SUBJECT_ID)["note_feature_word_count"].to_list() == [2, 0]
-
-
-def test_extract_nlp_features_without_text_column_keeps_output_columns_only():
-    df = pl.LazyFrame({SUBJECT_ID: [1, 2, 3], "value": [1, 2, 3], "other": [4, 5, 6]})
-
-    fn = extract_nlp_features(
-        "observation", "note_text", features=["word_count"], output_data_cols=["value"]
-    )
-    out = fn(df, PERSONS).collect().sort(SUBJECT_ID)
-
-    assert set(out.columns) == {"value", SUBJECT_ID}
-    assert out.select("value", SUBJECT_ID).rows() == [(1, 1), (2, 2)]
 
 
 # --- utils.finish_codes_metadata --------------------------------------------------------------------------

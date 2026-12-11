@@ -40,7 +40,6 @@ from .pre_meds_utils import (
     get_table_path,
     join_concept,
     set_up_metadata,
-    extract_nlp_features,
     build_preferred_event_datetime,
     note_nlp_with_parent_note,
     null_unknown_midnight,
@@ -497,7 +496,6 @@ def main(cfg: DictConfig) -> None:
         logger.info(f"Layered the site pre-MEDS config {site_config} over them.")
     functions = {}
     schema_loader = get_schema_loader(omop_version)
-    nlp_config = common.get("nlp_features", None)
 
     if cfg.prefer_source:
         logger.warning(
@@ -740,25 +738,6 @@ def main(cfg: DictConfig) -> None:
                     output_file.unlink()
                 elif output_file.is_dir():
                     shutil.rmtree(output_file)
-
-        # Compose two functions
-        def composed_fn(
-            df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
-        ) -> pl.LazyFrame:
-            df = base_fn(df, concept_df, person_df)
-            return nlp_fn(df, person_df)
-
-        # If NLP features are configured, wrap the function
-        if nlp_config and nlp_config.get("enabled", False):
-            base_fn = functions[table_name]
-            nlp_fn = extract_nlp_features(
-                table_name=table_name,
-                text_column=nlp_config["text_column"],
-                features=nlp_config.get("features"),
-                prefix=nlp_config.get("prefix", ""),
-                output_data_cols=nlp_config.get("output_data_cols", []),
-            )
-            functions[table_name] = composed_fn
 
     def parent_notes() -> pl.LazyFrame | None:
         """The pre-MEDS note table, written before note_nlp (which follows note in every CDM), if there is one."""

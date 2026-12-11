@@ -192,25 +192,31 @@ def test_a_site_config_replaces_its_tables_and_settings_and_inherits_the_rest(
     assert OmegaConf.to_container(load_pre_meds_config("5.4")[1]) == packaged_common
 
 
-def test_a_site_config_with_metadata_cols_to_drop_warns_and_ignores_it(
-    tmp_path: Path, caplog
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        # It never dropped a column (#87).
+        ("metadata_cols_to_drop", {"columns": [], "patterns": ["(?i)xtn_"]}),
+        # Removed: enabled, it broke every table (#116).
+        ("nlp_features", {"enabled": True, "text_column": "note_text"}),
+    ],
+)
+def test_a_site_config_with_a_deprecated_setting_warns_and_ignores_it(
+    tmp_path: Path, caplog, key, value
 ):
-    # The key never dropped a column (#87); site configs written for it keep working.
+    # Site configs written for these keys keep working.
     site = tmp_path / "site.yaml"
-    drop = {"columns": [], "patterns": ["(?i)xtn_"]}
-    OmegaConf.save(
-        {"measurement": SITE_MEASUREMENT, "metadata_cols_to_drop": drop}, site
-    )
+    OmegaConf.save({"measurement": SITE_MEASUREMENT, key: value}, site)
 
     with caplog.at_level("WARNING", logger="OMOP_MEDS.omop_versions"):
         tables, common = load_pre_meds_config("5.4", site)
 
-    assert "metadata_cols_to_drop" not in common
+    assert key not in common
     assert (
         list(tables.measurement.output_data_cols)
         == SITE_MEASUREMENT["output_data_cols"]
     )
-    assert "site.yaml: `metadata_cols_to_drop` is deprecated and ignored" in caplog.text
+    assert f"site.yaml: `{key}` is deprecated and ignored" in caplog.text
 
 
 def test_the_packaged_config_has_no_setting_that_drops_or_selects_columns_for_every_table():
@@ -228,7 +234,7 @@ def test_the_packaged_config_has_no_setting_that_drops_or_selects_columns_for_ev
         ),
         pytest.param(
             {"subject_id": "pid"},
-            r"site.yaml: `subject_id` is neither .* nor a shared setting \['known_at_visit_end', 'nlp_features'\]",
+            r"site.yaml: `subject_id` is neither .* nor a shared setting \['known_at_visit_end'\]",
             id="setting_read_on_import",
         ),
         pytest.param(
