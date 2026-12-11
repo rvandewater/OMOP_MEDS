@@ -27,16 +27,20 @@ pytest -q -m 'not physionet and not synthea'
 The CI command also runs the doctests in `src/`:
 
 ```bash
-HYDRA_FULL_ERROR=1 pytest src/ tests/ --doctest-modules -m 'not physionet and not synthea'
+HYDRA_FULL_ERROR=1 pytest src/ tests/ --doctest-modules -n auto --dist loadfile -m 'not physionet and not synthea'
 ```
+
+`-n auto --dist loadfile` (pytest-xdist, in the `tests` extra) runs the test files in parallel, one worker per core;
+drop it to run them one after another.
 
 The two end-to-end tests run the full ETL over downloaded data:
 
 - `pytest -m synthea` uses OHDSI's [Synthea27Nj](https://github.com/OHDSI/EunomiaDatasets) sample: 28 synthetic
     subjects in OMOP CDM 5.4 (Apache-2.0), pinned and SHA-256 verified, cached in `~/.cache/OMOP_MEDS/test-data`
     (override with `SYNTHEA_OMOP_CACHE_DIR`). CI runs it in its own job on every pull request.
-- `pytest -m physionet` downloads the MIMIC-IV OMOP demo (OMOP CDM 5.3) from PhysioNet. CI runs it on pushes to
-    `main`, nightly and on demand, but not on pull requests, because PhysioNet is slow and unreliable from CI runners.
+- `pytest -m physionet` downloads the MIMIC-IV OMOP demo (OMOP CDM 5.3) from PhysioNet. CI runs it in its own job on
+    pushes to `main`, nightly and on demand, but not on pull requests, because PhysioNet is slow and unreliable from
+    CI runners.
 
 `tests/e2e_demo_test.py::test_local_e2e_demo_resources` runs the whole ETL offline over the checked-in
 `tests/demo_resources`; prefer it as a smoke test. Which tests fit which change is listed in `AGENTS.md`.

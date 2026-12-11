@@ -67,8 +67,9 @@ HYDRA_FULL_ERROR=1 pytest tests/test_build_preferred_event_datetime.py -q
 # Local checked-in demo smoke test, no network download
 HYDRA_FULL_ERROR=1 pytest tests/e2e_demo_test.py::test_local_e2e_demo_resources -q
 
-# Full project test command used by CI
-HYDRA_FULL_ERROR=1 pytest src/ tests/ -v --doctest-modules --cov=src --junitxml=junit.xml -s
+# Full project test command used by CI, in parallel (pytest-xdist); the network tests have their own CI jobs
+HYDRA_FULL_ERROR=1 pytest src/ tests/ -v --doctest-modules --cov=src --junitxml=junit.xml -n auto --dist loadfile \
+  -m 'not physionet and not synthea'
 
 # Code quality hooks
 pre-commit run --all-files
