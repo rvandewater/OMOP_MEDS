@@ -69,6 +69,7 @@ Defaults are [`CODES_METADATA_DEFAULTS`](../api/OMOP_MEDS/stages.md#OMOP_MEDS.st
 | ------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `athena_csv_dir`                | `null`  | a local OHDSI Athena download (the directory with `CONCEPT.csv` and `CONCEPT_RELATIONSHIP.csv`), to fill descriptions and parents of concepts missing from the source's own concept table. See [Athena fallback](../convert/code-metadata.md#athena-fallback) |
 | `visit_specialty_on_all_events` | `false` | also give every event with a `visit_occurrence_id` its visit's specialty in the `visit_specialty` column. New in 0.7.0. See [Provider specialty](../convert/visits.md#provider-specialty)                                                                     |
+| `visit_columns_on_all_events`   | `[]`    | columns of the visit start event (e.g. a site's `dept_specialty`) to give every event of the visit too, like `visit_specialty_on_all_events`; columns no event has are skipped, with a warning. See [Visits](../convert/visits.md#provider-specialty)         |
 
 ## `sumeds_enrich`
 

@@ -181,7 +181,9 @@ rows, so its joined columns are empty. `dataset.json` lists these tables in `tab
 - A key that repeats in the joined table, such as a care site listed twice, logs
     `The join key ['care_site_id'] of care_site is not unique (...)`. Rows that repeat exactly change nothing (identical
     events are extracted once), but rows with different values give one event per value.
-- The new columns are extension columns of the MEDS data, on the events that name them.
+- The new columns are extension columns of the MEDS data, on the events that name them. To have a visit start
+    event's column on every event of the visit, list it in
+    [`visit_columns_on_all_events`](../convert/visits.md#provider-specialty).
 
 A CSV table outside the CDM, and a CSV table's extension columns, arrive as text: cast them in the spec, with
 `::"<format>"` for dates and `::int` or `::float` (`::int64`, `::float64` for 64 bits) for numbers. Parquet columns
