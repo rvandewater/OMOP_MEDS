@@ -65,7 +65,8 @@ beyond what the OMOP_MEDS version implies:
     checkout or VCS, whose edits cannot be verified;
 - `omop_meds_version`, `meds_extract_version` and `meds_transforms_version`, and the
     [`omop_codes_metadata` options](../reference/options.md#omop_codes_metadata): `athena_fallback` (whether
-    `athena_csv_dir` was set) and `visit_specialty_on_all_events`.
+    `athena_csv_dir` was set), `visit_specialty_on_all_events` and `visit_columns_on_all_events` (the columns every
+    event of a visit got from its start event).
 
 Paths and row counts are not recorded, nor are empty values other than options (e.g. no `tables_to_ignore_added`
 when the default list is used, no `cdm_metadata` without a `metadata` table). suMEDS adds a `sumeds_enrichment` block (see
@@ -153,6 +154,7 @@ when the default list is used, no `cdm_metadata` without a `metadata` table). su
         "meds_transforms_version": "0.7.3",
         "athena_fallback": false,
         "visit_specialty_on_all_events": false,
+        "visit_columns_on_all_events": [],
         "columns_left_out": [
           "episode_object",
           "provider_specialty",

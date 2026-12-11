@@ -175,6 +175,9 @@ CODES_METADATA_DEFAULTS: dict[str, Any] = {
     # the visit's start event; see `visit_specialty` of `omop_pre_meds`). Off: only visit and visit_detail start
     # events carry it.
     "visit_specialty_on_all_events": False,
+    # Event columns (e.g. a site spec's department on the visit start event) to give every event of a visit, filled
+    # the same way from the visit's start event; `visit_specialty_on_all_events` adds `visit_specialty`.
+    "visit_columns_on_all_events": [],
 }
 
 
@@ -604,11 +607,21 @@ def _codes_metadata(cfg: DictConfig) -> None:
     pre_MEDS_dir = Path(cfg.output_dir) / PRE_MEDS_STAGE
     spec_fp = MessyConfig.load(cfg.MESSY_config_fp).source_fp
     on_all_events = bool(stage_cfg.get("visit_specialty_on_all_events", False))
-    if on_all_events:
-        from .utils import fill_visit_specialty
+    visit_columns = stage_cfg.get("visit_columns_on_all_events") or []
+    if isinstance(visit_columns, str):
+        visit_columns = [visit_columns]
+    visit_columns = list(
+        dict.fromkeys(
+            [*(["visit_specialty"] if on_all_events else []), *map(str, visit_columns)]
+        )
+    )
+    if visit_columns:
+        from .utils import fill_visit_columns
 
-        n = fill_visit_specialty(cohort_dir)
-        logger.info(f"Gave {n:,} more events their visit's provider specialty.")
+        filled = fill_visit_columns(cohort_dir, visit_columns)
+        for column, n in filled.items():
+            logger.info(f"Gave {n:,} more events their visit's {column}.")
+        visit_columns = list(filled)
     settings_fp = pre_MEDS_dir / SETTINGS_FILE
     options = json.loads(settings_fp.read_text()) if settings_fp.is_file() else {}
     off_columns = [
@@ -634,6 +647,7 @@ def _codes_metadata(cfg: DictConfig) -> None:
         pre_MEDS_dir,
         athena_fallback=bool(athena_csv_dir),
         visit_specialty_on_all_events=on_all_events,
+        visit_columns_on_all_events=[c for c in visit_columns if c not in left_out],
         columns_left_out=left_out,
     )
 
@@ -644,13 +658,15 @@ def record_provenance(
     athena_fallback: bool = False,
     visit_specialty_on_all_events: bool = False,
     columns_left_out: list[str] | None = None,
+    visit_columns_on_all_events: list[str] | None = None,
 ) -> None:
     """Record in `metadata/dataset.json` which OMOP_MEDS version and settings built the dataset.
 
     MEDS-Extract names MEDS-Transforms as the ETL; this sets `etl_name`/`etl_version` to OMOP_MEDS and adds an
     `omop_meds` block: the settings `omop_pre_meds` wrote (`SETTINGS_FILE`), the MEDS-Extract and MEDS-Transforms
     versions, whether the Athena fallback was used (never its path), whether every event of a visit got its
-    specialty (`visit_specialty_on_all_events`) and the columns of options that are off, which the data leaves out
+    specialty (`visit_specialty_on_all_events`), the columns every event of a visit got from its start event
+    (`visit_columns_on_all_events`) and the columns of options that are off, which the data leaves out
     (`columns_left_out`; they are also removed from the `*_columns` lists MEDS-Extract wrote). A build without
     `dataset_version=` is
     versioned by the input's `cdm_release_date`. Other keys are kept, and a re-run gives the same file.
@@ -667,7 +683,7 @@ def record_provenance(
         >>> dataset["dataset_name"], dataset["etl_name"], dataset["etl_version"] == __version__
         ('X', 'OMOP_MEDS', True)
         >>> sorted(dataset["omop_meds"])
-        ['athena_fallback', 'columns_left_out', 'meds_extract_version', 'meds_transforms_version', 'omop_meds_version', 'visit_specialty_on_all_events']
+        ['athena_fallback', 'columns_left_out', 'meds_extract_version', 'meds_transforms_version', 'omop_meds_version', 'visit_columns_on_all_events', 'visit_specialty_on_all_events']
     """
     from importlib.metadata import version
 
@@ -694,6 +710,7 @@ def record_provenance(
         "meds_transforms_version": version("MEDS_transforms"),
         "athena_fallback": athena_fallback,
         "visit_specialty_on_all_events": visit_specialty_on_all_events,
+        "visit_columns_on_all_events": list(visit_columns_on_all_events or []),
         "columns_left_out": sorted(columns_left_out or []),
     }
     dataset = json.loads(dataset_fp.read_text())

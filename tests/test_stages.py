@@ -559,6 +559,7 @@ def test_provenance_is_recorded_keeping_the_other_keys_idempotently(tmp_path: Pa
         "meds_transforms_version": version("MEDS_transforms"),
         "athena_fallback": True,
         "visit_specialty_on_all_events": False,
+        "visit_columns_on_all_events": [],
         "columns_left_out": [],
     }
     assert sorted(p.name for p in fp.parent.iterdir()) == ["dataset.json"]
@@ -576,6 +577,7 @@ def test_provenance_without_settings_records_the_versions(tmp_path: Path, caplog
         "meds_transforms_version",
         "athena_fallback",
         "visit_specialty_on_all_events",
+        "visit_columns_on_all_events",
         "columns_left_out",
     }
 
