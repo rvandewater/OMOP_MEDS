@@ -69,6 +69,7 @@ Defaults are [`CODES_METADATA_DEFAULTS`](../api/OMOP_MEDS/stages.md#OMOP_MEDS.st
 | ------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `athena_csv_dir`                | `null`  | a local OHDSI Athena download (the directory with `CONCEPT.csv` and `CONCEPT_RELATIONSHIP.csv`), to fill descriptions and parents of concepts missing from the source's own concept table. See [Athena fallback](../convert/code-metadata.md#athena-fallback) |
 | `visit_specialty_on_all_events` | `false` | also give every event with a `visit_occurrence_id` its visit's specialty in the `visit_specialty` column. New in 0.7.0. See [Provider specialty](../convert/visits.md#provider-specialty)                                                                     |
+| `visit_columns_on_all_events`   | `[]`    | columns of the visit start event (e.g. a site's `dept_specialty`) to give every event of the visit too, like `visit_specialty_on_all_events`; columns no event has are skipped, with a warning. See [Visits](../convert/visits.md#provider-specialty)         |
 
 ## `sumeds_enrich`
 
@@ -150,6 +151,14 @@ check-in and check-out times when the CDM `visit_start_datetime` and `visit_end_
     of the spec (`?? $visit_start_date`) and the correction below see the date of the time used.
 - The times are taken before the [end-before-start correction](../convert/times.md#ends-before-their-starts) of
     visits and visit segments, and the visit ends `billing_leak_guard` moves rows to are the taken ones.
+
+A table with either key gets string columns naming where each final time came from, for a site spec to read:
+`<x>_start_datetime_source` (`<x>_end_datetime_source`) holds the listed column that gave it, the CDM column, or
+`date` (no time, an unknown midnight included). Visits and visit segments get both whichever key is set, as a custom
+start changes which ends the correction moves, and their end's source also says what the correction did:
+`end_of_date` or `moved_to_start` (`OMOP_MEDS.pre_meds_utils.datetime_sources`). Without the keys, no column is
+added. `dataset.json` records the lists set, per table, as `datetime_cols`; see
+[the worked example](../tutorials/custom-config.md#where-each-visit-time-came-from) for a spec that uses them.
 
 The pre-check reads the packaged configs, so its counts do not reflect these columns.
 

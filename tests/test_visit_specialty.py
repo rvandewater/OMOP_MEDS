@@ -1,5 +1,6 @@
 """A visit's provider specialty: a `VISIT_SPECIALTY//...` event and a `visit_specialty` column at its start."""
 
+import json
 from pathlib import Path
 
 import polars as pl
@@ -75,14 +76,17 @@ def runs(tmp_path_factory):
         tmp / "all",
         tmp / "raw",
         "skip_stages=[sumeds_enrich]",
-        "overrides=['++stage_cfg.visit_specialty_on_all_events=true']",
+        # With another column of the visit start event, and one no event has (skipped with a warning).
+        "overrides=['++stage_cfg.visit_specialty_on_all_events=true',"
+        "'++stage_cfg.visit_columns_on_all_events=[preceding_visit_occurrence_id,dept_specialty]']",
     )
     events = {run: read_events(tmp / run) for run in ("on", "off", "all")}
-    return visits, events, pl.read_parquet(tmp / "on/metadata/codes.parquet")
+    dataset = json.loads((tmp / "all/metadata/dataset.json").read_text())
+    return visits, events, pl.read_parquet(tmp / "on/metadata/codes.parquet"), dataset
 
 
 def test_visits_and_segments_get_their_providers_specialty(runs):
-    visits, events, _ = runs
+    visits, events, *_ = runs
     on = events["on"]
     # Concept 0 is in the concept table, and still no specialty.
     assert not on["code"].str.contains("No matching concept").any()
@@ -116,7 +120,7 @@ def test_visits_and_segments_get_their_providers_specialty(runs):
 
 
 def test_off_adds_no_specialty_and_changes_nothing_else(runs):
-    _, events, _ = runs
+    _, events, *_ = runs
     on, off = events["on"], events["off"]
     assert not off["code"].str.contains("SPECIALTY//").any()
     # The option's column is left out of the data, not written empty.
@@ -128,7 +132,7 @@ def test_off_adds_no_specialty_and_changes_nothing_else(runs):
 
 
 def test_specialty_codes_are_described(runs):
-    _, _, codes = runs
+    _, _, codes, _ = runs
     described = dict(
         codes.filter(pl.col("code").str.contains("SPECIALTY//"))
         .select("code", "description")
@@ -142,7 +146,7 @@ def test_specialty_codes_are_described(runs):
 
 
 def test_on_all_events_every_event_of_a_visit_gets_its_specialty(runs):
-    visits, events, _ = runs
+    visits, events, _, dataset = runs
     on, every = events["on"], events["all"]
     specialty_of = {"1": INTERNAL_MEDICINE, "2": "specialty_source_value//Cardiology"}
     expected = visits.select(
@@ -164,9 +168,23 @@ def test_on_all_events_every_event_of_a_visit_gets_its_specialty(runs):
         .is_null()
         .all()
     )
-    # Nothing else changes.
-    assert (
-        every.drop("visit_specialty")
-        .sort(pl.all())
-        .equals(on.drop("visit_specialty").sort(pl.all()))
+    # The listed column too: every event of a visit has its start event's preceding visit.
+    preceding = visits.select(
+        pl.col("visit_occurrence_id", "preceding_visit_occurrence_id").cast(pl.Int64)
     )
+    linked = every.join(preceding, on="visit_occurrence_id", suffix="_expected")
+    assert linked["preceding_visit_occurrence_id"].is_not_null().sum() > (
+        on["preceding_visit_occurrence_id"].is_not_null().sum()
+    )
+    assert (
+        linked["preceding_visit_occurrence_id"]
+        .eq_missing(linked["preceding_visit_occurrence_id_expected"])
+        .all()
+    )
+    assert dataset["omop_meds"]["visit_columns_on_all_events"] == [
+        "visit_specialty",
+        "preceding_visit_occurrence_id",
+    ]
+    # Nothing else changes.
+    filled = ["visit_specialty", "preceding_visit_occurrence_id"]
+    assert every.drop(filled).sort(pl.all()).equals(on.drop(filled).sort(pl.all()))

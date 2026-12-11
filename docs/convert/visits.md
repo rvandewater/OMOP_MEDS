@@ -123,6 +123,15 @@ fills `visit_specialty` from its visits' start events (a segment's start event k
 `visit_occurrence_id` stay null. The setting is recorded in `metadata/dataset.json`
 (`omop_meds.visit_specialty_on_all_events`).
 
+Other columns of the visit start event can be spread the same way with `visit_columns_on_all_events`, a list of
+event columns (empty by default), e.g. a site's department of the visit, to select events by it:
+`"overrides=['++stage_cfg.visit_columns_on_all_events=[visit_specialty,dept_specialty]']"`. Each column is filled
+in the same pass from the visit's `visit_occurrence` start event, and events that have their own value keep it. Your
+spec must put the column on the visit start event (the `visit` event of the `visit_occurrence` block; see
+[extension columns from other tables](../tutorials/custom-config.md#extension-columns-from-other-tables-spec-joins)).
+A listed column that no event has is skipped with a warning. `visit_specialty_on_all_events: true` adds
+`visit_specialty` to the list, and the columns filled are recorded as `omop_meds.visit_columns_on_all_events`.
+
 !!! warning "Which provider a visit names"
 
     The source decides: "the ETL document should clearly state how they were chosen (attending, admitting, etc.)"

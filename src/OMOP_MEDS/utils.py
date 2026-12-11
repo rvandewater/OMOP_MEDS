@@ -141,14 +141,15 @@ def event_table(schema: pl.Schema | Mapping[str, Any]) -> pl.Expr:
     return pl.lit(None, pl.String).alias("table_name")
 
 
-def fill_visit_specialty(cohort_dir: Path) -> int:
-    """Give every event of a visit the visit's provider specialty in `visit_specialty`; returns how many events
-    got one.
+def fill_visit_columns(cohort_dir: Path, columns: list[str]) -> dict[str, int]:
+    """Give every event of a visit the visit's values of `columns` (e.g. `visit_specialty`); returns, per column,
+    how many events got one.
 
-    The specialty is taken from the visit's start event, the one `visit_occurrence` event that carries it. A visit
-    belongs to one subject, so each data shard holds all of its visits' events and is filled on its own, in place
-    (written to a temporary file, then swapped in), keeping its row order. Events that already have a specialty
-    (visit_detail start events, with their segment's) and events without a `visit_occurrence_id` are unchanged.
+    Each value is taken from the visit's start event, the `visit_occurrence` event that carries it. A visit belongs
+    to one subject, so each data shard holds all of its visits' events and is filled on its own, in one join and
+    one rewrite in place (written to a temporary file, then swapped in), keeping its row order. Events that already
+    have a value (e.g. visit_detail start events, with their segment's specialty) and events without a
+    `visit_occurrence_id` are unchanged. Columns in no shard are skipped with a warning.
 
     Examples:
         >>> import tempfile
@@ -162,41 +163,59 @@ def fill_visit_specialty(cohort_dir: Path) -> int:
         ...         "code": ["Visit//IP//start", "LOINC//1", "VISIT_DETAIL//Visit//IP//start", "LOINC//2", "X"],
         ...         "visit_occurrence_id": [7, 7, 7, 8, None],
         ...         "visit_specialty": ["Medicare Specialty//11", None, "NUCC//X", None, None],
+        ...         "dept_specialty": ["Cardiology", None, None, None, None],
         ...         "source_block": ["visit_occurrence/visit", "measurement/measurement", "visit_detail/visit_detail",
         ...                          "measurement/measurement", "person/gender"],
         ...     }).write_parquet(fp)
-        ...     n = fill_visit_specialty(Path(d))
+        ...     n = fill_visit_columns(Path(d), ["visit_specialty", "dept_specialty", "absent"])
         ...     out = pl.read_parquet(fp)
-        >>> n, out["visit_specialty"].to_list()
-        (1, ['Medicare Specialty//11', 'Medicare Specialty//11', 'NUCC//X', None, None])
+        >>> n
+        {'visit_specialty': 1, 'dept_specialty': 2}
+        >>> out["visit_specialty"].to_list()
+        ['Medicare Specialty//11', 'Medicare Specialty//11', 'NUCC//X', None, None]
+        >>> out["dept_specialty"].to_list()
+        ['Cardiology', 'Cardiology', 'Cardiology', None, None]
     """
-    filled = 0
+    filled: dict[str, int] = {}
     for fp in sorted((cohort_dir / "data").rglob("*.parquet")):
         df = pl.scan_parquet(fp)
         schema = df.collect_schema()
-        if not {"visit_specialty", "visit_occurrence_id"} <= set(schema.names()):
+        present = [c for c in columns if c in schema]
+        if not present or "visit_occurrence_id" not in schema:
             continue
+        # `min` skips nulls: a visit's value comes from its visit_occurrence event that has one.
         visits = (
-            df.filter(
-                (event_table(schema) == "visit_occurrence")
-                & pl.col("visit_specialty").is_not_null()
-            )
+            df.filter(event_table(schema) == "visit_occurrence")
             .group_by("visit_occurrence_id")
-            .agg(pl.col("visit_specialty").min().alias("_visit_specialty"))
+            .agg(pl.col(c).min().alias(f"_visit_{c}") for c in present)
         )
         out = df.join(
             visits, on="visit_occurrence_id", how="left", maintain_order="left"
         ).with_columns(
-            pl.coalesce("visit_specialty", "_visit_specialty").alias("visit_specialty"),
-            (
-                pl.col("visit_specialty").is_null()
-                & pl.col("_visit_specialty").is_not_null()
-            ).alias("_filled"),
+            *(pl.coalesce(c, f"_visit_{c}").alias(c) for c in present),
+            *(
+                (pl.col(c).is_null() & pl.col(f"_visit_{c}").is_not_null()).alias(
+                    f"_filled_{c}"
+                )
+                for c in present
+            ),
         )
-        filled += out.select(pl.col("_filled").sum()).collect().item()
+        counts = (
+            out.select(pl.col(f"_filled_{c}").sum().alias(c) for c in present)
+            .collect()
+            .row(0, named=True)
+        )
+        for c in present:
+            filled[c] = filled.get(c, 0) + counts[c]
         tmp_fp = fp.with_name(f".{fp.name}.tmp")
-        out.drop("_visit_specialty", "_filled").sink_parquet(tmp_fp)
+        out.drop(
+            *(f"_{kind}_{c}" for kind in ("visit", "filled") for c in present)
+        ).sink_parquet(tmp_fp)
         os.replace(tmp_fp, fp)
+    if missing := [c for c in columns if c not in filled]:
+        logger.warning(
+            f"No events have the column(s) {missing} (and a visit_occurrence_id): not filled from visits."
+        )
     return filled
 
 

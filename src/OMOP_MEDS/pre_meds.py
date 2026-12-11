@@ -54,6 +54,7 @@ from .pre_meds_utils import (
     count_milestones_before_start,
     null_milestones_before_start,
     take_datetime_cols,
+    datetime_sources,
     provider_specialty_lookup,
     SPECIALTY_COLUMNS,
     VISIT_TABLES,
@@ -638,6 +639,12 @@ def main(cfg: DictConfig) -> None:
             preprocessor_cfg["output_data_cols"] = output_data_cols + [
                 c for c in milestones[1] if c not in output_data_cols
             ]
+        if table_datetime_cols[table_name]:
+            # Kept for a site spec to read: where each custom-timed event's time came from (`datetime_sources`).
+            preprocessor_cfg["output_data_cols"] = [
+                *(preprocessor_cfg.get("output_data_cols") or []),
+                *datetime_source_cols(table_name),
+            ]
         functions[table_name] = join_concept(
             table_name=table_name,
             **preprocessor_cfg,
@@ -696,15 +703,24 @@ def main(cfg: DictConfig) -> None:
 
         return fn
 
+    def datetime_source_cols(table_name: str) -> list[str]:
+        targets = list(table_datetime_cols[table_name])
+        if prefix := END_BEFORE_START_TABLES.get(table_name):
+            targets += [f"{prefix}_start_datetime", f"{prefix}_end_datetime"]
+        return [f"{t}_source" for t in dict.fromkeys(targets)]
+
     def wrap_with_datetime_cols(base_fn, table_name: str):
         def fn(
             df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
         ) -> pl.LazyFrame:
-            return base_fn(
-                take_datetime_cols(df, table_datetime_cols[table_name]),
-                concept_df,
-                person_df,
+            df = take_datetime_cols(df, table_datetime_cols[table_name])
+            # Right before the end-before-start correction, so the end's source tells what it did.
+            df = datetime_sources(
+                df,
+                table_datetime_cols[table_name],
+                END_BEFORE_START_TABLES.get(table_name),
             )
+            return base_fn(df, concept_df, person_df)
 
         return fn
 
@@ -717,6 +733,12 @@ def main(cfg: DictConfig) -> None:
         def fn(
             df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
         ) -> pl.LazyFrame:
+            if limit > 0:
+                # Only the sampled persons' rows are converted (`join_concept` keeps them): count and correct
+                # those, not the whole table.
+                df = df.with_columns(pl.col(SUBJECT_ID).cast(pl.Int64)).join(
+                    person_df.select(SUBJECT_ID), on=SUBJECT_ID, how="semi"
+                )
             n_time, n_date = count_end_before_start(df, prefix)
             done_time, done_date = end_before_start_counts.get(table_name, (0, 0))
             end_before_start_counts[table_name] = (
