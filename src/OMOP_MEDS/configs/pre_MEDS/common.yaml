@@ -14,6 +14,12 @@ raw_data_extensions: ["*.parquet", "*.csv", "*.csv.gz"]
 #  output_data_cols:
 #    - note_date
 #    - note_type_concept_id
+# Placeholders a site config may set (unset here: nothing is a placeholder by default; docs/reference/options.md).
+# `placeholder_values`: texts that mean "no value", compared trimmed and case-sensitively, nulled in the provider
+# specialty, the provider and care_site tables written for the spec, and each table block's `placeholder_cols`.
+# `placeholder_ids`: provider and care site IDs that mean "no row" (a dummy row), whose rows are left out.
+#placeholder_values: ["", "UNKNOWN", "No matching concept"]
+#placeholder_ids: [0]
 # Rows known only at their visit's end, which `billing_leak_guard` (on by default) moves to
 # max(event time, visit end) when their visit_occurrence_id names a visit with an end. Billing and claim records,
 # and diagnoses settled at discharge, are coded at or after discharge but often dated at the visit's start: left

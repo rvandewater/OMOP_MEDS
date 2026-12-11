@@ -110,6 +110,7 @@ See the [MEDS-Extract documentation](https://meds-extract.readthedocs.io/en/late
 | `start_datetime_cols`     | ordered `*_datetime` columns (e.g. site extensions) the table's `<x>_start_datetime` is taken from: the first non-null of them, else the CDM column. Unset in the packaged configs; see [below](#start-and-end-datetime-columns)                                     |
 | `end_datetime_cols`       | the same for `<x>_end_datetime`                                                                                                                                                                                                                                      |
 | `milestone_datetime_cols` | `*_datetime` columns (e.g. site extensions) a site spec emits as events of their own, each nulled where it precedes the row's start. Unset in the packaged configs; see [below](#milestone-datetime-columns)                                                         |
+| `placeholder_cols`        | columns (e.g. site extensions) whose [placeholder values](#placeholder-values-and-ids) are nulled; listed columns are kept. Unset in the packaged configs                                                                                                            |
 
 `code` is how a concept other than the row's own becomes part of an event code or an extension column. `<x>_code`
 is the concept's `vocabulary_id//concept_code` (from the dataset's `concept` table); else the row's non-empty
@@ -182,10 +183,44 @@ the tables `start_datetime_cols` applies to:
 - Listing a column is enough: it is kept in the pre-MEDS output as a datetime. A listed column the input lacks is
     left out with a warning, and a spec reading it then fails.
 
+### Placeholder values and IDs
+
+Exports often fill a missing text with a placeholder (`''`, `UNKNOWN`, `No matching concept`, or a site's own
+`*`-prefixed labels), and point a row without a provider or care site at a dummy row with ID 0. Turned into codes
+or columns, these become categories: a `VISIT_SPECIALTY//specialty_source_value//UNKNOWN` event, or a department
+"unknown" that a selection by department then matches. A site config can declare them, at its top level (nothing is
+a placeholder by default, `OMOP_MEDS.omop_versions.placeholder_settings`):
+
+```yaml title="site_pre_meds.yaml"
+placeholder_values: ['', UNKNOWN, No matching concept]
+placeholder_ids: [0]
+visit_occurrence:
+  # reference_cols, output_data_cols, ... as packaged
+  placeholder_cols: [xtn_hospital_service]
+```
+
+- `placeholder_values`: texts that mean "no value". A value is one when, with surrounding whitespace removed, it
+    equals a listed text exactly (case-sensitive: list `UNKNOWN` and `Unknown` for both; `''` also matches blanks).
+    It is nulled in the provider specialty (`specialty_source_value` and the specialty concept's code, so the
+    visit gets no [`VISIT_SPECIALTY` event or `visit_specialty`](../convert/visits.md#provider-specialty)), in the
+    text columns of the `provider` and `care_site` tables (the visits' `care_site_name`, and these tables as written
+    for [spec joins](../tutorials/custom-config.md#extension-columns-from-other-tables-spec-joins)), and in the
+    columns a table block lists as `placeholder_cols`.
+- `placeholder_ids`: provider and care site IDs that mean "no row". The `provider` and `care_site` rows with such
+    an ID are left out, so a visit naming one gets no specialty and no care site values, and a spec join on it
+    gets nulls. The visit's own `provider_id` and `care_site_id` are kept.
+- `placeholder_cols` (a table block key): listing a column is enough, it is kept in the pre-MEDS output. Its
+    placeholders are nulled before the table is converted (`OMOP_MEDS.pre_meds_utils.null_placeholders`).
+
+The log counts the values and rows nulled per table and column, and `dataset.json` records the settings that are set
+(`placeholder_values`, `placeholder_ids`, and `placeholder_cols` per table). The pre-check reads the packaged
+configs, so its counts do not reflect these settings.
+
 `configs/pre_MEDS/common.yaml` holds the settings shared by every version: `subject_id` (`person_id`),
 `admission_id` (`visit_occurrence_id`), `raw_data_extensions`, the optional `nlp_features`, and the
 `known_at_visit_end` rules of `billing_leak_guard`. A site file given as [`pre_meds_config`](#omop_pre_meds) may
-replace table blocks and the last two settings (`OMOP_MEDS.omop_versions.load_pre_meds_config`).
+replace table blocks, the last two settings, and set [`placeholder_values` and `placeholder_ids`](#placeholder-values-and-ids)
+(`OMOP_MEDS.omop_versions.load_pre_meds_config`).
 
 Every column of an input table is read, extension columns (`xtn_`, `etl_`, ...) included; only the columns its
 block's `output_data_cols` lists reach the pre-MEDS table. There is no setting that keeps or drops columns for every

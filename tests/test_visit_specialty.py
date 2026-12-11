@@ -1,10 +1,15 @@
 """A visit's provider specialty: a `VISIT_SPECIALTY//...` event and a `visit_specialty` column at its start."""
 
 import json
+import logging
 from pathlib import Path
 
 import polars as pl
+from omegaconf import OmegaConf
+from OMOP_MEDS.omop_versions import load_pre_meds_tables
 from OMOP_MEDS.postcheck import read_events
+from OMOP_MEDS.pre_meds import main as pre_meds_main
+from OMOP_MEDS.stages import pre_meds_config
 import pytest
 from helpers import CDM, stage_visit_details, write_export
 from omop_run import run_omop
@@ -188,3 +193,108 @@ def test_on_all_events_every_event_of_a_visit_gets_its_specialty(runs):
     # Nothing else changes.
     filled = ["visit_specialty", "preceding_visit_occurrence_id"]
     assert every.drop(filled).sort(pl.all()).equals(on.drop(filled).sort(pl.all()))
+
+
+def test_site_placeholders_give_no_specialty_care_site_or_listed_value(
+    tmp_path: Path, caplog
+):
+    """A site's placeholder texts (trimmed, case-sensitive) and dummy-row ID 0 give no specialty, no care site
+    name, no row in the care_site table written for a spec join, and no value of a `placeholder_cols` column."""
+    raw = tmp_path / "raw"
+    visits, _ = _stage_with_providers(raw)
+    providers = pl.read_csv(raw / "provider.csv", infer_schema=False)
+    # A dummy provider 0 with a real-looking specialty, two placeholder texts, and one of another case (kept).
+    extra = {
+        "0": "Internal medicine",
+        "5": " *Unspecified ",
+        "6": "UNKNOWN",
+        "7": "unknown",
+    }
+    pl.concat(
+        [
+            providers,
+            pl.DataFrame(
+                {
+                    "provider_id": list(extra),
+                    "specialty_concept_id": "0",
+                    "specialty_source_value": list(extra.values()),
+                }
+            ),
+        ],
+        how="diagonal",
+    ).write_csv(raw / "provider.csv")
+    care_sites = pl.read_csv(raw / "care_site.csv", infer_schema=False)
+    pl.concat(
+        [
+            care_sites,
+            pl.DataFrame(
+                {"care_site_id": ["0", "3"], "care_site_name": ["Main", "*Unspecified"]}
+            ),
+        ],
+        how="diagonal",
+    ).write_csv(raw / "care_site.csv")
+    n = visits.height
+    visits = visits.sort("visit_occurrence_id").with_columns(
+        provider_id=pl.Series(VISIT_PROVIDERS + list(extra) + [None] * (n - 9)),
+        care_site_id=pl.Series(["0", "3", "1"] + [None] * (n - 3)),
+        xtn_hospital_service=pl.Series(
+            ["No matching concept", "Surgery"] + [None] * (n - 2)
+        ),
+    )
+    visits.write_csv(raw / "visit_occurrence.csv")
+    block = load_pre_meds_tables("5.4").visit_occurrence
+    OmegaConf.save(
+        {
+            "placeholder_values": ["*Unspecified", "UNKNOWN", "No matching concept"],
+            "placeholder_ids": [0],
+            "visit_occurrence": {
+                **OmegaConf.to_container(block),
+                "placeholder_cols": ["xtn_hospital_service"],
+            },
+        },
+        tmp_path / "site.yaml",
+    )
+
+    with caplog.at_level(logging.INFO, logger="OMOP_MEDS.pre_meds"):
+        pre_meds_main(
+            pre_meds_config(
+                raw,
+                tmp_path / "pre_MEDS",
+                omop_version="5.4",
+                pre_meds_config=str(tmp_path / "site.yaml"),
+                required_tables={"care_site": ["care_site_id", "care_site_name"]},
+                join_keys={"care_site": [["care_site_id"]]},
+            )
+        )
+
+    columns = ["visit_specialty", "care_site_name", "xtn_hospital_service"]
+    got = (
+        visits.head(9)
+        .select(pl.col("visit_occurrence_id").cast(pl.Int64))
+        .join(
+            pl.read_parquet(tmp_path / "pre_MEDS" / "visit_occurrence.parquet"),
+            on="visit_occurrence_id",
+            maintain_order="left",
+        )
+        .select(columns)
+    )
+    assert got.rows() == [
+        (INTERNAL_MEDICINE, None, None),
+        (INTERNAL_MEDICINE, None, "Surgery"),
+        ("specialty_source_value//Cardiology", "Medical ICU", None),
+        *[(None, None, None)] * 5,
+        ("specialty_source_value//unknown", None, None),
+    ]
+    care_site = pl.read_parquet(tmp_path / "pre_MEDS" / "care_site.parquet")
+    assert care_site.sort("care_site_id").rows() == [
+        (1, "Medical ICU"),
+        (2, "Cardiology ward"),
+        (3, None),
+    ]
+    for logged in (
+        "provider: 1 rows have a placeholder provider_id",
+        "provider: 2 values of specialty_source_value are placeholders",
+        "care_site: 1 rows have a placeholder care_site_id",
+        "visit_occurrence: 1 values of xtn_hospital_service are placeholders",
+    ):
+        assert logged in caplog.text

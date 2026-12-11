@@ -1460,6 +1460,80 @@ def join_concept_lookups(
     return df
 
 
+def is_placeholder(column: str, values: Iterable[str]) -> pl.Expr:
+    """Whether `column`, as text with surrounding whitespace removed, is exactly (case-sensitive) one of the
+    placeholder `values` (`placeholder_values`, also trimmed): null where `column` is null."""
+    return (
+        pl.col(column)
+        .cast(pl.String)
+        .str.strip_chars()
+        .is_in([str(v).strip() for v in values])
+    )
+
+
+def is_placeholder_id(column: str, ids: Iterable[int]) -> pl.Expr:
+    """Whether the ID `column` is one of the placeholder `ids` (`placeholder_ids`); false where it is null."""
+    return pl.col(column).cast(pl.Int64).is_in([int(i) for i in ids]).fill_null(False)
+
+
+def null_placeholders(
+    df: pl.LazyFrame, columns: Iterable[str], values: Iterable[str]
+) -> pl.LazyFrame:
+    """Null each value of `columns` that is a placeholder (`is_placeholder`), such as `''` or `No matching concept`
+    for a site that sets them in `placeholder_values`: a selection criterion then finds no value rather than a
+    category "no value". Columns keep their type; listed columns `df` lacks are skipped. No values: `df` as is.
+
+    Examples:
+        >>> df = pl.LazyFrame({"ward": ["ICU", " UNKNOWN ", "", None, "unknown"], "n": [1, 2, 3, 4, 5]})
+        >>> args = (["ward", "absent"], ["UNKNOWN", ""])
+        >>> count_placeholders(df, *args)
+        {'ward': 2}
+        >>> null_placeholders(df, *args).collect()["ward"].to_list()
+        ['ICU', None, None, None, 'unknown']
+        >>> null_placeholders(df, ["n"], []).collect().equals(df.collect())
+        True
+    """
+    values = list(values)
+    if not values:
+        return df
+    names = set(df.collect_schema().names())
+    return df.with_columns(
+        pl.when(~is_placeholder(c, values)).then(pl.col(c)).alias(c)
+        for c in dict.fromkeys(columns)
+        if c in names
+    )
+
+
+def count_placeholders(
+    df: pl.LazyFrame,
+    columns: Iterable[str],
+    values: Iterable[str],
+    id_column: str | None = None,
+    ids: Iterable[int] = (),
+) -> dict[str, int]:
+    """Per column of `columns` that `df` has, its placeholder values (`null_placeholders`), and under `id_column`
+    the rows whose ID is a placeholder (`is_placeholder_id`), if set. One streaming pass; none without values or
+    ids."""
+    values, ids = list(values), list(ids)
+    names = set(df.collect_schema().names())
+    exprs = [
+        is_placeholder(c, values).sum().alias(c)
+        for c in dict.fromkeys(columns)
+        if values and c in names
+    ]
+    if id_column in names and ids:
+        exprs.append(is_placeholder_id(id_column, ids).sum().alias(id_column))
+    if not exprs:
+        return {}
+    return {
+        c: int(n or 0)
+        for c, n in df.select(exprs)
+        .collect(engine="streaming")
+        .row(0, named=True)
+        .items()
+    }
+
+
 #: The columns `provider_specialty_lookup` adds to visits: `visit_specialty` drives the `VISIT_SPECIALTY//...` codes and
 #: the extension column, `visit_specialty_concept_id` links those codes to their concept in `codes.parquet`.
 SPECIALTY_COLUMNS = {
@@ -1469,7 +1543,10 @@ SPECIALTY_COLUMNS = {
 
 
 def provider_specialty_lookup(
-    provider_df: pl.LazyFrame, concept_df: pl.LazyFrame
+    provider_df: pl.LazyFrame,
+    concept_df: pl.LazyFrame,
+    placeholder_values: Iterable[str] = (),
+    placeholder_ids: Iterable[int] = (),
 ) -> pl.LazyFrame:
     """Each provider's specialty, as `provider_id` and the `SPECIALTY_COLUMNS`.
 
@@ -1479,7 +1556,9 @@ def provider_specialty_lookup(
     `specialty_source_value//<text>`, and otherwise has none. One row per `provider_id` (the lowest specialty
     concept of duplicated providers), so the join cannot multiply visits.
 
-    Concept 0 ("No matching concept") has a row in a real concept table, so it is nulled before the lookup.
+    Concept 0 ("No matching concept") has a row in a real concept table, so it is nulled before the lookup. A
+    `specialty_source_value` or concept code that is one of `placeholder_values` (`is_placeholder`) counts as none,
+    and a provider whose ID is one of `placeholder_ids` (a site's dummy provider) has no row, so no specialty.
 
     Examples:
         >>> provider = pl.LazyFrame({
@@ -1493,13 +1572,31 @@ def provider_specialty_lookup(
         ... })
         >>> provider_specialty_lookup(provider, concept).sort("provider_id").collect().rows()
         [(1, 'Medicare Specialty//11', 38004456), (2, 'specialty_source_value//Cardiology', None), (3, None, None), (4, 'Medicare Specialty//13', 38004458)]
+        >>> lookup = provider_specialty_lookup(provider, concept, ["Cardiology", "x"], [1])
+        >>> lookup.sort("provider_id").collect().rows()
+        [(2, None, None), (3, None, None), (4, 'Medicare Specialty//13', 38004458)]
     """
+    placeholder_values, placeholder_ids = (
+        list(placeholder_values),
+        list(placeholder_ids),
+    )
+    concept_code = pl.concat_str("vocabulary_id", "concept_code", separator="//")
+    if placeholder_values:
+        concept_code = pl.when(
+            ~is_placeholder("concept_code", placeholder_values)
+        ).then(concept_code)
     concept = concept_df.select(
         pl.col("concept_id").cast(pl.Int64).alias("visit_specialty_concept_id"),
-        pl.concat_str("vocabulary_id", "concept_code", separator="//").alias(
-            "_concept_code"
-        ),
+        concept_code.alias("_concept_code"),
     )
+    if placeholder_ids:
+        provider_df = provider_df.filter(
+            ~is_placeholder_id("provider_id", placeholder_ids)
+        )
+    if placeholder_values:
+        provider_df = null_placeholders(
+            provider_df, ["specialty_source_value"], placeholder_values
+        )
     source = pl.col("specialty_source_value").cast(pl.String).str.strip_chars()
     return (
         provider_df.select(

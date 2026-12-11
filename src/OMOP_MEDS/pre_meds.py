@@ -30,9 +30,11 @@ from .omop_versions import (
     SUPPORTED_OMOP_VERSIONS,
     DATETIME_COLS_KEYS,
     MILESTONE_DATETIME_COLS_KEY,
+    PLACEHOLDER_COLS_KEY,
     configured_columns,
     datetime_cols,
     milestone_datetime_cols,
+    placeholder_settings,
     get_schema_loader,
     load_pre_meds_config,
     load_pre_meds_tables,
@@ -57,6 +59,9 @@ from .pre_meds_utils import (
     datetime_sources,
     provider_specialty_lookup,
     SPECIALTY_COLUMNS,
+    null_placeholders,
+    count_placeholders,
+    is_placeholder_id,
     VISIT_TABLES,
     add_record_type,
     move_to_visit_end,
@@ -508,6 +513,14 @@ def main(cfg: DictConfig) -> None:
     functions = {}
     schema_loader = get_schema_loader(omop_version)
     nlp_config = common.get("nlp_features", None)
+    # Texts that mean "no value" and provider/care site IDs that mean "no row" (a site's dummy rows): nulled, so
+    # that they give no event or category. Unset (nothing nulled) unless a site config sets them.
+    placeholder_values, placeholder_ids = placeholder_settings(common)
+    if placeholder_values or placeholder_ids:
+        logger.info(
+            f"Placeholders (site config): values {placeholder_values} (trimmed, case-sensitive) and IDs "
+            f"{placeholder_ids} mean no value; see the counts nulled per table below."
+        )
 
     if cfg.prefer_source:
         logger.warning(
@@ -610,6 +623,8 @@ def main(cfg: DictConfig) -> None:
     table_datetime_cols: dict[str, dict[str, list[str]]] = {}
     # Per table, its CDM start datetime and its block's `milestone_datetime_cols`, which must not precede the start.
     table_milestones: dict[str, tuple[str, list[str]]] = {}
+    # Per table, its block's `placeholder_cols`: columns whose `placeholder_values` are nulled.
+    table_placeholder_cols: dict[str, list[str]] = {}
 
     def add_preprocessor(
         table_name,
@@ -630,8 +645,28 @@ def main(cfg: DictConfig) -> None:
         milestones = milestone_datetime_cols(
             table_name, preprocessor_cfg, [renames.get(c, c) for c in cdm_schema]
         )
-        for key in (*DATETIME_COLS_KEYS.values(), MILESTONE_DATETIME_COLS_KEY):
+        placeholder_cols = [
+            str(c) for c in preprocessor_cfg.get(PLACEHOLDER_COLS_KEY) or []
+        ]
+        for key in (
+            *DATETIME_COLS_KEYS.values(),
+            MILESTONE_DATETIME_COLS_KEY,
+            PLACEHOLDER_COLS_KEY,
+        ):
             preprocessor_cfg.pop(key, None)
+        if placeholder_cols:
+            # Listing a column is enough: a site spec selects on it, so it is kept.
+            output_data_cols = list(preprocessor_cfg.get("output_data_cols") or [])
+            preprocessor_cfg["output_data_cols"] = output_data_cols + [
+                c for c in placeholder_cols if c not in output_data_cols
+            ]
+            if placeholder_values:
+                table_placeholder_cols[table_name] = placeholder_cols
+            else:
+                logger.warning(
+                    f"{table_name}: `{PLACEHOLDER_COLS_KEY}` lists {placeholder_cols}, but the site config sets no "
+                    "`placeholder_values`: nothing is nulled."
+                )
         if milestones:
             table_milestones[table_name] = milestones
             # Listing a milestone is enough: the site spec reads it, so it is kept.
@@ -684,6 +719,9 @@ def main(cfg: DictConfig) -> None:
             df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
         ) -> pl.LazyFrame:
             df = to_canonical_columns(df, columns, renames, cdm_schema)
+            if listed := table_placeholder_cols.get(table_name):
+                count_placeholder_values(table_name, df, listed)
+                df = null_placeholders(df, listed, placeholder_values)
             return base_fn(df, concept_df, person_df)
 
         functions[table_name] = canonical_fn
@@ -784,6 +822,32 @@ def main(cfg: DictConfig) -> None:
             )
 
         return fn
+
+    # Per table (or lookup) and column, the placeholders nulled (`placeholder_values`, `placeholder_ids`).
+    placeholder_counts: dict[str, dict[str, int]] = {}
+
+    def count_placeholder_values(
+        table_name: str,
+        df: pl.LazyFrame,
+        columns: Iterable[str],
+        id_column: str | None = None,
+    ) -> None:
+        counts = placeholder_counts.setdefault(table_name, {})
+        for c, n in count_placeholders(
+            df, columns, placeholder_values, id_column, placeholder_ids
+        ).items():
+            counts[c] = counts.get(c, 0) + n
+
+    def log_placeholders(table_name: str, id_column: str | None = None) -> None:
+        for c, n in placeholder_counts.pop(table_name, {}).items():
+            if c == id_column:
+                logger.info(
+                    f"{table_name}: {n:,} rows have a placeholder {c} (placeholder_ids) and are left out."
+                )
+            else:
+                logger.info(
+                    f"{table_name}: {n:,} values of {c} are placeholders (placeholder_values), nulled."
+                )
 
     def log_milestones_before_start(table_name: str) -> None:
         for c, n in milestones_before_start_counts.pop(table_name, {}).items():
@@ -957,6 +1021,25 @@ def main(cfg: DictConfig) -> None:
             source_value_lookup_fp,
         )
 
+    def without_placeholders(table: str, df: pl.LazyFrame) -> pl.LazyFrame:
+        """A provider or care_site table (a lookup, or as written for the spec) without the rows whose ID is one
+        of `placeholder_ids` (a site's dummy row), and with its text values that are `placeholder_values` nulled:
+        events joined to it get no value. Counted and logged. As is when neither is set."""
+        if not (placeholder_values or placeholder_ids):
+            return df
+        id_column = f"{table}_id"
+        # Its text columns, not IDs, which a CSV input has as strings too.
+        text = [
+            c
+            for c, t in df.collect_schema().items()
+            if t == pl.String and not c.endswith("_id")
+        ]
+        count_placeholder_values(table, df, text, id_column)
+        log_placeholders(table, id_column)
+        if placeholder_ids:
+            df = df.filter(~is_placeholder_id(id_column, placeholder_ids))
+        return null_placeholders(df, text, placeholder_values)
+
     # Cache care_site lookup once per run; False means unavailable and skip subsequent attempts.
     care_site_lookup: pl.LazyFrame | bool | None = None
 
@@ -989,7 +1072,9 @@ def main(cfg: DictConfig) -> None:
                 care_site_lookup = False
                 return table_df.with_columns(care_site_name=pl.col("care_site_id"))
 
-            care_site_lookup = loaded.select(["care_site_id", "care_site_name"])
+            care_site_lookup = without_placeholders(
+                "care_site", loaded.select(["care_site_id", "care_site_name"])
+            )
 
         return table_df.join(care_site_lookup, on="care_site_id", how="left")
 
@@ -1012,8 +1097,20 @@ def main(cfg: DictConfig) -> None:
                 specialty_lookup = False
             else:
                 # One row per provider, joined to every batch of the large event tables: read it once.
+                if placeholder_values or placeholder_ids:
+                    count_placeholder_values(
+                        "provider",
+                        provider_df,
+                        ["specialty_source_value"],
+                        "provider_id",
+                    )
+                    log_placeholders("provider", "provider_id")
                 specialty_lookup = (
-                    provider_specialty_lookup(provider_df, concept_df).collect().lazy()
+                    provider_specialty_lookup(
+                        provider_df, concept_df, placeholder_values, placeholder_ids
+                    )
+                    .collect()
+                    .lazy()
                 )
         if (
             not on
@@ -1203,6 +1300,8 @@ def main(cfg: DictConfig) -> None:
         df = df.select(columns or cs.all()).with_columns(
             pl.col(c).cast(pl.Int64) for c in ids
         )
+        if table in ("provider", "care_site"):
+            df = without_placeholders(table, df)
         out_fp = MEDS_input_dir / f"{table}.parquet"
         sink_parquet_atomic(df, out_fp)
         logger.info(f"Wrote {table} as read, for the spec: columns {columns or 'all'}.")
@@ -1391,6 +1490,7 @@ def main(cfg: DictConfig) -> None:
             )
         log_end_before_start(tbl_prefix)
         log_milestones_before_start(tbl_prefix)
+        log_placeholders(tbl_prefix)
 
     required = cfg.get("required_tables") or []
     for table in required:
