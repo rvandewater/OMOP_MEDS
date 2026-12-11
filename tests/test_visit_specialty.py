@@ -10,29 +10,31 @@ from omop_run import run_omop
 
 INTERNAL_MEDICINE = "Medicare Specialty//11"
 #: provider_id: (specialty_concept_id, specialty_source_value). Provider 1 is listed twice, as some exports do;
-#: provider 2 has only free text, provider 3 nothing.
+#: provider 2 has only free text, provider 3 nothing, provider 4 concept 0 and no text.
 PROVIDERS = [
     ("1", "38004456", "IM"),
     ("1", "38004456", "IM"),
     ("2", "0", " Cardiology "),
     ("3", None, None),
+    ("4", "0", None),
 ]
 #: The provider of the first visits and of their segments, in order; later visits have none.
-VISIT_PROVIDERS = ["1", "1", "2", "3"]
+VISIT_PROVIDERS = ["1", "1", "2", "3", "4"]
 
 
 def _stage_with_providers(raw: Path) -> tuple[pl.DataFrame, pl.DataFrame]:
     segments = stage_visit_details("5.4", raw)
     concept = pl.read_csv(raw / "concept.csv", infer_schema=False)
+    # Concept 0 too, as real concept tables have it: it must still be no specialty.
     specialty = pl.DataFrame(
         {
-            "concept_id": ["38004456"],
-            "concept_name": ["Internal Medicine"],
-            "domain_id": ["Provider"],
-            "vocabulary_id": ["Medicare Specialty"],
-            "concept_class_id": ["Physician Specialty"],
-            "standard_concept": ["S"],
-            "concept_code": ["11"],
+            "concept_id": ["38004456", "0"],
+            "concept_name": ["Internal Medicine", "No matching concept"],
+            "domain_id": ["Provider", "Metadata"],
+            "vocabulary_id": ["Medicare Specialty", "None"],
+            "concept_class_id": ["Physician Specialty", "Undefined"],
+            "standard_concept": ["S", None],
+            "concept_code": ["11", "No matching concept"],
         }
     )
     pl.concat([concept, specialty], how="diagonal").write_csv(raw / "concept.csv")
@@ -82,6 +84,8 @@ def runs(tmp_path_factory):
 def test_visits_and_segments_get_their_providers_specialty(runs):
     visits, events, _ = runs
     on = events["on"]
+    # Concept 0 is in the concept table, and still no specialty.
+    assert not on["code"].str.contains("No matching concept").any()
     counts = dict(
         on.filter(pl.col("code").str.contains("SPECIALTY//"))
         .group_by("code")
@@ -89,7 +93,7 @@ def test_visits_and_segments_get_their_providers_specialty(runs):
         .iter_rows()
     )
     # Two visits and two segments of provider 1 (listed twice, counted once), one each of provider 2's free text;
-    # provider 3 and visits without a provider have none.
+    # providers 3 and 4 and visits without a provider have none, so no `None//No matching concept` for concept 0.
     assert counts == {
         f"VISIT_SPECIALTY//{INTERNAL_MEDICINE}": 2,
         f"VISIT_DETAIL_SPECIALTY//{INTERNAL_MEDICINE}": 2,

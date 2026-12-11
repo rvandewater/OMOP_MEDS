@@ -4,6 +4,12 @@ What changes when you upgrade, release by release, and what to do about it. A da
 comparable to one built by another: rebuild both arms of a comparison with the same version
 (`metadata/dataset.json` records it, see [Provenance](../convert/provenance.md)).
 
+## Upgrading to the next release (0.x.y)
+
+- **Visit specialty**: a provider whose `specialty_concept_id` is 0 now falls back to its `specialty_source_value`,
+    or gets no specialty, instead of the code `VISIT_SPECIALTY//None//No matching concept`
+    ([#130](https://github.com/rvandewater/OMOP_MEDS/pull/130)).
+
 ## Upgrading to 0.7.0
 
 0.7.0 changes codes, event times, values and the output's columns, so task definitions, predicates and models made
