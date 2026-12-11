@@ -437,6 +437,105 @@ def gender_code(
     )
 
 
+_U64_MASK = (1 << 64) - 1
+#: splitmix64's increment (the golden ratio as a 64-bit fraction) and its finalizer's constants.
+_SPLITMIX64_GAMMA = 0x9E3779B97F4A7C15
+_SPLITMIX64_MULTIPLIERS = (0xBF58476D1CE4E5B9, 0x94D049BB133111EB)
+_SPLITMIX64_SHIFTS = (30, 27, 31)
+
+
+def splitmix64_mix(x: int) -> int:
+    """splitmix64's finalizer on a 64-bit unsigned integer: a bijection on 64-bit values.
+
+    The reference for `subject_sample_hash`, in plain Python. With the state 0, splitmix64's first output is
+    `splitmix64_mix(0 + gamma)`, the published 0xE220A8397B1DCDAF.
+
+    Examples:
+        >>> hex(splitmix64_mix(_SPLITMIX64_GAMMA))
+        '0xe220a8397b1dcdaf'
+    """
+    s1, s2, s3 = _SPLITMIX64_SHIFTS
+    m1, m2 = _SPLITMIX64_MULTIPLIERS
+    x &= _U64_MASK
+    x = ((x ^ (x >> s1)) * m1) & _U64_MASK
+    x = ((x ^ (x >> s2)) * m2) & _U64_MASK
+    return x ^ (x >> s3)
+
+
+def subject_sample_key(seed: int) -> int:
+    """The 64-bit key that `limit_subjects_seed` adds to every person_id before hashing (`subject_sample_hash`):
+    splitmix64's first output from the state `seed` (taken modulo 2**64, so a negative seed works too).
+    """
+    return splitmix64_mix((seed + _SPLITMIX64_GAMMA) & _U64_MASK)
+
+
+def subject_sample_hash(subject_id: pl.Expr, seed: int) -> pl.Expr:
+    """A stable 64-bit hash of `(subject_id, seed)`: `splitmix64_mix(subject_id + subject_sample_key(seed))`, as a
+    `UInt64` expression.
+
+    `limit_subjects` keeps the persons with the lowest hash, a uniform random sample that `seed` determines. It is
+    built from wrapping `UInt64` multiplication, addition, xor and division by powers of two only, so it gives the
+    same value on every machine, thread count and Polars version (unlike `pl.Expr.hash`, which Polars may change
+    between versions). The id is cast to `Int64` and reinterpreted as `UInt64`, so negative and large ids are
+    hashed too; for a fixed seed the hash is a bijection on 64-bit ids, so distinct ids never tie. A null id gives
+    null.
+
+    Examples:
+        >>> ids = pl.DataFrame({"person_id": [0, 1, -1, None]})
+        >>> ids.select(subject_sample_hash(pl.col("person_id"), 0)).to_series().to_list()
+        [5197578548964807871, 16899028431761561291, 11385487063155714807, None]
+        >>> ids.select(subject_sample_hash(pl.col("person_id"), 42)).to_series().to_list()
+        [12870963724712631011, 12274428000360223401, 14312216795054535368, None]
+    """
+
+    def u64(value: int) -> pl.Expr:
+        return pl.lit(value, dtype=pl.UInt64)
+
+    def xorshift(x: pl.Expr, shift: int) -> pl.Expr:
+        # x >> shift, by floor division: unsigned, so it is the same.
+        return x ^ (x // u64(1 << shift))
+
+    s1, s2, s3 = _SPLITMIX64_SHIFTS
+    m1, m2 = _SPLITMIX64_MULTIPLIERS
+    x = subject_id.cast(pl.Int64).reinterpret(signed=False) + u64(
+        subject_sample_key(seed)
+    )
+    x = xorshift(x, s1) * u64(m1)
+    x = xorshift(x, s2) * u64(m2)
+    return xorshift(x, s3)
+
+
+def limit_persons(
+    person_df: pl.LazyFrame, limit: int, seed: int | None = 0
+) -> pl.LazyFrame:
+    """The rows of `limit` persons of `person_df` (`limit_subjects`); every row with `limit` 0 or less.
+
+    With an int `seed` (`limit_subjects_seed`), the persons are a uniform random sample: the `limit` distinct
+    non-null `person_id`s with the lowest `subject_sample_hash`. The same input, limit and seed give the same
+    persons, whatever the row order, and the persons of a smaller limit are among those of a larger one. With
+    `seed=None`, the first `limit` rows in file order are kept, as up to 0.7.1 (an unrepresentative subset when
+    the export is sorted, e.g. by the persons' first record). The selection stays lazy: it streams the person ids
+    once and keeps only the `limit` lowest hashes.
+    """
+    if limit <= 0:
+        return person_df
+    if seed is None:
+        return person_df.limit(limit)
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(
+            f"limit_subjects_seed must be an integer or null, not {seed!r} ({type(seed).__name__})."
+        )
+    sample = (
+        person_df.select(SUBJECT_ID)
+        .drop_nulls()
+        .unique()
+        .with_columns(_sample_hash=subject_sample_hash(pl.col(SUBJECT_ID), seed))
+        .bottom_k(limit, by="_sample_hash")
+        .select(SUBJECT_ID)
+    )
+    return person_df.join(sample, on=SUBJECT_ID, how="semi")
+
+
 def get_patient_link(
     person_df: pl.LazyFrame,
     death_df: pl.LazyFrame,
@@ -445,6 +544,7 @@ def get_patient_link(
     limit: int = 0,
     join_on_visit: bool = True,
     prefer_source: bool = False,
+    limit_seed: int | None = 0,
 ) -> pl.LazyFrame:
     """
     Process the persons table and death table to get an accurate birth and death datetime.
@@ -458,10 +558,12 @@ def get_patient_link(
         visit_df: A Polars LazyFrame containing visit data, or None when the input has no visit_occurrence table
             (only with `join_on_visit=False`).
         schema_loader: An instance of OMOPSchemaBase to load the schema.
-        limit: An optional limit on the number of rows to process.
+        limit: Keep only this many persons (`limit_subjects`; 0: all), chosen by `limit_persons`.
         join_on_visit: Whether to join the visit table with the person table or not.
         prefer_source: Build the gender from `gender_source_concept_id` first instead of the standard
             `gender_concept_id` (see `gender_code`).
+        limit_seed: With `limit`, the seed of the persons' random sample (`limit_subjects_seed`), or None for
+            the first `limit` rows in file order (see `limit_persons`).
 
     Returns:
         A Polars LazyFrame with the processed patient data, including date of birth, date of death and gender.
@@ -512,9 +614,15 @@ def get_patient_link(
         )
     gender = gender_code(person_schema, prefer_source=prefer_source)
     if limit > 0:
-        # Limit the number of persons
-        logger.info(f"Limiting the number of persons to {limit}")
-        person_df = person_df.limit(limit)
+        if limit_seed is None:
+            logger.info(
+                f"Limiting the number of persons to the first {limit} rows of person (limit_subjects_seed=null)."
+            )
+        else:
+            logger.info(
+                f"Limiting the number of persons to a random sample of {limit} (limit_subjects_seed={limit_seed})."
+            )
+        person_df = limit_persons(person_df, limit, limit_seed)
     date_parsing = pl.datetime(
         pl.col("year_of_birth").replace(0, 1800).fill_null(1900),
         pl.col("month_of_birth").replace(0, 1).fill_null(1),
@@ -1936,6 +2044,7 @@ def set_up_metadata(
     selector: SelectorType = cs.all(),
     null_midnights: Callable[[pl.LazyFrame], pl.LazyFrame] | None = None,
     prefer_source: bool = False,
+    limit_seed: int | None = 0,
 ) -> tuple[pl.LazyFrame, pl.LazyFrame]:
     person_out_fp = MEDS_input_dir / "person_birth_death.parquet"
     concept_out_fp = MEDS_input_dir / "concept.parquet"
@@ -2013,6 +2122,7 @@ def set_up_metadata(
             limit=limit,
             join_on_visit=join_on_visit,
             prefer_source=prefer_source,
+            limit_seed=limit_seed,
         )
         sink_parquet_atomic(patient_df, person_out_fp)
 

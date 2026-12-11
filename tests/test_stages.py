@@ -228,6 +228,7 @@ def test_pre_stage_records_the_run_not_the_package_defaults(
         tables,
         stage_cfg={
             "prefer_source": True,
+            "limit_subjects_seed": 7,
             "tables_to_ignore": [t for t in ignored if t != "cost"] + ["specimen"],
         },
         stages=["omop_pre_meds", {"split_and_shard_subjects": split_overrides}],
@@ -239,6 +240,7 @@ def test_pre_stage_records_the_run_not_the_package_defaults(
         "omop_version": "5.4",
         "prefer_source": True,
         "join_on_visit": False,
+        "limit_subjects_seed": 7,
         "tables_to_ignore_added": ["specimen"],
         "tables_to_ignore_removed": ["cost"],
         "tables_converted": ["death", "person"],

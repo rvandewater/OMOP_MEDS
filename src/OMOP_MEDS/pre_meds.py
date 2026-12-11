@@ -537,8 +537,18 @@ def main(cfg: DictConfig) -> None:
     MEDS_input_dir.mkdir(parents=True, exist_ok=True)
     migrate_legacy_batched_outputs(MEDS_input_dir)
     limit = cfg["limit_subjects"]
+    limit_seed = cfg.get("limit_subjects_seed", 0)
     if limit > 0:
-        logger.info(f"Limiting to {limit} subjects for debugging purposes.")
+        if limit_seed is None:
+            logger.info(
+                f"Limiting to the first {limit} persons of the person table (limit_subjects_seed=null), "
+                "for debugging purposes."
+            )
+        else:
+            logger.info(
+                f"Limiting to a random sample of {limit} persons, seeded by limit_subjects_seed={limit_seed}, "
+                "for debugging purposes."
+            )
     done_fp = MEDS_input_dir / ".done"
     if done_fp.is_file() and not cfg.do_overwrite:
         logger.info(
@@ -816,6 +826,7 @@ def main(cfg: DictConfig) -> None:
         do_overwrite=cfg.do_overwrite,
         OMOP_input_dir=OMOP_input_dir,
         limit=limit,
+        limit_seed=limit_seed,
         schema_loader=schema_loader,
         join_on_visit=cfg.join_on_visit,
         null_midnights=lambda df: null_midnights(df, "death"),

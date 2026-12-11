@@ -379,6 +379,43 @@ def test_limit_subjects_restricts_every_table(raw: Path, tmp_path: Path):
             assert set(pl.read_parquet(out)["person_id"]) <= persons, table
 
 
+def test_seeded_limit_subjects_keeps_all_events_of_the_sampled_persons_only(
+    raw: Path, tmp_path: Path
+):
+    everyone_raw = stage_local_demo_omop(tmp_path / "raw_everyone")
+    pre_meds_main(_cfg(everyone_raw, tmp_path / "everyone"))
+    _shard_as_parquet(raw, "observation", n_shards=3)
+
+    pre_meds_main(
+        _cfg(
+            raw,
+            tmp_path / "sample",
+            limit_subjects=20,
+            limit_subjects_seed=4,
+            pre_meds_chunked_tables=["observation", "note"],
+            **BATCH_EVERY_SHARD,
+        )
+    )
+
+    sample_dir = tmp_path / "sample" / "pre_MEDS"
+    sample = set(pl.read_parquet(sample_dir / "person.parquet")["person_id"])
+    first_rows = pl.read_csv(raw / "person.csv")["person_id"].head(20)
+    assert len(sample) == 20 and sample != set(first_rows)
+    # The observations are batched per shard; the notes go through the note time resolver.
+    for table, sample_fp in [
+        ("observation", sample_dir / "observation" / "*.parquet"),
+        ("note", sample_dir / "note.parquet"),
+        ("visit_occurrence", sample_dir / "visit_occurrence.parquet"),
+    ]:
+        everyone = pl.read_parquet(
+            tmp_path / "everyone" / "pre_MEDS" / f"{table}.parquet"
+        )
+        expected = everyone.filter(pl.col("person_id").is_in(list(sample)))
+        sampled = pl.read_parquet(sample_fp).select(expected.columns)
+        assert expected.height > 0, table
+        assert _sorted(sampled).equals(_sorted(expected)), table
+
+
 def test_unhandled_table_stays_visible_in_logs(raw: Path, tmp_path: Path, caplog):
     pl.DataFrame({"domain_id": ["Visit"], "domain_name": ["Visit"]}).write_csv(
         raw / "domain.csv"

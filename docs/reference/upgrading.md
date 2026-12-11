@@ -16,6 +16,12 @@ comparable to one built by another: rebuild both arms of a comparison with the s
     or gets no specialty, instead of the code `VISIT_SPECIALTY//None//No matching concept`
     ([#130](https://github.com/rvandewater/OMOP_MEDS/pull/130)).
 
+### Configuration and commands
+
+- **`limit_subjects` takes a seeded sample** ([#131](https://github.com/rvandewater/OMOP_MEDS/pull/131)):
+    `limit_subjects` now converts a seeded random sample of persons (`limit_subjects_seed`, default `0`) instead of
+    the first N rows of `person`; set `limit_subjects_seed: null` for the old behaviour.
+
 ## Upgrading to 0.7.0
 
 0.7.0 changes codes, event times, values and the output's columns, so task definitions, predicates and models made
