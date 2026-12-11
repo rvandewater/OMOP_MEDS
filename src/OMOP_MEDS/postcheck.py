@@ -68,6 +68,8 @@ TIMING_CLASSES = (
 )
 #: Era tables whose events carry a count (`dose_era` carries its constant dose).
 ERA_TABLES = ("condition_era", "drug_era")
+#: The event column a site spec puts the source of its custom visit times in (`<x>_start_datetime_source`, ...).
+TIME_SOURCE = "time_source"
 #: Event-per-subject buckets: [2**k, 2**(k+1)).
 SEP = "\t"
 
@@ -646,6 +648,17 @@ def check_shard(
             lf.group_by("table_name", _col(schema, "record_type")).agg(n=pl.len())
         ),
     )
+    if TIME_SOURCE in schema:
+        p.add_rows(
+            "time_sources",
+            _collect(
+                lf.filter(pl.col("table_name").is_in(VISIT_TABLES))
+                .with_columns(_suffix())
+                .filter(pl.col("suffix") != "-")
+                .group_by("table_name", "suffix", pl.col(TIME_SOURCE).cast(pl.String))
+                .agg(n=pl.len())
+            ),
+        )
     per_subject = _collect(
         lf.group_by("subject_id")
         .agg(n=pl.len())
@@ -1213,6 +1226,28 @@ def report(
             "discharge information into the stay; events far outside their visit show that visit IDs are not "
             "time windows.",
             by_table_and_record_type=record_type_timing,
+        )
+    )
+
+    # Where custom visit times come from, when the site spec records it.
+    sources: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(int))
+    for k, v in c["time_sources"].items():
+        t, side, source = _unkey(k)
+        sources[f"{t}//{side}"][d.label(source) or "<none>"] += v
+    checks.append(
+        _check(
+            "visit_time_sources",
+            "Where visit start and end times come from",
+            "info" if sources else "skipped",
+            f"Shares of visit (and segment) //start and //end events by their {TIME_SOURCE} column, which a site "
+            "spec fills from the <x>_start_datetime_source and <x>_end_datetime_source columns that custom visit "
+            "times (start_datetime_cols, end_datetime_cols) add: a listed column, the CDM column, date (no time), "
+            "end_of_date (an end time before the start, treated as unknown) or moved_to_start (an end date before "
+            "the start date). Skipped without that column.",
+            **{
+                k: {"events": S(sum(by.values())), **d.counted(by, sum(by.values()))}
+                for k, by in sorted(sources.items())
+            },
         )
     )
 

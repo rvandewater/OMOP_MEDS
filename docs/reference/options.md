@@ -151,6 +151,14 @@ check-in and check-out times when the CDM `visit_start_datetime` and `visit_end_
 - The times are taken before the [end-before-start correction](../convert/times.md#ends-before-their-starts) of
     visits and visit segments, and the visit ends `billing_leak_guard` moves rows to are the taken ones.
 
+A table with either key gets string columns naming where each final time came from, for a site spec to read:
+`<x>_start_datetime_source` (`<x>_end_datetime_source`) holds the listed column that gave it, the CDM column, or
+`date` (no time, an unknown midnight included). Visits and visit segments get both whichever key is set, as a custom
+start changes which ends the correction moves, and their end's source also says what the correction did:
+`end_of_date` or `moved_to_start` (`OMOP_MEDS.pre_meds_utils.datetime_sources`). Without the keys, no column is
+added. `dataset.json` records the lists set, per table, as `datetime_cols`; see
+[the worked example](../tutorials/custom-config.md#where-each-visit-time-came-from) for a spec that uses them.
+
 The pre-check reads the packaged configs, so its counts do not reflect these columns.
 
 ### Milestone datetime columns

@@ -338,6 +338,7 @@ def _write_settings(
         ),
         "splits": _split_settings(cfg),
         "midnight_decisions": read_decisions(out_dir) or [],
+        "datetime_cols": _datetime_cols(omop_version, options["pre_meds_config"]),
         # The rules the guard applied, which a site config may change.
         "known_at_visit_end": OmegaConf.to_container(
             load_pre_meds_config(omop_version, options["pre_meds_config"])[1].get(
@@ -522,6 +523,21 @@ def _custom_config(
     ):
         record["custom_config"] = True
     return record
+
+
+def _datetime_cols(omop_version: str, site_config: str | None) -> dict:
+    """Per table, the `*_datetime_cols` lists of its block that are set (`start_datetime_cols`,
+    `end_datetime_cols`, ...): the columns a site config times the table's events from."""
+    from .omop_versions import load_pre_meds_config
+
+    tables = OmegaConf.to_container(load_pre_meds_config(omop_version, site_config)[0])
+    out = {}
+    for table, block in tables.items():
+        if lists := {
+            k: v for k, v in (block or {}).items() if k.endswith("_datetime_cols") and v
+        }:
+            out[table] = lists
+    return out
 
 
 def _install_kind(package: str) -> str | None:

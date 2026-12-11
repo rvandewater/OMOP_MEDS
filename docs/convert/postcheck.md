@@ -43,6 +43,7 @@ guard's move), which would let a bug in it pass its own check.
 | `codes_metadata`         | warns on codes missing from `codes.parquet`; reports the share without a description                                                                     | `e2e_demo_test::test_local_e2e_demo_codes_metadata_covers_every_code`                          |
 | `record_type_timing`     | information: per table and record type, the shares of events with a visit dated before its start, during it, at its end, within a day after it, or later | [Record type](record-type.md), [visits](visits.md#joining-events-on-their-visit)               |
 | `observation_periods`    | information: per table, events outside the span of their subject's observation periods                                                                   | `test_unknown_midnight::test_observation_periods_hold_every_event_of_their_first_and_last_day` |
+| `visit_time_sources`     | information: with a `time_source` column on visit events, the shares of visit starts and ends by where their time came from; skipped without it          | [Custom visit times](../tutorials/custom-config.md#where-each-visit-time-came-from)            |
 
 `billing_guard` reads the guard's rules from `dataset.json` and builds the codes their concepts get as the conversion
 does: `concept_id//32821` for a concept the export's concept table lacks, else, with `--omop-dir`, the concept's
