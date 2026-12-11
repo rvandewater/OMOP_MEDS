@@ -115,7 +115,7 @@ EMPTY_TABLE_EFFECT = {
     "note": "no notes",
     "provider": "no visit specialty (visit_specialty, VISIT_SPECIALTY//...)",
 }
-SITE_CONFIG_DOCS = "https://rvandewater.github.io/OMOP_MEDS/tutorials/custom-config/#change-the-pre-meds-table-configs"
+SITE_CONFIG_DOCS = "https://rvandewater.github.io/OMOP_MEDS/reference/options/#start-and-end-datetime-columns"
 #: The share of a table's rows `source_value_fallback` would code above which the pre-check recommends it.
 SOURCE_VALUE_SHARE = 0.05
 #: The share of a table's rows without a concept but with a source value whose value is a code of one vocabulary

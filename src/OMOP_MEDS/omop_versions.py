@@ -7,6 +7,7 @@ schemas, and which versions have one, come from `omop_schema`.
 """
 
 import logging
+from collections.abc import Iterable
 from pathlib import Path
 
 from omegaconf import DictConfig, OmegaConf
@@ -24,6 +25,7 @@ __all__ = [
     "TABLE_BLOCK_KEYS",
     "EXTENSION_COLUMNS",
     "configured_columns",
+    "datetime_cols",
     "get_schema_loader",
     "load_pre_meds_config",
     "load_pre_meds_tables",
@@ -32,6 +34,8 @@ __all__ = [
 ]
 
 SUPPORTED_OMOP_VERSIONS = SUPPORTED_VERSIONS
+#: The table block keys that list the columns a table's start and end datetimes are taken from, by side.
+DATETIME_COLS_KEYS = {"start": "start_datetime_cols", "end": "end_datetime_cols"}
 TABLE_BLOCK_KEYS = frozenset(
     {
         "reference_cols",
@@ -43,6 +47,9 @@ TABLE_BLOCK_KEYS = frozenset(
         "source_value_cols",
         # `{older CDM name: CDM 5.4 name}`: input columns renamed before the block's columns are read.
         "column_renames",
+        # Ordered `*_datetime` columns (e.g. site extensions) the table's start (end) time is taken from before the
+        # CDM column (`datetime_cols`).
+        *DATETIME_COLS_KEYS.values(),
     }
 )
 #: The `common.yaml` settings a site config may replace: those read on every run. The others (`subject_id`,
@@ -91,7 +98,46 @@ def configured_columns(block) -> dict[str, list[str]]:
         "datetime_resolver": [
             resolver[k] for k in RESOLVER_COLUMN_KEYS if resolver.get(k)
         ],
+        **{key: list(block.get(key) or []) for key in DATETIME_COLS_KEYS.values()},
     }
+
+
+def datetime_cols(
+    table: str, block, cdm_columns: Iterable[str]
+) -> dict[str, list[str]]:
+    """The datetimes a table block's `start_datetime_cols` and `end_datetime_cols` replace: `{CDM column: the listed
+    columns}`, for the table's one `*_start_datetime` (`*_end_datetime`) CDM column among `cdm_columns`.
+
+    Raises:
+        ValueError: If a listed column's name does not end in `_datetime` (so the midnight rules, which judge every
+            `*_datetime` column, would not apply to it), or the table has no single CDM column of that side.
+
+    Examples:
+        >>> cdm = ["visit_start_date", "visit_start_datetime", "visit_end_date", "visit_end_datetime"]
+        >>> datetime_cols("visit_occurrence", {"start_datetime_cols": ["xtn_check_in_datetime"]}, cdm)
+        {'visit_start_datetime': ['xtn_check_in_datetime']}
+        >>> datetime_cols("specimen", {"end_datetime_cols": ["xtn_end_datetime"]}, ["specimen_datetime"])
+        Traceback (most recent call last):
+            ...
+        ValueError: `end_datetime_cols` of specimen: the table has no CDM column *_end_datetime to replace.
+    """
+    out = {}
+    for side, key in DATETIME_COLS_KEYS.items():
+        listed = [str(c) for c in block.get(key) or []]
+        if not listed:
+            continue
+        if bad := [c for c in listed if not c.endswith("_datetime")]:
+            raise ValueError(
+                f"`{key}` of {table}: {bad} must be named `*_datetime`, so that the midnight rules "
+                "(`midnight_is_unknown_time`) apply to them as to every datetime column."
+            )
+        targets = [c for c in cdm_columns if c.endswith(f"_{side}_datetime")]
+        if len(targets) != 1:
+            raise ValueError(
+                f"`{key}` of {table}: the table has no CDM column *_{side}_datetime to replace."
+            )
+        out[targets[0]] = listed
+    return out
 
 
 def normalize_omop_version(version: str | float) -> str:
