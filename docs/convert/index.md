@@ -70,6 +70,17 @@ meds-extract-run spec=OMOP output_dir=/tmp/meds_debug do_download=false input_di
 	'skip_stages=[sumeds_enrich]' "overrides=['++stage_cfg.limit_subjects=50','cleanup_intermediates=false']"
 ```
 
+`limit_subjects` converts a random sample of that many persons, with all their events, and drops every other
+person's events from every table. The sample is fixed by `limit_subjects_seed` (default `0`): the same input, number
+and seed give the same persons on every run and machine, so a fix can be checked on the same persons; another seed
+(`'++stage_cfg.limit_subjects_seed=1'`) gives another sample. With the same seed, the persons of a smaller sample are
+among those of a larger one. A person is in the sample when the hash of its `person_id` and the seed (splitmix64) is
+among the N lowest, whatever the order of the person table; with `join_on_visit`, among the persons with a visit.
+
+The first rows of an export are often not typical: an export sorted by when persons entered the source can start
+with persons who have only a few events. `'++stage_cfg.limit_subjects_seed=null'` keeps the first N rows of `person`
+in file order instead, as up to 0.7.1.
+
 Then read `/tmp/meds_debug/.logs/pipeline.log` for warnings such as `No files found for <table>` or
 `No function needed for <table>`, and check `metadata/dataset.json` (`tables_converted`,
 `tables_present_not_converted`, `missing_vocabulary_tables`).

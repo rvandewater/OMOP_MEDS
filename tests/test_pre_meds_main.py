@@ -379,6 +379,104 @@ def test_limit_subjects_restricts_every_table(raw: Path, tmp_path: Path):
             assert set(pl.read_parquet(out)["person_id"]) <= persons, table
 
 
+def _pre_meds_persons(root: Path) -> set[int]:
+    return set(pl.read_parquet(root / "pre_MEDS" / "person.parquet")["person_id"])
+
+
+def _shuffle_persons(raw: Path) -> list[int]:
+    """Rewrite `raw/person.csv` with its rows shuffled; return the person_ids in the new file order."""
+    persons = pl.read_csv(raw / "person.csv", infer_schema=False)
+    persons.sample(fraction=1, shuffle=True, seed=11).write_csv(raw / "person.csv")
+    return [int(i) for i in pl.read_csv(raw / "person.csv")["person_id"]]
+
+
+def test_limit_subjects_sample_is_seeded_and_independent_of_row_order(
+    raw: Path, tmp_path: Path, caplog
+):
+    with caplog.at_level(logging.INFO, logger="OMOP_MEDS.pre_meds"):
+        pre_meds_main(_cfg(raw, tmp_path / "first", limit_subjects=10))
+    pre_meds_main(_cfg(raw, tmp_path / "again", limit_subjects=10))
+    pre_meds_main(
+        _cfg(raw, tmp_path / "seed_1", limit_subjects=10, limit_subjects_seed=1)
+    )
+    pre_meds_main(_cfg(raw, tmp_path / "larger", limit_subjects=40))
+    _shuffle_persons(raw)
+    pre_meds_main(_cfg(raw, tmp_path / "shuffled", limit_subjects=10))
+
+    first = _pre_meds_persons(tmp_path / "first")
+    assert len(first) == 10
+    assert _pre_meds_persons(tmp_path / "again") == first
+    assert _pre_meds_persons(tmp_path / "shuffled") == first
+    assert _pre_meds_persons(tmp_path / "seed_1") != first
+    assert first < _pre_meds_persons(tmp_path / "larger")
+    assert "random sample of 10 persons, seeded by limit_subjects_seed=0" in caplog.text
+
+
+def test_limit_subjects_seed_null_keeps_the_first_persons_in_file_order(
+    raw: Path, tmp_path: Path, caplog
+):
+    order = _shuffle_persons(raw)
+
+    with caplog.at_level(logging.INFO, logger="OMOP_MEDS.pre_meds"):
+        pre_meds_main(_cfg(raw, tmp_path, limit_subjects=5, limit_subjects_seed=None))
+
+    assert _pre_meds_persons(tmp_path) == set(order[:5])
+    assert "first 5 persons of the person table (limit_subjects_seed=null)" in (
+        caplog.text
+    )
+
+
+def test_limit_subjects_zero_keeps_every_person_whatever_the_seed(
+    raw: Path, tmp_path: Path
+):
+    pre_meds_main(_cfg(raw, tmp_path, limit_subjects=0, limit_subjects_seed=3))
+
+    assert len(_pre_meds_persons(tmp_path)) == N_DEMO_PERSONS
+
+
+@pytest.mark.parametrize("overrides", [{}, BATCH_EVERY_SHARD], ids=["whole", "batched"])
+def test_limit_subjects_sample_keeps_all_events_of_its_persons_only(
+    raw: Path, tmp_path: Path, overrides: dict
+):
+    everyone_raw = stage_local_demo_omop(tmp_path / "raw_everyone")
+    pre_meds_main(_cfg(everyone_raw, tmp_path / "everyone"))
+    _shard_as_parquet(raw, "observation", n_shards=3)
+
+    pre_meds_main(
+        _cfg(
+            raw,
+            tmp_path / "sample",
+            limit_subjects=20,
+            limit_subjects_seed=4,
+            pre_meds_chunked_tables=["observation", "note"],
+            **overrides,
+        )
+    )
+
+    sample = _pre_meds_persons(tmp_path / "sample")
+    assert len(sample) == 20
+    # The observations are batched per shard, the notes go through the note time resolver.
+    for table in ("observation", "note", "visit_occurrence", "death"):
+        everyone_fp = tmp_path / "everyone" / "pre_MEDS" / f"{table}.parquet"
+        sample_out = tmp_path / "sample" / "pre_MEDS"
+        sample_fp = (
+            sample_out / table / "*.parquet"
+            if (sample_out / table).is_dir()
+            else sample_out / f"{table}.parquet"
+        )
+        everyone = pl.read_parquet(everyone_fp)
+        sampled = pl.read_parquet(sample_fp)
+        assert set(sampled["person_id"]) <= sample, table
+        assert sampled.height > 0 or table == "death", table
+        expected = everyone.filter(pl.col("person_id").is_in(list(sample)))
+        assert _sorted(sampled.select(expected.columns)).equals(_sorted(expected)), (
+            table
+        )
+    assert (tmp_path / "sample" / "pre_MEDS" / "observation").is_dir() == bool(
+        overrides
+    )
+
+
 def test_unhandled_table_stays_visible_in_logs(raw: Path, tmp_path: Path, caplog):
     pl.DataFrame({"domain_id": ["Visit"], "domain_name": ["Visit"]}).write_csv(
         raw / "domain.csv"

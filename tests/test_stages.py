@@ -271,6 +271,20 @@ def test_pre_stage_records_the_run_not_the_package_defaults(
     assert "cdm_source table has more than one row" in caplog.text
 
 
+@pytest.mark.parametrize("seed", [0, 7, None])
+def test_pre_stage_records_the_limit_subjects_seed(
+    tmp_path: Path, monkeypatch, seed: int | None
+):
+    settings = _settings(
+        tmp_path,
+        monkeypatch,
+        {},
+        stage_cfg={"limit_subjects": 25, "limit_subjects_seed": seed},
+    )
+
+    assert (settings["limit_subjects"], settings["limit_subjects_seed"]) == (25, seed)
+
+
 @pytest.mark.parametrize(
     "tables, expected",
     [

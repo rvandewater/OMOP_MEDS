@@ -30,7 +30,7 @@ beyond what the OMOP_MEDS version implies:
     and the site config's path (`pre_meds_*`): `omop_version` (resolved), `prefer_source`,
     `midnight_is_unknown_time`, `visit_specialty`, `provider_specialty`, `record_type`, `billing_leak_guard`,
     `source_value_fallback`, `source_value_min_count`, `source_value_vocabularies`, `join_on_visit`,
-    `limit_subjects`, `payer_plan_period`, `note_nlp` and `episode`, with `tables_to_ignore` as its difference from
+    `limit_subjects`, `limit_subjects_seed`, `payer_plan_period`, `note_nlp` and `episode`, with `tables_to_ignore` as its difference from
     the default (`tables_to_ignore_added`, `tables_to_ignore_removed`);
 - the input's tables by name: `tables_converted` (those with a pre-MEDS config that the spec reads),
     `tables_present_not_converted` (those the spec does not read), `missing_vocabulary_tables`
@@ -105,6 +105,7 @@ when the default list is used, no `cdm_metadata` without a `metadata` table). su
         "source_value_vocabularies": {},
         "join_on_visit": false,
         "limit_subjects": 0,
+        "limit_subjects_seed": 0,
         "payer_plan_period": false,
         "note_nlp": false,
         "episode": false,

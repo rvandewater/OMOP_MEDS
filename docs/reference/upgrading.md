@@ -4,6 +4,21 @@ What changes when you upgrade, release by release, and what to do about it. A da
 comparable to one built by another: rebuild both arms of a comparison with the same version
 (`metadata/dataset.json` records it, see [Provenance](../convert/provenance.md)).
 
+## Upgrading to the next release
+
+The release after 0.7.1 (its version is set when it is tagged) changes which persons a debug run converts.
+
+### Debug runs (`limit_subjects`)
+
+- **`limit_subjects` converts a seeded random sample of persons**, no longer the first N rows of the `person`
+    table in file order. The new option `limit_subjects_seed` (default `0`) fixes the sample: the same input, N and
+    seed give the same persons on every run, machine and Polars version, whatever the row order of `person`. The
+    first rows of an export are often unrepresentative (e.g. persons with only demographics and one observation),
+    so a debug run on them hid what the conversion does to typical persons. `dataset.json` records
+    `limit_subjects_seed` next to `limit_subjects`. Full conversions (`limit_subjects: 0`, the default) are
+    unchanged. To get the old subset, set `'++stage_cfg.limit_subjects_seed=null'`. See
+    [Debug on a few persons](../convert/index.md#debug-on-a-few-persons-first).
+
 ## Upgrading to 0.7.0
 
 0.7.0 changes codes, event times, values and the output's columns, so task definitions, predicates and models made
