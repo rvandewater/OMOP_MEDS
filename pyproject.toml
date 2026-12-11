@@ -39,7 +39,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pre-commit<4", "mdformat-admon"]
-tests = ["pytest", "pytest-cov", "hydra-joblib-launcher", "requests"]
+tests = ["pytest", "pytest-cov", "pytest-xdist", "hydra-joblib-launcher", "requests"]
 local_parallelism = ["hydra-joblib-launcher"]
 slurm_parallelism = ["hydra-submitit-launcher"]
 large_data = ["polars[rt64]>=2.1"]

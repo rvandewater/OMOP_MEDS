@@ -6,7 +6,8 @@ on:
   pull_request:
     branches: [main, "release/*", "dev"]
   # The PhysioNet end-to-end test (pytest marker `physionet`) is too slow and flaky from CI runners to gate
-  # pull requests, so it runs on pushes to main, nightly and on demand; pull requests rely on the Synthea job.
+  # pull requests, so its own job runs on pushes to main, nightly and on demand; pull requests rely on the
+  # Synthea job.
   schedule:
     - cron: "17 5 * * *"
   workflow_dispatch:
@@ -20,9 +21,7 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
       fail-fast: false
 
-    # Room for test_e2e's PhysioNet download (28-minute test timeout): `meds-extract-run spec=OMOP dataset_key=demo`
-    # fetches PhysioNet's ~11 MB project zip.
-    timeout-minutes: 35
+    timeout-minutes: 20
 
     steps:
       - name: Checkout
@@ -40,13 +39,14 @@ jobs:
       #----------------------------------------------
       #              run test suite
       #----------------------------------------------
+      # In parallel (pytest-xdist, one worker per core); `loadfile` keeps each module on one worker, so a module's
+      # shared ETL fixture runs once. Synthea and PhysioNet have their own jobs below.
       - name: Run tests
         run: |
-          pytest src/ tests/ -v --doctest-modules --cov=src --junitxml=junit.xml -s -m "$PYTEST_MARKERS"
+          pytest src/ tests/ -v --doctest-modules --cov=src --junitxml=junit.xml -n auto --dist loadfile \
+            -m "not physionet and not synthea"
         env:
           HYDRA_FULL_ERROR: 1
-          # Synthea has its own job below; PhysioNet is skipped on pull requests (see `on:` above).
-          PYTEST_MARKERS: ${{ github.event_name == 'pull_request' && 'not physionet and not synthea' || 'not synthea' }}
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
@@ -96,3 +96,31 @@ jobs:
           pytest tests/e2e_synthea_test.py -v -s -m synthea
         env:
           SYNTHEA_OMOP_CACHE_DIR: ${{ github.workspace }}/.synthea-cache
+
+  physionet_e2e:
+    # tests/e2e_demo_test.py::test_e2e downloads the MIMIC-IV OMOP demo from PhysioNet: not on pull requests.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+
+    # Room for the PhysioNet download (28-minute test timeout): `meds-extract-run spec=OMOP dataset_key=demo`
+    # fetches PhysioNet's ~11 MB project zip.
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install packages
+        run: |
+          pip install -e '.[tests]'
+
+      - name: Run PhysioNet end-to-end test
+        run: |
+          pytest tests/e2e_demo_test.py -v -s -m physionet
+        env:
+          HYDRA_FULL_ERROR: 1
