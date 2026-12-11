@@ -379,6 +379,53 @@ def test_small_counts_are_suppressed(tmp_path: Path):
     assert rep["profile"]["tables"]["measurement"]["events"] == "<11"
 
 
+def test_after_release_counts_events_after_the_export_date(tmp_path: Path):
+    """A date in dataset_version (the export date) is the cut-off before cdm_source's, often stale, release date;
+    events count from the day after it, per table and month."""
+
+    def hb(time):
+        return ev(2, time, "LOINC//718-7", "measurement", numeric_value=13.0)
+
+    events = [
+        *clean_events(),
+        hb(d(2021, 9, 1)),  # after source_release_date (2021-06-30), before the export
+        hb(d(2021, 12, 31, 23)),  # on the export date
+        *[hb(d(2022, 1, 2, h)) for h in range(12)],
+        hb(d(2022, 2, 1)),
+    ]
+    root = write_dataset(tmp_path, events)
+    fp = root / "metadata" / "dataset.json"
+
+    def after_release(dataset_version, exact=False):
+        fp.write_text(
+            json.dumps(
+                {**json.loads(fp.read_text()), "dataset_version": dataset_version}
+            )
+        )
+        rep = postcheck(root, exact=exact)
+        return next(c for c in rep["checks"] if c["id"] == "after_release")
+
+    check = after_release("2021-12-31")
+    assert (check["status"], check["release"], check["release_source"]) == (
+        "warn",
+        "2021-12-31",
+        "dataset_version",
+    )
+    assert check["other_release_dates"] == {"source_release_date": "2021-06-30"}
+    assert check["events_after_release_by_table"] == {"measurement": 13}
+    # A month with fewer than 11 events is not shown, unless exact.
+    assert check["events_after_release_by_month"] == {"2022-01": 12}
+    exact = after_release("2021-12-31", exact=True)
+    assert exact["events_after_release_by_month"] == {"2022-01": 12, "2022-02": 1}
+    # A dataset_version that is not a date: cdm_source's release date, compared by date, not year.
+    check = after_release("1.0", exact=True)
+    assert (check["release"], check["release_source"]) == (
+        "2021-06-30",
+        "source_release_date",
+    )
+    assert check["events_after_release_by_table"] == {"measurement": 15}
+
+
 def test_partials_merge_to_the_report_of_one_run(tmp_path: Path, capsys):
     root = write_dataset(tmp_path / "meds", clean_events())
     parts = []
