@@ -21,6 +21,9 @@ comparable to one built by another: rebuild both arms of a comparison with the s
 - **`limit_subjects` takes a seeded sample** ([#131](https://github.com/rvandewater/OMOP_MEDS/pull/131)):
     `limit_subjects` now converts a seeded random sample of persons (`limit_subjects_seed`, default `0`) instead of
     the first N rows of `person`; set `limit_subjects_seed: null` for the old behaviour.
+- **The post-check's `after_release` uses the export date**: the cut-off is `dataset_version` when it is a date
+    (`YYYY-MM-DD`), else `cdm_source`'s release date, and events are counted after that date, per table and month, not
+    after its year.
 
 ## Upgrading to 0.7.0
 

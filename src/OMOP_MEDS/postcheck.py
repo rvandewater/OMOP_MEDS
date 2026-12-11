@@ -10,7 +10,7 @@ It reads one shard at a time with lazy Polars queries, so memory follows the lar
 cluster, each array task checks some shards and writes its partial counts (`--part i/n --partial-out`), and
 `OMOP_MEDS-postcheck merge` combines them; the result is the same as one run over every shard.
 
-The report holds aggregates only: counts (1 to 10 shown as `"<11"`), shares, years, table, column and code names.
+The report holds aggregates only: counts (1 to 10 shown as `"<11"`), shares, years and months, table, column and code names.
 Never a subject ID, an exact time or a text value. Partial files hold counts too, and a checksum of the subject IDs
 per split instead of the IDs.
 """
@@ -20,11 +20,12 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import sys
 from collections import defaultdict
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -498,8 +499,48 @@ def era_counts(events: pl.LazyFrame) -> pl.DataFrame:
     )
 
 
-def check_shard(fp: Path, meds_dir: Path, splits: pl.LazyFrame | None) -> Partial:
-    """The partial counts of one shard. Every check is within a subject, and a subject is in one shard."""
+def read_dataset_json(meds_dir: Path) -> dict[str, Any]:
+    """`metadata/dataset.json`, or `{}` without one."""
+    fp = meds_dir / "metadata" / "dataset.json"
+    return json.loads(fp.read_text()) if fp.is_file() else {}
+
+
+def release_dates(dataset: Mapping[str, Any]) -> dict[str, date]:
+    """The data cut-offs `dataset.json` records, the one `after_release` uses first: `dataset_version` when it is
+    a date (`YYYY-MM-DD`, e.g. the export date a site names its build by), then the input's `cdm_source`
+    `source_release_date` and `cdm_release_date` (the `omop_meds` block). A value that is not a date is left out:
+    `cdm_source` is often not updated for a new export, so its dates can be years older than the data.
+
+    Examples:
+        >>> release_dates({"dataset_version": "2026-06-03", "omop_meds": {"source_release_date": "2023-06-08"}})
+        {'dataset_version': datetime.date(2026, 6, 3), 'source_release_date': datetime.date(2023, 6, 8)}
+        >>> release_dates({"dataset_version": "2023-06-08:0.8.0", "omop_meds": {"cdm_release_date": "2023-06-08"}})
+        {'cdm_release_date': datetime.date(2023, 6, 8)}
+    """
+    settings = dataset.get("omop_meds", {})
+    candidates = {
+        "dataset_version": dataset.get("dataset_version"),
+        "source_release_date": settings.get("source_release_date"),
+        "cdm_release_date": settings.get("cdm_release_date"),
+    }
+    out = {}
+    for source, value in candidates.items():
+        if value is None:
+            continue
+        text = str(value) if source == "dataset_version" else str(value)[:10]
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            try:
+                out[source] = date.fromisoformat(text)
+            except ValueError:
+                pass
+    return out
+
+
+def check_shard(
+    fp: Path, meds_dir: Path, splits: pl.LazyFrame | None, release: date | None = None
+) -> Partial:
+    """The partial counts of one shard. Every check is within a subject, and a subject is in one shard. With
+    `release`, the events after that date are counted per table and month (`after_release`)."""
     p = Partial()
     rel = fp.relative_to(meds_dir / "data")
     split = rel.parts[0] if len(rel.parts) > 1 else ""
@@ -562,6 +603,16 @@ def check_shard(fp: Path, meds_dir: Path, splits: pl.LazyFrame | None) -> Partia
             .agg(n=pl.len())
         ),
     )
+    if release is not None:
+        after = datetime(release.year, release.month, release.day) + timedelta(days=1)
+        p.add_rows(
+            "after_release",
+            _collect(
+                lf.filter(pl.col("time") >= after)
+                .group_by("table_name", month=pl.col("time").dt.strftime("%Y-%m"))
+                .agg(n=pl.len())
+            ),
+        )
     p.add_rows(
         "midnights",
         _collect(
@@ -683,10 +734,11 @@ def _read_splits(meds_dir: Path) -> pl.LazyFrame | None:
 def check_shards(meds_dir: Path, files: Sequence[Path]) -> Partial:
     """The merged partial counts of `files`."""
     splits = _read_splits(meds_dir)
+    release = next(iter(release_dates(read_dataset_json(meds_dir)).values()), None)
     total = Partial()
     for i, fp in enumerate(files, 1):
         logger.info(f"postcheck: shard {i}/{len(files)}: {fp.relative_to(meds_dir)}")
-        total.merge(check_shard(fp, meds_dir, splits))
+        total.merge(check_shard(fp, meds_dir, splits, release))
     return total
 
 
@@ -736,8 +788,7 @@ def report(
     """The checks (`pass`, `warn`, `fail`, `info`, `skipped`) and the profile, from the merged counts: shareable, or
     with `exact` everything (see `Disclosure`)."""
     c = p.counts
-    dataset_fp = meds_dir / "metadata" / "dataset.json"
-    dataset = json.loads(dataset_fp.read_text()) if dataset_fp.is_file() else {}
+    dataset = read_dataset_json(meds_dir)
     settings = dataset.get("omop_meds", {})
     codes_fp = meds_dir / "metadata" / "codes.parquet"
     meta = (
@@ -1081,22 +1132,36 @@ def report(
             },
         )
     )
-    release = settings.get("source_release_date") or settings.get("cdm_release_date")
-    late = {}
-    if release:
-        cut = datetime.fromisoformat(str(release)[:10]).year
-        for k, v in c["years"].items():
-            t, year = _unkey(k)
-            if year is not None and int(year) > cut:
-                late[t] = late.get(t, 0) + v
+    releases = release_dates(dataset)
+    release_source, release = next(iter(releases.items()), (None, None))
+    late: dict[str, int] = defaultdict(int)
+    late_months: dict[str, int] = defaultdict(int)
+    for k, v in c["after_release"].items():
+        t, month = _unkey(k)
+        late[t] += v
+        late_months[month] += v
     checks.append(
         _check(
             "after_release",
-            "No events after the source's release year",
+            "No events after the source's release date",
             "warn" if late else ("pass" if release else "skipped"),
-            "Events after the data cut-off are future-dated or shifted wrongly.",
-            release=release,
-            events_after_release_year={t: S(v) for t, v in late.items()},
+            "Events after the data cut-off are future-dated or shifted wrongly. The cut-off is dataset_version "
+            "when it is a date (YYYY-MM-DD, e.g. the export date), else cdm_source's source_release_date, else its "
+            "cdm_release_date (release_source says which); cdm_source is often not updated for a new export. "
+            "Counts are of events after the release date, per table and per month (months with fewer than "
+            f"{min_cell} events are not shown).",
+            release=None if release is None else release.isoformat(),
+            release_source=release_source,
+            other_release_dates={
+                s: r.isoformat() for s, r in releases.items() if r != release
+            },
+            events_after_release=S(sum(late.values())),
+            events_after_release_by_table={t: S(v) for t, v in sorted(late.items())},
+            events_after_release_by_month={
+                m: S(v)
+                for m, v in sorted(late_months.items())
+                if d.exact or v >= min_cell
+            },
         )
     )
 

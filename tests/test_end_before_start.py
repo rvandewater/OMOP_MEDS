@@ -388,3 +388,29 @@ def test_no_visit_ends_before_its_listed_start(tmp_path: Path):
         staged.select("start_event", "end_event").rows()
         == staged.select("start", "end").rows()
     )
+
+
+def test_with_limit_subjects_only_the_sampled_rows_are_counted(tmp_path: Path, caplog):
+    """The end-before-start warning counts the rows converted, the sampled persons', not the whole table."""
+    raw = stage_local_demo_omop(tmp_path / "raw")
+    fp = raw / "visit_occurrence.csv"
+    visits = pl.read_csv(fp, infer_schema=False)
+    # Every visit ends the day before it starts.
+    visits.with_columns(
+        visit_end_date=(
+            pl.col("visit_start_date").str.to_date() - timedelta(days=1)
+        ).cast(pl.Utf8),
+        visit_end_datetime=pl.lit(None, pl.Utf8),
+    ).write_csv(fp)
+
+    with caplog.at_level("WARNING"):
+        pre_meds_main(pre_meds_config(raw, tmp_path / "pre_MEDS", limit_subjects=3))
+
+    converted = pl.read_parquet(
+        tmp_path / "pre_MEDS" / "visit_occurrence.parquet"
+    ).height
+    assert 0 < converted < visits.height
+    assert (
+        f"visit_occurrence: {converted:,} rows end on a date before their start date"
+        in caplog.text
+    )

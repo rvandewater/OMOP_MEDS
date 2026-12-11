@@ -696,6 +696,12 @@ def main(cfg: DictConfig) -> None:
         def fn(
             df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
         ) -> pl.LazyFrame:
+            if limit > 0:
+                # Only the sampled persons' rows are converted (`join_concept` keeps them): count and correct
+                # those, not the whole table.
+                df = df.with_columns(pl.col(SUBJECT_ID).cast(pl.Int64)).join(
+                    person_df.select(SUBJECT_ID), on=SUBJECT_ID, how="semi"
+                )
             n_time, n_date = count_end_before_start(df, prefix)
             done_time, done_date = end_before_start_counts.get(table_name, (0, 0))
             end_before_start_counts[table_name] = (
