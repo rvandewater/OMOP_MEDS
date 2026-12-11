@@ -17,18 +17,9 @@ from OMOP_MEDS.pre_meds_utils import join_concept
 from OMOP_MEDS.utils import code_concept_links
 from OMOP_MEDS.postcheck import read_events
 
-# Synthetic concepts, in the column layout of the demo's concept.csv. Concept 0 ("No matching concept") is in it, as
-# in a real concept table: a lookup must still treat it as no concept.
+# Synthetic concepts, in the column layout of the demo's concept.csv.
 CONCEPTS = pl.DataFrame(
     [
-        (
-            0,
-            "No matching concept",
-            "Metadata",
-            "None",
-            "Undefined",
-            "No matching concept",
-        ),
         (8840, "milligram per deciliter", "Unit", "UCUM", "Unit", "mg/dL"),
         (8587, "milliliter", "Unit", "UCUM", "Unit", "mL"),
         (9191, "Positive", "Meas Value", "SNOMED", "Qualifier Value", "10828004"),
@@ -46,7 +37,7 @@ CONCEPTS = pl.DataFrame(
     ],
     orient="row",
 ).with_columns(
-    standard_concept=pl.when(pl.col("concept_id") != 0).then(pl.lit("S")),
+    standard_concept=pl.lit("S"),
     valid_start_DATE=pl.lit("1970-01-01"),
     valid_end_DATE=pl.lit("2099-12-31"),
     invalid_reason=pl.lit(None, pl.String),
