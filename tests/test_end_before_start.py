@@ -6,18 +6,26 @@ time is unknown: the end falls back to the end of its date (23:59:59). An end da
 no end on or after the start: the end is placed at the start.
 """
 
+import json
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import polars as pl
 import pytest
+import yaml
 from helpers import stage_local_demo_omop, stage_visit_details
 from omegaconf import OmegaConf
 from omop_schema.utils import get_schema_loader
 from omop_run import run_omop
 
+from OMOP_MEDS import EVENT_CFG
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS, load_pre_meds_tables
-from OMOP_MEDS.postcheck import interval_counts, read_events, visit_intervals
+from OMOP_MEDS.postcheck import (
+    interval_counts,
+    postcheck,
+    read_events,
+    visit_intervals,
+)
 from OMOP_MEDS.pre_meds import main as pre_meds_main
 from OMOP_MEDS.pre_meds_data_loader import load_raw_file
 from OMOP_MEDS.pre_meds_utils import (
@@ -257,6 +265,14 @@ LISTED_COLS = {
     "start_datetime_cols": ["xtn_check_in_datetime", "xtn_admission_datetime"],
     "end_datetime_cols": ["xtn_check_out_datetime"],
 }
+#: Where the start and end of each visit of LISTED come from (`visit_{start,end}_datetime_source`).
+LISTED_SOURCES = [
+    ("xtn_check_in_datetime", "xtn_check_out_datetime"),
+    ("xtn_admission_datetime", "date"),
+    ("visit_start_datetime", "visit_end_datetime"),
+    ("xtn_check_in_datetime", "end_of_date"),
+    ("xtn_check_in_datetime", "moved_to_start"),
+]
 
 
 def _stage_listed_times(raw: Path, parquet: bool = False) -> pl.DataFrame:
@@ -363,14 +379,39 @@ def test_listed_times_are_taken_before_the_end_before_start_correction(
     assert got.select("start_got", "end_got", "start_date").rows() == [
         (start, end, start.date()) for start, end in got.select("start", "end").rows()
     ]
+    sources = ["visit_start_datetime_source", "visit_end_datetime_source"]
+    assert (
+        expected.join(
+            visits.select(pl.col("visit_occurrence_id").cast(pl.Int64), *sources),
+            on="visit_occurrence_id",
+            maintain_order="left",
+        )
+        .select(sources)
+        .rows()
+        == LISTED_SOURCES
+    )
+    # Only a table with custom times gets the source columns.
+    assert not [
+        (fp.name, c)
+        for fp in (tmp_path / "pre_MEDS").glob("*.parquet")
+        if fp.name != "visit_occurrence.parquet"
+        for c in pl.read_parquet_schema(fp)
+        if c.endswith("_datetime_source")
+    ]
     observation = pl.read_parquet(tmp_path / "pre_MEDS" / "observation.parquet")
     moved = observation.filter(pl.col("value_as_string") == "billed")
     assert moved["observation_datetime"].to_list() == [first["end"]]
 
 
 def test_no_visit_ends_before_its_listed_start(tmp_path: Path):
-    """End to end, with the visits as Parquet: each starts at its listed time and none ends before its start."""
+    """End to end, with the visits as Parquet: each starts at its listed time and none ends before its start. A
+    site spec puts where each time came from in a `time_source` column, which the post-check reports."""
     expected = _stage_listed_times(tmp_path / "raw", parquet=True)
+    spec = yaml.safe_load(EVENT_CFG.read_text())
+    spec["etl"]["dataset_name"] = "SITE"
+    spec["visit_occurrence"]["visit"]["time_source"] = "$visit_start_datetime_source"
+    spec["visit_occurrence"]["visit_end"]["time_source"] = "$visit_end_datetime_source"
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(spec, sort_keys=False))
     run_omop(
         tmp_path / "out",
         tmp_path / "raw",
@@ -378,9 +419,32 @@ def test_no_visit_ends_before_its_listed_start(tmp_path: Path):
         "overrides=['++stage_cfg.midnight_is_unknown_time=true',"
         f"'++stage_cfg.pre_meds_config={tmp_path / 'site.yaml'}']",
         env={"OMOP_VERSION": "5.3"},
+        spec=str(tmp_path / "spec.yaml"),
     )
+    events = read_events(tmp_path / "out")
+    sides = (
+        events.join(expected.select("visit_occurrence_id"), on="visit_occurrence_id")
+        .filter(pl.col("table_name") == "visit_occurrence")
+        .group_by(
+            "visit_occurrence_id", side=pl.col("code").str.extract(r"//(start|end)$")
+        )
+        .agg(pl.col("time_source").first())
+        .pivot("side", index="visit_occurrence_id", values="time_source")
+    )
+    assert (
+        expected.select("visit_occurrence_id")
+        .join(sides, on="visit_occurrence_id", maintain_order="left")
+        .select("start", "end")
+        .rows()
+        == LISTED_SOURCES
+    )
+    dataset = json.loads((tmp_path / "out" / "metadata" / "dataset.json").read_text())
+    assert dataset["omop_meds"]["datetime_cols"] == {"visit_occurrence": LISTED_COLS}
+    check = {c["id"]: c for c in postcheck(tmp_path / "out", exact=True)["checks"]}
+    assert check["visit_time_sources"]["status"] == "info"
+    assert check["visit_time_sources"]["visit_occurrence//end"]["moved_to_start"] >= 1
 
-    intervals = visit_intervals(read_events(tmp_path / "out").lazy()).collect()
+    intervals = visit_intervals(events.lazy()).collect()
     assert interval_counts(intervals)["end_before_start"] == 0
     staged = expected.join(intervals, on="visit_occurrence_id", suffix="_event")
     assert staged.height == len(LISTED)

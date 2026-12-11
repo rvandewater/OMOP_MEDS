@@ -342,6 +342,31 @@ A change that is useful beyond your site belongs in the packaged configs: edit
 `pytest tests/test_omop_versions.py` (it checks every configured column against the CDM, and that tables the CDM left
 unchanged between versions are configured alike), and open a pull request.
 
+#### Where each visit time came from
+
+With either key set, the pre-MEDS visits also get `visit_start_datetime_source` and `visit_end_datetime_source`:
+the listed column that gave the time, the CDM column (`visit_start_datetime`), or `date` (no time), and for the end
+`end_of_date` or `moved_to_start` when the [end-before-start correction](../convert/times.md#ends-before-their-starts)
+changed it. The visit start event has the same code whichever column timed it, so put the source on the events of
+your spec, as an extra column like `visit_specialty`:
+
+```yaml title="my_spec.yaml" hl_lines="5 9"
+visit_occurrence:
+  visit:
+    # code, time, visit_occurrence_id, ... as shipped
+    visit_specialty: $visit_specialty
+    time_source: $visit_start_datetime_source
+  visit_end:
+    # code, time, visit_occurrence_id, ... as shipped
+    record_type: $record_type
+    time_source: $visit_end_datetime_source
+```
+
+The packaged spec does not read these columns, as they exist only with the keys. Every event then has a
+`time_source` column, empty but on the visit starts and ends; `dataset.json` records the lists you set
+(`datetime_cols`), and the [post-check](../convert/postcheck.md) reports the shares of visit starts and ends by
+source (`visit_time_sources`; it reads the column named `time_source`).
+
 ## A private, versioned site config
 
 A spec in a folder works, but a private Python package of your own makes it a versioned, installable artifact: it

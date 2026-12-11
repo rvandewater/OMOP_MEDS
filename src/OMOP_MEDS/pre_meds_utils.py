@@ -273,6 +273,67 @@ def take_datetime_cols(
     return df.with_columns(exprs)
 
 
+def datetime_sources(
+    df: pl.LazyFrame,
+    datetime_cols: Mapping[str, Iterable[str]],
+    prefix: str | None = None,
+) -> pl.LazyFrame:
+    """Add `<target>_source` for each CDM `*_datetime` of `datetime_cols`: where the time its event gets came from.
+
+    That is the listed column that gave it, the CDM column itself, or `date` (no time: the date fallback, a
+    midnight `null_unknown_midnight` nulled included); null without a date either. With the `prefix` of an
+    `END_BEFORE_START_TABLES` table, both `<prefix>_start_datetime_source` and `<prefix>_end_datetime_source` are
+    added, and the end's tells what `correct_end_before_start` will do: `end_of_date` for an end time before the
+    start (treated as unknown), `moved_to_start` for an end date before the start date. Run it after
+    `take_datetime_cols` and right before `correct_end_before_start`, so it describes the final times.
+
+    Examples:
+        >>> from datetime import date, datetime
+        >>> df = pl.LazyFrame({
+        ...     "visit_start_date": [date(2020, 1, 2)] * 4,
+        ...     "visit_start_datetime": [datetime(2020, 1, 2, 9), datetime(2020, 1, 2, 9), None, None],
+        ...     "visit_end_date": [date(2020, 1, 3), date(2020, 1, 2), date(2020, 1, 1), None],
+        ...     "visit_end_datetime": [None, datetime(2020, 1, 2, 8), None, None],
+        ...     "xtn_in_datetime": [datetime(2020, 1, 2, 9), None, None, None],
+        ... })
+        >>> out = datetime_sources(df, {"visit_start_datetime": ["xtn_in_datetime"]}, "visit").collect()
+        >>> out.select("visit_start_datetime_source", "visit_end_datetime_source").rows()
+        [('xtn_in_datetime', 'date'), ('visit_start_datetime', 'end_of_date'), ('date', 'moved_to_start'), ('date', None)]
+    """
+    schema = df.collect_schema()
+    targets = {t: list(c) for t, c in datetime_cols.items()}
+    if prefix is not None:
+        for side in ("start", "end"):
+            targets.setdefault(f"{prefix}_{side}_datetime", [])
+    exprs = []
+    for target, listed in targets.items():
+        date_col = target.removesuffix("_datetime") + "_date"
+        candidates = [c for c in listed if c in schema]
+        if target in schema:
+            candidates.append(target)
+        source = pl.lit(None, pl.String)
+        if date_col in schema:
+            source = pl.when(pl.col(date_col).is_not_null()).then(pl.lit("date"))
+        for c in reversed(candidates):
+            source = (
+                pl.when(cast_to_datetime(schema, c).is_not_null())
+                .then(pl.lit(c))
+                .otherwise(source)
+            )
+        if prefix is not None and target == f"{prefix}_end_datetime":
+            if _has_interval_columns(schema, prefix):
+                _, time_before, date_before = _end_before_start(schema, prefix)
+                source = (
+                    pl.when(date_before)
+                    .then(pl.lit("moved_to_start"))
+                    .when(time_before)
+                    .then(pl.lit("end_of_date"))
+                    .otherwise(source)
+                )
+        exprs.append(source.cast(pl.String).alias(f"{target}_source"))
+    return df.with_columns(exprs)
+
+
 #: Values known only when their row's interval ends, by table: (the prefix of the table's
 #: `<prefix>_{start,end}_{date,datetime}` columns, the value's column). `split_value_at_end` gives each table
 #: `<value>_at_start` and `<value>_at_end`, which its start and end events read.
