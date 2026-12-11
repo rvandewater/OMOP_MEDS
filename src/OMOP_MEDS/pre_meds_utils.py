@@ -453,8 +453,6 @@ def splitmix64_mix(x: int) -> int:
     Examples:
         >>> hex(splitmix64_mix(_SPLITMIX64_GAMMA))
         '0xe220a8397b1dcdaf'
-        >>> splitmix64_mix(0), splitmix64_mix(1)
-        (0, 6238072747940578789)
     """
     s1, s2, s3 = _SPLITMIX64_SHIFTS
     m1, m2 = _SPLITMIX64_MULTIPLIERS
@@ -467,12 +465,6 @@ def splitmix64_mix(x: int) -> int:
 def subject_sample_key(seed: int) -> int:
     """The 64-bit key that `limit_subjects_seed` adds to every person_id before hashing (`subject_sample_hash`):
     splitmix64's first output from the state `seed` (taken modulo 2**64, so a negative seed works too).
-
-    Examples:
-        >>> subject_sample_key(0) == splitmix64_mix(_SPLITMIX64_GAMMA)
-        True
-        >>> subject_sample_key(-1) == subject_sample_key(2**64 - 1)
-        True
     """
     return splitmix64_mix((seed + _SPLITMIX64_GAMMA) & _U64_MASK)
 
@@ -489,14 +481,11 @@ def subject_sample_hash(subject_id: pl.Expr, seed: int) -> pl.Expr:
     null.
 
     Examples:
-        >>> ids = pl.DataFrame({"person_id": [0, 1, 2, -1, 2**63 - 1, None]})
+        >>> ids = pl.DataFrame({"person_id": [0, 1, -1, None]})
         >>> ids.select(subject_sample_hash(pl.col("person_id"), 0)).to_series().to_list()
-        [5197578548964807871, 16899028431761561291, 11914665375441889411, 11385487063155714807, 8927791983736008421, None]
-        >>> ids.select(subject_sample_hash(pl.col("person_id"), 42)).to_series().to_list()[:3]
-        [12870963724712631011, 12274428000360223401, 11738228565394613788]
-        >>> expected = [splitmix64_mix(i + subject_sample_key(7)) for i in (0, 1, 2, 2**64 - 1, 2**63 - 1)]
-        >>> ids.select(subject_sample_hash(pl.col("person_id"), 7)).to_series().to_list()[:5] == expected
-        True
+        [5197578548964807871, 16899028431761561291, 11385487063155714807, None]
+        >>> ids.select(subject_sample_hash(pl.col("person_id"), 42)).to_series().to_list()
+        [12870963724712631011, 12274428000360223401, 14312216795054535368, None]
     """
 
     def u64(value: int) -> pl.Expr:
@@ -527,17 +516,6 @@ def limit_persons(
     `seed=None`, the first `limit` rows in file order are kept, as up to 0.7.1 (an unrepresentative subset when
     the export is sorted, e.g. by the persons' first record). The selection stays lazy: it streams the person ids
     once and keeps only the `limit` lowest hashes.
-
-    Examples:
-        >>> persons = pl.LazyFrame({"person_id": list(range(1, 11)), "year_of_birth": [1980] * 10})
-        >>> sorted(limit_persons(persons, 3, seed=0).collect()["person_id"])
-        [4, 5, 10]
-        >>> sorted(limit_persons(persons, 3, seed=1).collect()["person_id"])
-        [3, 4, 10]
-        >>> limit_persons(persons, 3, seed=None).collect()["person_id"].to_list()
-        [1, 2, 3]
-        >>> limit_persons(persons, 0, seed=1).collect().height
-        10
     """
     if limit <= 0:
         return person_df

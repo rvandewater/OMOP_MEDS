@@ -25,6 +25,7 @@ from OMOP_MEDS.pre_meds_utils import (
     get_patient_link,
     get_table_path,
     join_concept,
+    limit_persons,
     set_up_metadata,
 )
 from OMOP_MEDS.pre_meds import unprefixed_view
@@ -212,13 +213,30 @@ def test_patient_link_death_table_without_death_columns_yields_null_deaths():
 
 
 def test_patient_link_limit_and_missing_gender():
-    # By default the persons are a seeded sample (`limit_persons`); limit_seed=None keeps the first rows.
-    sample = _link(_persons(with_gender=False), None, limit=2)
-    first_rows = _link(_persons(with_gender=False), None, limit=2, limit_seed=None)
+    out = _link(_persons(with_gender=False), None, limit=2, limit_seed=None)
 
-    assert sample[SUBJECT_ID].to_list() == [2, 3]
-    assert first_rows[SUBJECT_ID].to_list() == [1, 2]
-    assert sample["gender"].null_count() == first_rows["gender"].null_count() == 2
+    assert out[SUBJECT_ID].to_list() == [1, 2]
+    assert out["gender"].null_count() == 2
+
+
+def test_limit_persons_is_a_seeded_sample_whatever_the_row_order():
+    # 1,000 persons with two rows each, shuffled: a person counts once and keeps both rows.
+    persons = pl.DataFrame({SUBJECT_ID: [*range(1, 1001)] * 2}).sample(
+        fraction=1, shuffle=True, seed=1
+    )
+
+    def sample(df: pl.DataFrame, limit: int, seed: int | None) -> pl.DataFrame:
+        return limit_persons(df.lazy(), limit, seed).collect()
+
+    chosen = set(sample(persons, 50, 0)[SUBJECT_ID])
+    assert len(chosen) == 50 and sample(persons, 50, 0).height == 100
+    assert set(sample(persons.reverse(), 50, 0)[SUBJECT_ID]) == chosen
+    assert set(sample(persons, 50, 1)[SUBJECT_ID]) != chosen
+    assert set(sample(persons, 10, 0)[SUBJECT_ID]) < chosen
+    assert chosen < set(sample(persons, 200, 0)[SUBJECT_ID])
+    # limit_subjects_seed=null: the first rows in file order; limit_subjects=0: everyone.
+    assert sample(persons, 5, None).equals(persons.head(5))
+    assert sample(persons, 0, 0).height == persons.height
 
 
 # --- join_concept -----------------------------------------------------------------------------------------

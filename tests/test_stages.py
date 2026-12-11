@@ -228,6 +228,7 @@ def test_pre_stage_records_the_run_not_the_package_defaults(
         tables,
         stage_cfg={
             "prefer_source": True,
+            "limit_subjects_seed": 7,
             "tables_to_ignore": [t for t in ignored if t != "cost"] + ["specimen"],
         },
         stages=["omop_pre_meds", {"split_and_shard_subjects": split_overrides}],
@@ -239,6 +240,7 @@ def test_pre_stage_records_the_run_not_the_package_defaults(
         "omop_version": "5.4",
         "prefer_source": True,
         "join_on_visit": False,
+        "limit_subjects_seed": 7,
         "tables_to_ignore_added": ["specimen"],
         "tables_to_ignore_removed": ["cost"],
         "tables_converted": ["death", "person"],
@@ -269,20 +271,6 @@ def test_pre_stage_records_the_run_not_the_package_defaults(
     assert not any(k.startswith("pre_meds_") for k in settings)
     assert str(tmp_path) not in json.dumps(settings)
     assert "cdm_source table has more than one row" in caplog.text
-
-
-@pytest.mark.parametrize("seed", [0, 7, None])
-def test_pre_stage_records_the_limit_subjects_seed(
-    tmp_path: Path, monkeypatch, seed: int | None
-):
-    settings = _settings(
-        tmp_path,
-        monkeypatch,
-        {},
-        stage_cfg={"limit_subjects": 25, "limit_subjects_seed": seed},
-    )
-
-    assert (settings["limit_subjects"], settings["limit_subjects_seed"]) == (25, seed)
 
 
 @pytest.mark.parametrize(
