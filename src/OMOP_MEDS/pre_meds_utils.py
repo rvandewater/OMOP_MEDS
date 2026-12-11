@@ -1196,18 +1196,20 @@ def provider_specialty_lookup(
     `specialty_source_value//<text>`, and otherwise has none. One row per `provider_id` (the lowest specialty
     concept of duplicated providers), so the join cannot multiply visits.
 
+    Concept 0 ("No matching concept") has a row in a real concept table, so it is nulled before the lookup.
+
     Examples:
         >>> provider = pl.LazyFrame({
         ...     "provider_id": [1, 2, 3, 4, 4],
-        ...     "specialty_concept_id": [38004456, 0, None, 38004456, 38004458],
-        ...     "specialty_source_value": ["IM", " Cardiology ", None, None, None],
+        ...     "specialty_concept_id": [38004456, 0, 0, 0, 38004458],
+        ...     "specialty_source_value": ["IM", " Cardiology ", None, "x", None],
         ... })
         >>> concept = pl.LazyFrame({
-        ...     "concept_id": [38004456, 38004458], "vocabulary_id": ["Medicare Specialty"] * 2,
-        ...     "concept_code": ["11", "13"],
+        ...     "concept_id": [0, 38004456, 38004458], "vocabulary_id": ["None"] + ["Medicare Specialty"] * 2,
+        ...     "concept_code": ["No matching concept", "11", "13"],
         ... })
         >>> provider_specialty_lookup(provider, concept).sort("provider_id").collect().rows()
-        [(1, 'Medicare Specialty//11', 38004456), (2, 'specialty_source_value//Cardiology', None), (3, None, None), (4, 'Medicare Specialty//11', 38004456)]
+        [(1, 'Medicare Specialty//11', 38004456), (2, 'specialty_source_value//Cardiology', None), (3, None, None), (4, 'Medicare Specialty//13', 38004458)]
     """
     concept = concept_df.select(
         pl.col("concept_id").cast(pl.Int64).alias("visit_specialty_concept_id"),
@@ -1221,6 +1223,7 @@ def provider_specialty_lookup(
             pl.col("provider_id").cast(pl.Int64),
             pl.col("specialty_concept_id")
             .cast(pl.Int64)
+            .replace(0, None)
             .alias("visit_specialty_concept_id"),
             source.alias("_source"),
         )

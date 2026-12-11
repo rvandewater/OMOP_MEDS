@@ -12,6 +12,9 @@ comparable to one built by another: rebuild both arms of a comparison with the s
     [#129](https://github.com/rvandewater/OMOP_MEDS/pull/129)): `billing_leak_guard` now also drops a billing row
     without a visit when a billing row of the same table with a visit has the same person, time and code; before, the
     copy stayed on its original date (see [Copies without a visit](../convert/record-type.md#copies-without-a-visit)).
+- **Visit specialty**: a provider whose `specialty_concept_id` is 0 now falls back to its `specialty_source_value`,
+    or gets no specialty, instead of the code `VISIT_SPECIALTY//None//No matching concept`
+    ([#130](https://github.com/rvandewater/OMOP_MEDS/pull/130)).
 
 ## Upgrading to 0.7.0
 
