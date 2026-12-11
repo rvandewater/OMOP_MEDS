@@ -482,6 +482,105 @@ def gender_code(
     )
 
 
+_U64_MASK = (1 << 64) - 1
+#: splitmix64's increment (the golden ratio as a 64-bit fraction) and its finalizer's constants.
+_SPLITMIX64_GAMMA = 0x9E3779B97F4A7C15
+_SPLITMIX64_MULTIPLIERS = (0xBF58476D1CE4E5B9, 0x94D049BB133111EB)
+_SPLITMIX64_SHIFTS = (30, 27, 31)
+
+
+def splitmix64_mix(x: int) -> int:
+    """splitmix64's finalizer on a 64-bit unsigned integer: a bijection on 64-bit values.
+
+    The reference for `subject_sample_hash`, in plain Python. With the state 0, splitmix64's first output is
+    `splitmix64_mix(0 + gamma)`, the published 0xE220A8397B1DCDAF.
+
+    Examples:
+        >>> hex(splitmix64_mix(_SPLITMIX64_GAMMA))
+        '0xe220a8397b1dcdaf'
+    """
+    s1, s2, s3 = _SPLITMIX64_SHIFTS
+    m1, m2 = _SPLITMIX64_MULTIPLIERS
+    x &= _U64_MASK
+    x = ((x ^ (x >> s1)) * m1) & _U64_MASK
+    x = ((x ^ (x >> s2)) * m2) & _U64_MASK
+    return x ^ (x >> s3)
+
+
+def subject_sample_key(seed: int) -> int:
+    """The 64-bit key that `limit_subjects_seed` adds to every person_id before hashing (`subject_sample_hash`):
+    splitmix64's first output from the state `seed` (taken modulo 2**64, so a negative seed works too).
+    """
+    return splitmix64_mix((seed + _SPLITMIX64_GAMMA) & _U64_MASK)
+
+
+def subject_sample_hash(subject_id: pl.Expr, seed: int) -> pl.Expr:
+    """A stable 64-bit hash of `(subject_id, seed)`: `splitmix64_mix(subject_id + subject_sample_key(seed))`, as a
+    `UInt64` expression.
+
+    `limit_subjects` keeps the persons with the lowest hash, a uniform random sample that `seed` determines. It is
+    built from wrapping `UInt64` multiplication, addition, xor and division by powers of two only, so it gives the
+    same value on every machine, thread count and Polars version (unlike `pl.Expr.hash`, which Polars may change
+    between versions). The id is cast to `Int64` and reinterpreted as `UInt64`, so negative and large ids are
+    hashed too; for a fixed seed the hash is a bijection on 64-bit ids, so distinct ids never tie. A null id gives
+    null.
+
+    Examples:
+        >>> ids = pl.DataFrame({"person_id": [0, 1, -1, None]})
+        >>> ids.select(subject_sample_hash(pl.col("person_id"), 0)).to_series().to_list()
+        [5197578548964807871, 16899028431761561291, 11385487063155714807, None]
+        >>> ids.select(subject_sample_hash(pl.col("person_id"), 42)).to_series().to_list()
+        [12870963724712631011, 12274428000360223401, 14312216795054535368, None]
+    """
+
+    def u64(value: int) -> pl.Expr:
+        return pl.lit(value, dtype=pl.UInt64)
+
+    def xorshift(x: pl.Expr, shift: int) -> pl.Expr:
+        # x >> shift, by floor division: unsigned, so it is the same.
+        return x ^ (x // u64(1 << shift))
+
+    s1, s2, s3 = _SPLITMIX64_SHIFTS
+    m1, m2 = _SPLITMIX64_MULTIPLIERS
+    x = subject_id.cast(pl.Int64).reinterpret(signed=False) + u64(
+        subject_sample_key(seed)
+    )
+    x = xorshift(x, s1) * u64(m1)
+    x = xorshift(x, s2) * u64(m2)
+    return xorshift(x, s3)
+
+
+def limit_persons(
+    person_df: pl.LazyFrame, limit: int, seed: int | None = 0
+) -> pl.LazyFrame:
+    """The rows of `limit` persons of `person_df` (`limit_subjects`); every row with `limit` 0 or less.
+
+    With an int `seed` (`limit_subjects_seed`), the persons are a uniform random sample: the `limit` distinct
+    non-null `person_id`s with the lowest `subject_sample_hash`. The same input, limit and seed give the same
+    persons, whatever the row order, and the persons of a smaller limit are among those of a larger one. With
+    `seed=None`, the first `limit` rows in file order are kept, as up to 0.7.1 (an unrepresentative subset when
+    the export is sorted, e.g. by the persons' first record). The selection stays lazy: it streams the person ids
+    once and keeps only the `limit` lowest hashes.
+    """
+    if limit <= 0:
+        return person_df
+    if seed is None:
+        return person_df.limit(limit)
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(
+            f"limit_subjects_seed must be an integer or null, not {seed!r} ({type(seed).__name__})."
+        )
+    sample = (
+        person_df.select(SUBJECT_ID)
+        .drop_nulls()
+        .unique()
+        .with_columns(_sample_hash=subject_sample_hash(pl.col(SUBJECT_ID), seed))
+        .bottom_k(limit, by="_sample_hash")
+        .select(SUBJECT_ID)
+    )
+    return person_df.join(sample, on=SUBJECT_ID, how="semi")
+
+
 def get_patient_link(
     person_df: pl.LazyFrame,
     death_df: pl.LazyFrame,
@@ -490,6 +589,7 @@ def get_patient_link(
     limit: int = 0,
     join_on_visit: bool = True,
     prefer_source: bool = False,
+    limit_seed: int | None = 0,
 ) -> pl.LazyFrame:
     """
     Process the persons table and death table to get an accurate birth and death datetime.
@@ -503,10 +603,12 @@ def get_patient_link(
         visit_df: A Polars LazyFrame containing visit data, or None when the input has no visit_occurrence table
             (only with `join_on_visit=False`).
         schema_loader: An instance of OMOPSchemaBase to load the schema.
-        limit: An optional limit on the number of rows to process.
+        limit: Keep only this many persons (`limit_subjects`; 0: all), chosen by `limit_persons`.
         join_on_visit: Whether to join the visit table with the person table or not.
         prefer_source: Build the gender from `gender_source_concept_id` first instead of the standard
             `gender_concept_id` (see `gender_code`).
+        limit_seed: With `limit`, the seed of the persons' random sample (`limit_subjects_seed`), or None for
+            the first `limit` rows in file order (see `limit_persons`).
 
     Returns:
         A Polars LazyFrame with the processed patient data, including date of birth, date of death and gender.
@@ -557,9 +659,15 @@ def get_patient_link(
         )
     gender = gender_code(person_schema, prefer_source=prefer_source)
     if limit > 0:
-        # Limit the number of persons
-        logger.info(f"Limiting the number of persons to {limit}")
-        person_df = person_df.limit(limit)
+        if limit_seed is None:
+            logger.info(
+                f"Limiting the number of persons to the first {limit} rows of person (limit_subjects_seed=null)."
+            )
+        else:
+            logger.info(
+                f"Limiting the number of persons to a random sample of {limit} (limit_subjects_seed={limit_seed})."
+            )
+        person_df = limit_persons(person_df, limit, limit_seed)
     date_parsing = pl.datetime(
         pl.col("year_of_birth").replace(0, 1800).fill_null(1900),
         pl.col("month_of_birth").replace(0, 1).fill_null(1),
@@ -1241,18 +1349,20 @@ def provider_specialty_lookup(
     `specialty_source_value//<text>`, and otherwise has none. One row per `provider_id` (the lowest specialty
     concept of duplicated providers), so the join cannot multiply visits.
 
+    Concept 0 ("No matching concept") has a row in a real concept table, so it is nulled before the lookup.
+
     Examples:
         >>> provider = pl.LazyFrame({
         ...     "provider_id": [1, 2, 3, 4, 4],
-        ...     "specialty_concept_id": [38004456, 0, None, 38004456, 38004458],
-        ...     "specialty_source_value": ["IM", " Cardiology ", None, None, None],
+        ...     "specialty_concept_id": [38004456, 0, 0, 0, 38004458],
+        ...     "specialty_source_value": ["IM", " Cardiology ", None, "x", None],
         ... })
         >>> concept = pl.LazyFrame({
-        ...     "concept_id": [38004456, 38004458], "vocabulary_id": ["Medicare Specialty"] * 2,
-        ...     "concept_code": ["11", "13"],
+        ...     "concept_id": [0, 38004456, 38004458], "vocabulary_id": ["None"] + ["Medicare Specialty"] * 2,
+        ...     "concept_code": ["No matching concept", "11", "13"],
         ... })
         >>> provider_specialty_lookup(provider, concept).sort("provider_id").collect().rows()
-        [(1, 'Medicare Specialty//11', 38004456), (2, 'specialty_source_value//Cardiology', None), (3, None, None), (4, 'Medicare Specialty//11', 38004456)]
+        [(1, 'Medicare Specialty//11', 38004456), (2, 'specialty_source_value//Cardiology', None), (3, None, None), (4, 'Medicare Specialty//13', 38004458)]
     """
     concept = concept_df.select(
         pl.col("concept_id").cast(pl.Int64).alias("visit_specialty_concept_id"),
@@ -1266,6 +1376,7 @@ def provider_specialty_lookup(
             pl.col("provider_id").cast(pl.Int64),
             pl.col("specialty_concept_id")
             .cast(pl.Int64)
+            .replace(0, None)
             .alias("visit_specialty_concept_id"),
             source.alias("_source"),
         )
@@ -1456,6 +1567,232 @@ def move_to_visit_end(
         .with_columns(times)
         .drop("_visit_end")
     )
+
+
+#: The date column of each table's first event (`<x>_datetime`, else the end of `<x>_date`, as the spec times it).
+#: A note's event is timed by `preferred_time` instead.
+EVENT_START_DATE_COLUMNS = (
+    "condition_start_date",
+    "procedure_date",
+    "drug_exposure_start_date",
+    "device_exposure_start_date",
+    "measurement_date",
+    "observation_date",
+    "specimen_date",
+)
+
+#: What makes a row known only at its visit's end a copy of another (`billing_copies`): the same person, the same
+#: time of its first event (`event_start_time`) and the same code (the two parts of the MEDS code).
+BILLING_COPY_KEY = [
+    SUBJECT_ID,
+    "_copy_time",
+    "preferred_vocabulary_name",
+    "preferred_concept_name",
+]
+
+
+def event_start_time(schema: Any) -> pl.Expr | None:
+    """The time of a pre-MEDS row's first event, as the spec times it, as `_copy_time`: a note's `preferred_time`,
+    else the `<x>_datetime` of the table's start date (`EVENT_START_DATE_COLUMNS`), else the end of that date.
+    None if the table has neither.
+
+    Examples:
+        >>> from datetime import date, datetime
+        >>> df = pl.DataFrame({"condition_start_date": [date(2020, 1, 1)] * 2,
+        ...                    "condition_start_datetime": [datetime(2020, 1, 1, 9), None]})
+        >>> df.select(event_start_time(df.schema))["_copy_time"].to_list()
+        [datetime.datetime(2020, 1, 1, 9, 0), datetime.datetime(2020, 1, 1, 23, 59, 59)]
+        >>> event_start_time({"visit_end_date": pl.Date}) is None
+        True
+    """
+    if "preferred_time" in schema:
+        time = pl.col("preferred_time")
+    else:
+        date_col = next((c for c in EVENT_START_DATE_COLUMNS if c in schema), None)
+        if date_col is None:
+            return None
+        datetime_col = f"{date_col}time"
+        time = build_preferred_event_datetime(
+            schema, datetime_col if datetime_col in schema else None, date_col
+        )
+    return time.cast(pl.Datetime("us")).alias("_copy_time")
+
+
+def _copy_key_columns(
+    df: pl.LazyFrame, rules: Mapping[str, Iterable[int]], with_visit: bool
+) -> pl.LazyFrame | None:
+    """The `BILLING_COPY_KEY` of the rows of `df` known only at their visit's end, with a visit or without one.
+    None if the table has no rule column, no `visit_occurrence_id`, no event start time or no code."""
+    schema = df.collect_schema()
+    known = known_at_visit_end(schema, rules)
+    time = event_start_time(schema)
+    if (
+        known is None
+        or time is None
+        or ADMISSION_ID not in schema
+        or not {"preferred_vocabulary_name", "preferred_concept_name"} <= set(schema)
+    ):
+        return None
+    visit = pl.col(ADMISSION_ID).cast(pl.Int64, strict=False).is_not_null()
+    return (
+        df.filter(known & (visit if with_visit else ~visit))
+        .select(
+            pl.col(SUBJECT_ID),
+            time,
+            pl.col("preferred_vocabulary_name").cast(pl.String),
+            pl.col("preferred_concept_name").cast(pl.String),
+        )
+        .drop_nulls([SUBJECT_ID, "_copy_time"])
+    )
+
+
+def billing_copy_keys(
+    df: pl.LazyFrame, rules: Mapping[str, Iterable[int]]
+) -> pl.LazyFrame | None:
+    """The `BILLING_COPY_KEY` of each row of `df` known only at its visit's end (`known_at_visit_end`) that has a
+    `visit_occurrence_id`, taken before `move_to_visit_end` moves it. None if the table cannot have such rows (no
+    rule column, no `visit_occurrence_id`, no event start time or no code).
+
+    Examples:
+        >>> from datetime import date
+        >>> df = pl.LazyFrame({"person_id": [1, 1, 1], "visit_occurrence_id": [7, None, 7],
+        ...                    "condition_type_concept_id": [32821, 32821, 32817],
+        ...                    "condition_start_date": [date(2020, 1, 1)] * 3,
+        ...                    "preferred_vocabulary_name": ["ICD10CM"] * 3, "preferred_concept_name": ["I10"] * 3})
+        >>> billing_copy_keys(df, {"type_concept_id": [32821]}).collect().rows()
+        [(1, datetime.datetime(2020, 1, 1, 23, 59, 59), 'ICD10CM', 'I10')]
+    """
+    return _copy_key_columns(df, rules, with_visit=True)
+
+
+def billing_copies(
+    linked_keys: pl.LazyFrame, df: pl.LazyFrame, rules: Mapping[str, Iterable[int]]
+) -> pl.LazyFrame:
+    """The distinct copy keys (`BILLING_COPY_KEY`) shared by a row known only at its visit's end with a visit
+    (`linked_keys`, from `billing_copy_keys`) and such a row of `df` without one: the rows `drop_billing_copies`
+    drops. `df` is the table as written: a row without a visit is never moved, so it keeps the time of its key.
+
+    FEMR up to June 2024 (the versions behind EHRSHOT and INSPECT) drops these copies in `move_billing_codes`; left,
+    a copy stays on the date its visit-linked original is moved away from, before the visit ends.
+
+    Examples:
+        >>> from datetime import date, datetime
+        >>> linked = pl.LazyFrame({"person_id": [1, 2], "_copy_time": [datetime(2020, 1, 1, 23, 59, 59)] * 2,
+        ...                        "preferred_vocabulary_name": ["ICD10CM"] * 2, "preferred_concept_name": ["I10"] * 2})
+        >>> df = pl.LazyFrame({"person_id": [1, 1, 2], "visit_occurrence_id": [None, None, 7],
+        ...                    "condition_type_concept_id": [32821, 32821, 32821],
+        ...                    "condition_start_date": [date(2020, 1, 1), date(2020, 1, 2), date(2020, 1, 1)],
+        ...                    "preferred_vocabulary_name": ["ICD10CM"] * 3, "preferred_concept_name": ["I10"] * 3})
+        >>> billing_copies(linked, df, {"type_concept_id": [32821]}).collect().rows()
+        [(1, datetime.datetime(2020, 1, 1, 23, 59, 59), 'ICD10CM', 'I10')]
+    """
+    visitless = _copy_key_columns(df, rules, with_visit=False)
+    if visitless is None:
+        return linked_keys.clear()
+    # Rows without a visit are usually the fewer: the join holds their distinct keys, and streams the others.
+    return linked_keys.join(
+        visitless.unique(),
+        on=BILLING_COPY_KEY,
+        how="semi",
+        nulls_equal=True,
+        build_side="prefer_right",
+    ).unique()
+
+
+def drop_billing_copies(
+    df: pl.LazyFrame, copies: pl.LazyFrame, rules: Mapping[str, Iterable[int]]
+) -> pl.LazyFrame:
+    """Drops each row of `df` known only at its visit's end that has no `visit_occurrence_id` and whose copy key
+    is one of `copies` (`billing_copies`): it copies a row with a visit, which `move_to_visit_end` moves to the
+    visit's end. Rows with a visit, other rows without one and the rows of other record types are kept.
+
+    Examples:
+        >>> from datetime import date, datetime
+        >>> copies = pl.LazyFrame({"person_id": [1], "_copy_time": [datetime(2020, 1, 1, 23, 59, 59)],
+        ...                        "preferred_vocabulary_name": ["ICD10CM"], "preferred_concept_name": ["I10"]})
+        >>> df = pl.LazyFrame({"i": [1, 2, 3, 4], "person_id": [1] * 4, "visit_occurrence_id": [None, 7, None, None],
+        ...                    "condition_type_concept_id": [32821, 32821, 32817, 32821],
+        ...                    "condition_start_date": [date(2020, 1, 1)] * 3 + [date(2020, 1, 2)],
+        ...                    "preferred_vocabulary_name": ["ICD10CM"] * 4, "preferred_concept_name": ["I10"] * 4})
+        >>> drop_billing_copies(df, copies, {"type_concept_id": [32821]}).sort("i").collect()["i"].to_list()
+        [2, 3, 4]
+    """
+    schema = df.collect_schema()
+    known = known_at_visit_end(schema, rules)
+    time = event_start_time(schema)
+    if known is None or time is None or ADMISSION_ID not in schema:
+        return df
+    visitless = known & pl.col(ADMISSION_ID).cast(pl.Int64, strict=False).is_null()
+    copies = copies.select(
+        pl.col(SUBJECT_ID).cast(schema[SUBJECT_ID]),
+        "_copy_time",
+        *(
+            pl.col(c).cast(schema[c])
+            for c in ("preferred_vocabulary_name", "preferred_concept_name")
+        ),
+        pl.lit(True).alias("_copy"),
+    )
+    # `copies` is distinct, so the left join neither repeats nor reorders a row.
+    return (
+        df.with_columns(time)
+        .join(
+            copies,
+            on=BILLING_COPY_KEY,
+            how="left",
+            nulls_equal=True,
+            build_side="prefer_right",
+        )
+        .filter(~(visitless & pl.col("_copy").fill_null(False)))
+        .drop("_copy_time", "_copy")
+    )
+
+
+def drop_billing_copies_from_files(
+    parts: list[Path],
+    linked_keys: list[Path],
+    rules: Mapping[str, Iterable[int]],
+    work_dir: Path,
+    row_group_size: int | None = None,
+) -> int:
+    """`drop_billing_copies` on a written pre-MEDS table, its `parts` (one file, or the parts of a batched
+    table), with the keys `billing_copy_keys` wrote while they were written (`linked_keys`, any batch): a copy and
+    its original may be in different batches. Rewrites only the parts with a copy, and returns the number of rows
+    dropped. Streaming throughout: the copy keys of the table's rows known only at their visit's end are written
+    to `work_dir`, never collected."""
+    if not parts or not linked_keys:
+        return 0
+    visitless = [
+        (fp, keys)
+        for fp in parts
+        if (keys := _copy_key_columns(pl.scan_parquet(fp), rules, False)) is not None
+    ]
+    if not visitless:
+        return 0
+    copies_fp = work_dir / "billing_copies.parquet"
+    billing_copies(
+        pl.concat([pl.scan_parquet(fp) for fp in linked_keys], how="vertical_relaxed"),
+        pl.concat([pl.scan_parquet(fp) for fp in parts], how="diagonal_relaxed"),
+        rules,
+    ).sink_parquet(copies_fp)
+    if not pq.ParquetFile(copies_fp).metadata.num_rows:
+        return 0
+    copies = pl.scan_parquet(copies_fp)
+    dropped = 0
+    for fp, keys in visitless:
+        n = (
+            keys.join(copies, on=BILLING_COPY_KEY, how="semi", nulls_equal=True)
+            .select(pl.len())
+            .collect(engine="streaming")
+            .item()
+        )
+        if n:
+            sink_parquet_atomic(
+                drop_billing_copies(pl.scan_parquet(fp), copies, rules),
+                fp,
+                row_group_size=row_group_size,
+            )
+            dropped += n
+    return dropped
 
 
 #: The columns of its parent note's pre-MEDS row that `note_nlp_with_parent_note` gives each `note_nlp` row.
@@ -1752,6 +2089,7 @@ def set_up_metadata(
     selector: SelectorType = cs.all(),
     null_midnights: Callable[[pl.LazyFrame], pl.LazyFrame] | None = None,
     prefer_source: bool = False,
+    limit_seed: int | None = 0,
 ) -> tuple[pl.LazyFrame, pl.LazyFrame]:
     person_out_fp = MEDS_input_dir / "person_birth_death.parquet"
     concept_out_fp = MEDS_input_dir / "concept.parquet"
@@ -1829,6 +2167,7 @@ def set_up_metadata(
             limit=limit,
             join_on_visit=join_on_visit,
             prefer_source=prefer_source,
+            limit_seed=limit_seed,
         )
         sink_parquet_atomic(patient_df, person_out_fp)
 

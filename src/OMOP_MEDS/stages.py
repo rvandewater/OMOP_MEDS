@@ -120,8 +120,11 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     "source_value_vocabularies": {},
     # Keep only persons with at least one visit.
     "join_on_visit": False,
-    # Convert only the first N persons (0: all), for debugging.
+    # Convert only N persons (0: all), for debugging: a uniform random sample that `limit_subjects_seed` determines
+    # (the same input, N and seed give the same persons; see `OMOP_MEDS.pre_meds_utils.limit_persons`).
     "limit_subjects": 0,
+    # The seed of the `limit_subjects` sample; null keeps the first N rows of `person` in file order instead.
+    "limit_subjects_seed": 0,
     # A site's pre-MEDS config (a YAML path), layered over the packaged one: each table block it has replaces
     # the packaged block, as do the shared settings it has (see `OMOP_MEDS.omop_versions.load_pre_meds_config`).
     "pre_meds_config": None,

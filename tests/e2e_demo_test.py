@@ -142,6 +142,7 @@ def test_local_e2e_demo_resources(local_demo_cohort: Path):
     assert settings["omop_version"] == "5.3"
     assert settings["prefer_source"] is False
     assert settings["join_on_visit"] is False
+    assert (settings["limit_subjects"], settings["limit_subjects_seed"]) == (0, 0)
     assert settings["athena_fallback"] is False
     assert settings["meds_transforms_version"]
     assert not any(k.startswith("pre_meds_") for k in settings)
