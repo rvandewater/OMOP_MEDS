@@ -26,6 +26,7 @@ __all__ = [
     "EXTENSION_COLUMNS",
     "configured_columns",
     "datetime_cols",
+    "milestone_datetime_cols",
     "get_schema_loader",
     "load_pre_meds_config",
     "load_pre_meds_tables",
@@ -36,6 +37,9 @@ __all__ = [
 SUPPORTED_OMOP_VERSIONS = SUPPORTED_VERSIONS
 #: The table block keys that list the columns a table's start and end datetimes are taken from, by side.
 DATETIME_COLS_KEYS = {"start": "start_datetime_cols", "end": "end_datetime_cols"}
+#: The table block key that lists `*_datetime` columns a site spec times events of their own by, cleaned so that none
+#: precedes the row's start (`milestone_datetime_cols`).
+MILESTONE_DATETIME_COLS_KEY = "milestone_datetime_cols"
 TABLE_BLOCK_KEYS = frozenset(
     {
         "reference_cols",
@@ -50,6 +54,7 @@ TABLE_BLOCK_KEYS = frozenset(
         # Ordered `*_datetime` columns (e.g. site extensions) the table's start (end) time is taken from before the
         # CDM column (`datetime_cols`).
         *DATETIME_COLS_KEYS.values(),
+        MILESTONE_DATETIME_COLS_KEY,
     }
 )
 #: The `common.yaml` settings a site config may replace: those read on every run. The others (`subject_id`,
@@ -98,7 +103,10 @@ def configured_columns(block) -> dict[str, list[str]]:
         "datetime_resolver": [
             resolver[k] for k in RESOLVER_COLUMN_KEYS if resolver.get(k)
         ],
-        **{key: list(block.get(key) or []) for key in DATETIME_COLS_KEYS.values()},
+        **{
+            key: list(block.get(key) or [])
+            for key in (*DATETIME_COLS_KEYS.values(), MILESTONE_DATETIME_COLS_KEY)
+        },
     }
 
 
@@ -123,21 +131,52 @@ def datetime_cols(
     """
     out = {}
     for side, key in DATETIME_COLS_KEYS.items():
-        listed = [str(c) for c in block.get(key) or []]
-        if not listed:
-            continue
-        if bad := [c for c in listed if not c.endswith("_datetime")]:
-            raise ValueError(
-                f"`{key}` of {table}: {bad} must be named `*_datetime`, so that the midnight rules "
-                "(`midnight_is_unknown_time`) apply to them as to every datetime column."
-            )
-        targets = [c for c in cdm_columns if c.endswith(f"_{side}_datetime")]
-        if len(targets) != 1:
-            raise ValueError(
-                f"`{key}` of {table}: the table has no CDM column *_{side}_datetime to replace."
-            )
-        out[targets[0]] = listed
+        if listed := _listed_datetime_cols(table, block, key):
+            out[_cdm_datetime(table, key, side, cdm_columns, "replace")] = listed
     return out
+
+
+def milestone_datetime_cols(
+    table: str, block, cdm_columns: Iterable[str]
+) -> tuple[str, list[str]] | None:
+    """The table's one `*_start_datetime` CDM column among `cdm_columns` and the columns of its block's
+    `milestone_datetime_cols`, which `OMOP_MEDS.pre_meds_utils.null_milestones_before_start` keeps from preceding
+    it; None if the block lists none.
+
+    Raises:
+        ValueError: As `datetime_cols`: a listed column not named `*_datetime`, or a table without a single CDM
+            start datetime to compare with.
+
+    Examples:
+        >>> cdm = ["visit_start_date", "visit_start_datetime", "visit_end_date", "visit_end_datetime"]
+        >>> milestone_datetime_cols("visit_occurrence", {"milestone_datetime_cols": ["xtn_roomed_datetime"]}, cdm)
+        ('visit_start_datetime', ['xtn_roomed_datetime'])
+    """
+    key = MILESTONE_DATETIME_COLS_KEY
+    if listed := _listed_datetime_cols(table, block, key):
+        return _cdm_datetime(table, key, "start", cdm_columns, "compare with"), listed
+    return None
+
+
+def _listed_datetime_cols(table: str, block, key: str) -> list[str]:
+    listed = [str(c) for c in block.get(key) or []]
+    if bad := [c for c in listed if not c.endswith("_datetime")]:
+        raise ValueError(
+            f"`{key}` of {table}: {bad} must be named `*_datetime`, so that the midnight rules "
+            "(`midnight_is_unknown_time`) apply to them as to every datetime column."
+        )
+    return listed
+
+
+def _cdm_datetime(
+    table: str, key: str, side: str, cdm_columns: Iterable[str], what: str
+) -> str:
+    targets = [c for c in cdm_columns if c.endswith(f"_{side}_datetime")]
+    if len(targets) != 1:
+        raise ValueError(
+            f"`{key}` of {table}: the table has no CDM column *_{side}_datetime to {what}."
+        )
+    return targets[0]
 
 
 def normalize_omop_version(version: str | float) -> str:

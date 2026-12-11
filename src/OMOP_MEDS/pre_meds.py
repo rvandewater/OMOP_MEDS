@@ -29,8 +29,10 @@ from .omop_versions import (
     EXTENSION_COLUMNS,
     SUPPORTED_OMOP_VERSIONS,
     DATETIME_COLS_KEYS,
+    MILESTONE_DATETIME_COLS_KEY,
     configured_columns,
     datetime_cols,
+    milestone_datetime_cols,
     get_schema_loader,
     load_pre_meds_config,
     load_pre_meds_tables,
@@ -49,6 +51,8 @@ from .pre_meds_utils import (
     END_BEFORE_START_TABLES,
     correct_end_before_start,
     count_end_before_start,
+    count_milestones_before_start,
+    null_milestones_before_start,
     take_datetime_cols,
     provider_specialty_lookup,
     SPECIALTY_COLUMNS,
@@ -603,6 +607,8 @@ def main(cfg: DictConfig) -> None:
 
     # Per table, the CDM datetimes its block's `start_datetime_cols` and `end_datetime_cols` replace, and by what.
     table_datetime_cols: dict[str, dict[str, list[str]]] = {}
+    # Per table, its CDM start datetime and its block's `milestone_datetime_cols`, which must not precede the start.
+    table_milestones: dict[str, tuple[str, list[str]]] = {}
 
     def add_preprocessor(
         table_name,
@@ -620,8 +626,18 @@ def main(cfg: DictConfig) -> None:
             preprocessor_cfg,
             [renames.get(c, c) for c in cdm_schema],
         )
-        for key in DATETIME_COLS_KEYS.values():
+        milestones = milestone_datetime_cols(
+            table_name, preprocessor_cfg, [renames.get(c, c) for c in cdm_schema]
+        )
+        for key in (*DATETIME_COLS_KEYS.values(), MILESTONE_DATETIME_COLS_KEY):
             preprocessor_cfg.pop(key, None)
+        if milestones:
+            table_milestones[table_name] = milestones
+            # Listing a milestone is enough: the site spec reads it, so it is kept.
+            output_data_cols = list(preprocessor_cfg.get("output_data_cols") or [])
+            preprocessor_cfg["output_data_cols"] = output_data_cols + [
+                c for c in milestones[1] if c not in output_data_cols
+            ]
         functions[table_name] = join_concept(
             table_name=table_name,
             **preprocessor_cfg,
@@ -630,6 +646,11 @@ def main(cfg: DictConfig) -> None:
             source_values_fp=source_values_fp(table_name),
             source_value_lookup_fp=lookup_fp(table_name),
         )
+        if milestones:
+            # Inside the start columns and the end-before-start correction, so that it compares with the final start.
+            functions[table_name] = wrap_with_null_milestones_before_start(
+                functions[table_name], table_name
+            )
         if table_name in END_BEFORE_START_TABLES:
             # Inside the midnight nulling below, so that it compares with the start as its event is timed.
             functions[table_name] = wrap_with_correct_end_before_start(
@@ -718,6 +739,39 @@ def main(cfg: DictConfig) -> None:
                 f"{table_name}: {n_date:,} rows end on a date before their start date; their end is placed at "
                 f"their start."
             )
+
+    # Per table and listed milestone, the rows whose milestone preceded their start.
+    milestones_before_start_counts: dict[str, dict[str, int]] = {}
+
+    def wrap_with_null_milestones_before_start(base_fn, table_name: str):
+        start, milestones = table_milestones[table_name]
+        start_of_day = table_name in VISIT_TABLES
+
+        def fn(
+            df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
+        ) -> pl.LazyFrame:
+            counts = milestones_before_start_counts.setdefault(table_name, {})
+            for c, n in count_milestones_before_start(
+                df, start, milestones, start_of_day
+            ).items():
+                counts[c] = counts.get(c, 0) + n
+            return base_fn(
+                null_milestones_before_start(df, start, milestones, start_of_day),
+                concept_df,
+                person_df,
+            )
+
+        return fn
+
+    def log_milestones_before_start(table_name: str) -> None:
+        for c, n in milestones_before_start_counts.pop(table_name, {}).items():
+            if n:
+                logger.warning(
+                    f"{table_name}: {n:,} rows have a {c} before their start; it is treated as unknown (nulled), so "
+                    "it gives no event."
+                )
+            else:
+                logger.info(f"{table_name}: no row has a {c} before its start.")
 
     def wrap_with_datetime_resolver(
         base_fn,
@@ -1314,6 +1368,7 @@ def main(cfg: DictConfig) -> None:
                 f"{str(out_fp.resolve())} in {datetime.now() - st}"
             )
         log_end_before_start(tbl_prefix)
+        log_milestones_before_start(tbl_prefix)
 
     required = cfg.get("required_tables") or []
     for table in required:
