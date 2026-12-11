@@ -97,17 +97,18 @@ See the [MEDS-Extract documentation](https://meds-extract.readthedocs.io/en/late
 `configs/pre_MEDS/omop_<version>.yaml` has one block per OMOP table, with these keys
 (`OMOP_MEDS.omop_versions.TABLE_BLOCK_KEYS`; any other key fails loudly):
 
-| Key                   | Meaning                                                                                                                                                                                                                                                              |
-| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `reference_cols`      | concept ID columns joined to the `concept` table to build the event code. List the mapped `*_concept_id` before its `*_source_concept_id`: the first is preferred, unless `prefer_source`                                                                            |
-| `output_data_cols`    | columns kept in the pre-MEDS output. A listed CDM column missing from the input is added as nulls, any other is left out, with a warning (below), so use the CDM field names                                                                                         |
-| `concept_cols`        | columns kept from the concept join                                                                                                                                                                                                                                   |
-| `concept_lookup_cols` | `<x>_concept_id: concept_code \| concept_name \| code`; adds that field of the concept as `<x>_concept_code` or `<x>_concept_name` (null for concept 0 or a concept missing from the vocabulary), or with `code` the concept as a code, `<x>_code` (below)           |
-| `source_value_cols`   | the `<x>_source_value` column that codes a row with no concept at all when [`source_value_fallback`](#omop_pre_meds) is on, as `OMOP_<table>_SOURCE//<text>` (see [Source values](codes.md#source-values-omop_table_source)); the first of several with text is used |
-| `datetime_resolver`   | builds `preferred_time` from a primary and an optional later (last-edit) timestamp; see [Notes](../convert/notes.md#leakage-safe-note-times)                                                                                                                         |
-| `column_renames`      | `<CDM 5.3 name>: <CDM 5.4 name>` of the fields CDM 5.4 renamed (`omop_5.3.yaml` only); input columns are renamed first, so the other keys use the 5.4 names                                                                                                          |
-| `start_datetime_cols` | ordered `*_datetime` columns (e.g. site extensions) the table's `<x>_start_datetime` is taken from: the first non-null of them, else the CDM column. Unset in the packaged configs; see [below](#start-and-end-datetime-columns)                                     |
-| `end_datetime_cols`   | the same for `<x>_end_datetime`                                                                                                                                                                                                                                      |
+| Key                       | Meaning                                                                                                                                                                                                                                                              |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `reference_cols`          | concept ID columns joined to the `concept` table to build the event code. List the mapped `*_concept_id` before its `*_source_concept_id`: the first is preferred, unless `prefer_source`                                                                            |
+| `output_data_cols`        | columns kept in the pre-MEDS output. A listed CDM column missing from the input is added as nulls, any other is left out, with a warning (below), so use the CDM field names                                                                                         |
+| `concept_cols`            | columns kept from the concept join                                                                                                                                                                                                                                   |
+| `concept_lookup_cols`     | `<x>_concept_id: concept_code \| concept_name \| code`; adds that field of the concept as `<x>_concept_code` or `<x>_concept_name` (null for concept 0 or a concept missing from the vocabulary), or with `code` the concept as a code, `<x>_code` (below)           |
+| `source_value_cols`       | the `<x>_source_value` column that codes a row with no concept at all when [`source_value_fallback`](#omop_pre_meds) is on, as `OMOP_<table>_SOURCE//<text>` (see [Source values](codes.md#source-values-omop_table_source)); the first of several with text is used |
+| `datetime_resolver`       | builds `preferred_time` from a primary and an optional later (last-edit) timestamp; see [Notes](../convert/notes.md#leakage-safe-note-times)                                                                                                                         |
+| `column_renames`          | `<CDM 5.3 name>: <CDM 5.4 name>` of the fields CDM 5.4 renamed (`omop_5.3.yaml` only); input columns are renamed first, so the other keys use the 5.4 names                                                                                                          |
+| `start_datetime_cols`     | ordered `*_datetime` columns (e.g. site extensions) the table's `<x>_start_datetime` is taken from: the first non-null of them, else the CDM column. Unset in the packaged configs; see [below](#start-and-end-datetime-columns)                                     |
+| `end_datetime_cols`       | the same for `<x>_end_datetime`                                                                                                                                                                                                                                      |
+| `milestone_datetime_cols` | `*_datetime` columns (e.g. site extensions) a site spec emits as events of their own, each nulled where it precedes the row's start. Unset in the packaged configs; see [below](#milestone-datetime-columns)                                                         |
 
 `code` is how a concept other than the row's own becomes part of an event code or an extension column. `<x>_code`
 is the concept's `vocabulary_id//concept_code` (from the dataset's `concept` table); else the row's non-empty
@@ -151,6 +152,26 @@ check-in and check-out times when the CDM `visit_start_datetime` and `visit_end_
     visits and visit segments, and the visit ends `billing_leak_guard` moves rows to are the taken ones.
 
 The pre-check reads the packaged configs, so its counts do not reflect these columns.
+
+### Milestone datetime columns
+
+`milestone_datetime_cols` lists other times of a row that a site spec turns into events of their own, such as a
+visit's check-out, discharge or ED departure ([example](../tutorials/custom-config.md#worked-example-visit-milestones-as-events-of-their-own)).
+Such an event at a time before its visit starts would reveal the stay's outcome or length at admission, so
+`omop_pre_meds` cleans the listed columns (`OMOP_MEDS.pre_meds_utils.null_milestones_before_start`). They apply to
+the tables `start_datetime_cols` applies to:
+
+- A listed time before the row's start is a data error, treated as unknown: it is nulled, so it gives no event
+    (MEDS-Extract drops rows without a time, with a warning). The start is the final one, after
+    `start_datetime_cols` and the end-before-start correction: `<x>_start_datetime`, else `<x>_start_date` at 00:00
+    for visits and visit segments, at 23:59:59 for other tables, as their start events are timed. The log counts
+    the nulled times per column.
+- A time at or after the start is kept, also after the row's end: later is no leak.
+- Listed columns must be named `*_datetime`; [`midnight_is_unknown_time`](../convert/times.md) treats them as every
+    datetime column (`true` nulls their midnights, `auto` judges each column on its own). A milestone has no date
+    to fall back to, so an unknown midnight gives no event either.
+- Listing a column is enough: it is kept in the pre-MEDS output as a datetime. A listed column the input lacks is
+    left out with a warning, and a spec reading it then fails.
 
 `configs/pre_MEDS/common.yaml` holds the settings shared by every version: `subject_id` (`person_id`),
 `admission_id` (`visit_occurrence_id`), `raw_data_extensions`, the optional `nlp_features`, and the

@@ -273,6 +273,75 @@ def take_datetime_cols(
     return df.with_columns(exprs)
 
 
+def _milestones_before_start(
+    schema: Any, start_datetime: str, milestones: Iterable[str], start_of_day: bool
+) -> dict[str, pl.Expr]:
+    """Per listed milestone the table has, whether it precedes the row's start as its event is timed:
+    `start_datetime`, else its `*_date` at 00:00 (`start_of_day`) or at 23:59:59."""
+    start_date = start_datetime.removesuffix("_datetime") + "_date"
+    parts = [
+        cast_to_datetime(
+            schema, c, move_to_end_of_day=c == start_date and not start_of_day
+        )
+        for c in (start_datetime, start_date)
+        if c in schema
+    ]
+    start = pl.coalesce(parts) if parts else pl.lit(None, pl.Datetime("us"))
+    return {
+        c: (cast_to_datetime(schema, c) < start).fill_null(False)
+        for c in milestones
+        if c in schema
+    }
+
+
+def count_milestones_before_start(
+    df: pl.LazyFrame, start_datetime: str, milestones: Iterable[str], start_of_day: bool
+) -> dict[str, int]:
+    """Per listed milestone, the rows of `df` whose milestone `null_milestones_before_start` nulls. One pass."""
+    before = _milestones_before_start(
+        df.collect_schema(), start_datetime, milestones, start_of_day
+    )
+    if not before:
+        return {}
+    counts = df.select(b.sum().alias(c) for c, b in before.items()).collect(
+        engine="streaming"
+    )
+    return {c: int(counts.item(0, c)) for c in before}
+
+
+def null_milestones_before_start(
+    df: pl.LazyFrame, start_datetime: str, milestones: Iterable[str], start_of_day: bool
+) -> pl.LazyFrame:
+    """Null each milestone (a table block's `milestone_datetime_cols`) that precedes its row's start, so that a site
+    spec emitting it as an event of its own cannot reveal an outcome (a discharge, a stay's length) before the row
+    starts. Such a time is a data error, treated as unknown: the milestone gives no event.
+
+    The start is the one its event gets: `start_datetime`, else its date at 00:00 for visits and visit segments
+    (`start_of_day`), at 23:59:59 for other tables. Run it after `null_unknown_midnight`, `take_datetime_cols` and
+    `correct_end_before_start`, so that it compares with the final start. A milestone after the row's end is kept:
+    later is no leak. Milestones are returned as datetimes; listed columns the table lacks are skipped.
+
+    Examples:
+        >>> from datetime import date, datetime
+        >>> df = pl.LazyFrame({
+        ...     "visit_start_date": [date(2020, 1, 2)] * 4,
+        ...     "visit_start_datetime": [datetime(2020, 1, 2, 10)] * 3 + [None],
+        ...     "xtn_out_datetime": ["2020-01-02 09:00:00", "2020-01-02 10:00:00", None, "2020-01-02 01:00:00"],
+        ... })
+        >>> args = ("visit_start_datetime", ["xtn_out_datetime"], True)
+        >>> count_milestones_before_start(df, *args)
+        {'xtn_out_datetime': 1}
+        >>> null_milestones_before_start(df, *args).collect()["xtn_out_datetime"].to_list()
+        [None, datetime.datetime(2020, 1, 2, 10, 0), None, datetime.datetime(2020, 1, 2, 1, 0)]
+    """
+    schema = df.collect_schema()
+    before = _milestones_before_start(schema, start_datetime, milestones, start_of_day)
+    return df.with_columns(
+        pl.when(~b).then(cast_to_datetime(schema, c)).alias(c)
+        for c, b in before.items()
+    )
+
+
 #: Values known only when their row's interval ends, by table: (the prefix of the table's
 #: `<prefix>_{start,end}_{date,datetime}` columns, the value's column). `split_value_at_end` gives each table
 #: `<value>_at_start` and `<value>_at_end`, which its start and end events read.

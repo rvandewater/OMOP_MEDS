@@ -6,6 +6,7 @@ time is unknown: the end falls back to the end of its date (23:59:59). An end da
 no end on or after the start: the end is placed at the start.
 """
 
+import logging
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from omegaconf import OmegaConf
 from omop_schema.utils import get_schema_loader
 from omop_run import run_omop
 
+from OMOP_MEDS import EVENT_CFG
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS, load_pre_meds_tables
 from OMOP_MEDS.postcheck import interval_counts, read_events, visit_intervals
 from OMOP_MEDS.pre_meds import main as pre_meds_main
@@ -253,15 +255,25 @@ LISTED = {
         (1, "01:00:00"), (1, "01:00:00"),
     ),
 }  # fmt: skip
+#: A milestone of each LISTED visit (`milestone_datetime_cols`) as (day offset, time), and whether it is kept: one
+#: before the listed start (after the CDM one), one at the start, an unknown midnight, one after the end, none.
+ROOMED = [
+    ((0, "07:00:00"), False),
+    ((0, "11:00:00"), True),
+    ((1, "00:00:00"), False),
+    ((1, "03:00:00"), True),
+    (None, False),
+]
 LISTED_COLS = {
     "start_datetime_cols": ["xtn_check_in_datetime", "xtn_admission_datetime"],
     "end_datetime_cols": ["xtn_check_out_datetime"],
+    "milestone_datetime_cols": ["xtn_roomed_datetime"],
 }
 
 
 def _stage_listed_times(raw: Path, parquet: bool = False) -> pl.DataFrame:
     """The demo (OMOP 5.3) with its first visits given the times of LISTED, and a site pre-MEDS config that lists
-    the extension columns; returns those visits' ids, expected start and end, and a time between them."""
+    the extension columns; returns those visits' ids, expected start and end, and the milestone kept."""
     stage_local_demo_omop(raw)
     fp = raw / "visit_occurrence.csv"
     visits = pl.read_csv(fp, infer_schema=False)
@@ -275,9 +287,10 @@ def _stage_listed_times(raw: Path, parquet: bool = False) -> pl.DataFrame:
         return f"{day} {when[1]}"
 
     rows = []
-    for vid, (cdm_start, cdm_end, check_in, admission, check_out, start, end) in zip(
-        ids, LISTED.values()
-    ):
+    for vid, (cdm_start, cdm_end, check_in, admission, check_out, start, end), (
+        roomed,
+        kept,
+    ) in zip(ids, LISTED.values(), ROOMED):
         rows.append(
             {
                 "visit_occurrence_id": vid,
@@ -287,14 +300,19 @@ def _stage_listed_times(raw: Path, parquet: bool = False) -> pl.DataFrame:
                 "xtn_check_in_datetime": at(vid, check_in),
                 "xtn_admission_datetime": at(vid, admission),
                 "xtn_check_out_datetime": at(vid, check_out),
+                "xtn_roomed_datetime": at(vid, roomed),
                 "start": datetime.fromisoformat(at(vid, start)),
                 "end": datetime.fromisoformat(at(vid, end)),
+                "roomed": datetime.fromisoformat(at(vid, roomed)) if kept else None,
             }
         )
-    staged = pl.DataFrame(rows, schema_overrides={"xtn_admission_datetime": pl.Utf8})
+    staged = pl.DataFrame(
+        rows,
+        schema_overrides={"xtn_admission_datetime": pl.Utf8, "roomed": pl.Datetime},
+    )
     xtn = [c for cols in LISTED_COLS.values() for c in cols]
     visits = visits.with_columns(pl.lit(None, pl.Utf8).alias(c) for c in xtn).update(
-        staged.drop("start", "end"), on="visit_occurrence_id"
+        staged.drop("start", "end", "roomed"), on="visit_occurrence_id"
     )
     visits.write_csv(fp)
     if parquet:
@@ -308,7 +326,9 @@ def _stage_listed_times(raw: Path, parquet: bool = False) -> pl.DataFrame:
         {"visit_occurrence": {**OmegaConf.to_container(block), **LISTED_COLS}},
         raw.parent / "site.yaml",
     )
-    return staged.select(pl.col("visit_occurrence_id").cast(pl.Int64), "start", "end")
+    return staged.select(
+        pl.col("visit_occurrence_id").cast(pl.Int64), "start", "end", "roomed"
+    )
 
 
 def test_listed_times_are_taken_before_the_end_before_start_correction(
@@ -368,9 +388,44 @@ def test_listed_times_are_taken_before_the_end_before_start_correction(
     assert moved["observation_datetime"].to_list() == [first["end"]]
 
 
+def test_a_milestone_before_the_final_start_is_nulled(tmp_path: Path, caplog):
+    """A listed milestone before its visit's start, as the listed start columns and the correction leave it, is
+    nulled and counted; one at or after the start is kept, and an unknown midnight is nulled as any other."""
+    expected = _stage_listed_times(tmp_path / "raw")
+    with caplog.at_level(logging.INFO, logger="OMOP_MEDS.pre_meds"):
+        pre_meds_main(
+            pre_meds_config(
+                tmp_path / "raw",
+                tmp_path / "pre_MEDS",
+                pre_meds_config=str(tmp_path / "site.yaml"),
+                midnight_is_unknown_time=True,
+            )
+        )
+
+    visits = pl.read_parquet(tmp_path / "pre_MEDS" / "visit_occurrence.parquet")
+    got = expected.join(
+        visits.select(
+            pl.col("visit_occurrence_id").cast(pl.Int64), "xtn_roomed_datetime"
+        ),
+        on="visit_occurrence_id",
+        maintain_order="left",
+    )
+    assert got["xtn_roomed_datetime"].to_list() == got["roomed"].to_list()
+    assert "1 rows have a xtn_roomed_datetime before their start" in caplog.text
+
+
 def test_no_visit_ends_before_its_listed_start(tmp_path: Path):
-    """End to end, with the visits as Parquet: each starts at its listed time and none ends before its start."""
+    """End to end, with the visits as Parquet: each starts at its listed time and none ends before its start. A site
+    spec event of the listed milestone is at its time where kept, absent where nulled, and never before the start."""
     expected = _stage_listed_times(tmp_path / "raw", parquet=True)
+    spec = OmegaConf.load(str(EVENT_CFG))
+    spec.etl.dataset_name = "SITE"
+    spec.visit_occurrence.visit_roomed = {
+        "code": "VISIT_ROOMED",
+        "time": "$xtn_roomed_datetime",
+        "visit_occurrence_id": "$visit_occurrence_id",
+    }
+    OmegaConf.save(spec, tmp_path / "spec.yaml")
     run_omop(
         tmp_path / "out",
         tmp_path / "raw",
@@ -378,9 +433,20 @@ def test_no_visit_ends_before_its_listed_start(tmp_path: Path):
         "overrides=['++stage_cfg.midnight_is_unknown_time=true',"
         f"'++stage_cfg.pre_meds_config={tmp_path / 'site.yaml'}']",
         env={"OMOP_VERSION": "5.3"},
+        spec=str(tmp_path / "spec.yaml"),
     )
 
-    intervals = visit_intervals(read_events(tmp_path / "out").lazy()).collect()
+    events = read_events(tmp_path / "out")
+    roomed = events.filter(pl.col("code") == "VISIT_ROOMED")
+    assert sorted(roomed.select("visit_occurrence_id", "time").rows()) == sorted(
+        expected.drop_nulls("roomed").select("visit_occurrence_id", "roomed").rows()
+    )
+    intervals = visit_intervals(events.lazy()).collect()
+    assert (
+        roomed.join(intervals, on="visit_occurrence_id")
+        .filter(pl.col("time") < pl.col("start"))
+        .is_empty()
+    )
     assert interval_counts(intervals)["end_before_start"] == 0
     staged = expected.join(intervals, on="visit_occurrence_id", suffix="_event")
     assert staged.height == len(LISTED)

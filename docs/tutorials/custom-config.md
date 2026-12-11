@@ -337,6 +337,35 @@ Each visit starts at its first non-empty listed start, else its CDM start, and l
 rows to their visit's end, both from the CDM times. A check-out before its check-in would then still end the visit
 before it starts, and billing rows would move to the CDM end rather than the discharge.
 
+### Worked example: visit milestones as events of their own
+
+To keep the CDM visit end but add a site's milestones as events at their own times, list them on the
+`visit_occurrence` block and add an event per milestone to your spec:
+
+```yaml title="site_pre_meds.yaml"
+visit_occurrence:
+  # reference_cols, output_data_cols, ... as packaged
+  start_datetime_cols: [xtn_check_in_datetime]
+  milestone_datetime_cols: [xtn_check_out_datetime, xtn_roomed_datetime]
+```
+
+```yaml title="spec"
+visit_occurrence:
+  # visit, visit_end, ... as shipped
+  visit_check_out:
+    code: VISIT_CHECK_OUT
+    time: $xtn_check_out_datetime
+    visit_occurrence_id: $visit_occurrence_id
+  visit_roomed:
+    code: VISIT_ROOMED
+    time: $xtn_roomed_datetime
+    visit_occurrence_id: $visit_occurrence_id
+```
+
+A visit without the time gets no such event. A milestone before its visit's start (after `start_datetime_cols`)
+is nulled first, as [the key](../reference/options.md#milestone-datetime-columns) describes: a spec cannot compare
+two columns, and such an event would reveal the stay's outcome or length at admission.
+
 A change that is useful beyond your site belongs in the packaged configs: edit
 `src/OMOP_MEDS/configs/pre_MEDS/omop_<version>.yaml` in a fork, in every version whose CDM has the table, run
 `pytest tests/test_omop_versions.py` (it checks every configured column against the CDM, and that tables the CDM left
