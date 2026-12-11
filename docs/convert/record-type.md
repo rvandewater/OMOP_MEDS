@@ -101,6 +101,28 @@ already at or after the visit's end is kept, so the move is to `max(time, visit 
 setting, and with it on, the rules applied, are recorded in `metadata/dataset.json` (`omop_meds.billing_leak_guard`,
 `omop_meds.known_at_visit_end`).
 
+### Copies without a visit
+
+Some exports record a billing code twice: once with its visit and once without one (e.g. from an encounter's and a
+hospital account's diagnosis lists). The row with the visit moves to the visit's end, but its copy would keep the
+source's date and show the code before the visit ends. So the guard also **drops a row known only at its visit's end
+that has no `visit_occurrence_id` when a row of the same table known only at its visit's end, with a visit, has
+the same person, time and code** ([#122](https://github.com/rvandewater/OMOP_MEDS/issues/122); since the release after 0.7.0). FEMR up to June 2024, the versions behind
+EHRSHOT and INSPECT, drops these copies too.
+
+- *Time* is the time of the row's first event before the guard moves anything, as the event config times it: the
+    start (`<x>_start_datetime`, else the end of `<x>_start_date`) of a condition, drug or device, the
+    `<x>_datetime` (else the end of `<x>_date`) of a procedure, measurement, observation or specimen, and a note's
+    `preferred_time`. A copy dated only by its date is not a copy of a row with a time on that date.
+- *Code* is the row's code as the event config builds it from `preferred_vocabulary_name` and
+    `preferred_concept_name` (the [chosen concept](../reference/codes.md)), not the concept ids: rows whose
+    concepts give the same code are copies.
+- Copies are looked for within one table (a diagnosis in `condition_occurrence` does not copy an observation), and
+    in the whole table, also when it is [converted in batches](../reference/options.md#omop_pre_meds).
+
+Rows known only at their visit's end without a visit that copy nothing are kept, and so are copies of a row with
+another visit. The pre-MEDS step logs, per table, how many rows it drops. Turning the guard off keeps every copy.
+
 The guard is on by default: a model that sees a billing code or a discharge diagnosis during the stay it belongs
 to is evaluated on information it would not have had. Turning it off changes event times, and with them the content
 of tasks built on them, so record it with your results (`dataset.json` does). [`omop-meds-precheck`](precheck.md)
@@ -110,5 +132,6 @@ counts, per table, the rows it moves (`visit_end_moves`). In the public MIMIC-IV
 !!! warning "What the guard cannot fix"
 
     It moves rows by their type and status, not by when they were really recorded: a billing code the source dates
-    correctly is moved too, at most to its visit's end. It cannot move a row whose visit is unknown, and it does not
-    touch the visit's own events.
+    correctly is moved too, at most to its visit's end. It cannot move a row whose visit is unknown (it only drops
+    such a row when it [copies one with a visit](#copies-without-a-visit)), and it does not touch the visit's own
+    events.
