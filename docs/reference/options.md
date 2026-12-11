@@ -106,6 +106,8 @@ See the [MEDS-Extract documentation](https://meds-extract.readthedocs.io/en/late
 | `source_value_cols`   | the `<x>_source_value` column that codes a row with no concept at all when [`source_value_fallback`](#omop_pre_meds) is on, as `OMOP_<table>_SOURCE//<text>` (see [Source values](codes.md#source-values-omop_table_source)); the first of several with text is used |
 | `datetime_resolver`   | builds `preferred_time` from a primary and an optional later (last-edit) timestamp; see [Notes](../convert/notes.md#leakage-safe-note-times)                                                                                                                         |
 | `column_renames`      | `<CDM 5.3 name>: <CDM 5.4 name>` of the fields CDM 5.4 renamed (`omop_5.3.yaml` only); input columns are renamed first, so the other keys use the 5.4 names                                                                                                          |
+| `start_datetime_cols` | ordered `*_datetime` columns (e.g. site extensions) the table's `<x>_start_datetime` is taken from: the first non-null of them, else the CDM column. Unset in the packaged configs; see [below](#start-and-end-datetime-columns)                                     |
+| `end_datetime_cols`   | the same for `<x>_end_datetime`                                                                                                                                                                                                                                      |
 
 `code` is how a concept other than the row's own becomes part of an event code or an extension column. `<x>_code`
 is the concept's `vocabulary_id//concept_code` (from the dataset's `concept` table); else the row's non-empty
@@ -130,6 +132,25 @@ may be misspelled.
 The extension columns that only some exports have (`OMOP_MEDS.omop_versions.EXTENSION_COLUMNS`, such as the notes'
 last-edit times, and the columns `note_nlp` gets from its parent note) are left out without a warning. An input table with none of a block's `reference_cols`, or none of its
 `datetime_resolver` columns, fails the run instead, as no event of the table would get its concept or its time.
+
+### Start and end datetime columns
+
+`start_datetime_cols` and `end_datetime_cols` let a site time a table's intervals from columns of its own, such as
+check-in and check-out times when the CDM `visit_start_datetime` and `visit_end_datetime` are date-only
+(`OMOP_MEDS.pre_meds_utils.take_datetime_cols`). They apply to a table whose CDM table has one `*_start_datetime`
+(`*_end_datetime`) column, such as `visit_occurrence`, `visit_detail`, `condition_occurrence` or `drug_exposure`:
+
+- Listing a column is enough: every input column is read, and the chosen time is written to the CDM column. Add a
+    listed column to `output_data_cols` only if your spec reads it itself.
+- Listed columns must be named `*_datetime`, so that [`midnight_is_unknown_time`](../convert/times.md) treats them as
+    every datetime column: `true` nulls their midnights, `auto` judges each column on its own. A nulled listed time
+    passes to the next column, then to the CDM one.
+- Where a listed column gives the time, `<x>_start_date` (`<x>_end_date`) becomes its date, so the date fallbacks
+    of the spec (`?? $visit_start_date`) and the correction below see the date of the time used.
+- The times are taken before the [end-before-start correction](../convert/times.md#ends-before-their-starts) of
+    visits and visit segments, and the visit ends `billing_leak_guard` moves rows to are the taken ones.
+
+The pre-check reads the packaged configs, so its counts do not reflect these columns.
 
 `configs/pre_MEDS/common.yaml` holds the settings shared by every version: `subject_id` (`person_id`),
 `admission_id` (`visit_occurrence_id`), `raw_data_extensions`, the optional `nlp_features`, and the

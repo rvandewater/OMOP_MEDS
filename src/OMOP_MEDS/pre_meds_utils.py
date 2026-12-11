@@ -228,6 +228,51 @@ def correct_end_before_start(df: pl.LazyFrame, prefix: str) -> pl.LazyFrame:
     )
 
 
+def take_datetime_cols(
+    df: pl.LazyFrame, datetime_cols: Mapping[str, Iterable[str]]
+) -> pl.LazyFrame:
+    """Replace each CDM `*_datetime` of `datetime_cols` by the first non-null of its listed columns, then its own
+    value: a table block's `start_datetime_cols` and `end_datetime_cols` (`OMOP_MEDS.omop_versions.datetime_cols`).
+
+    Where a listed column gives the time, the row's `*_date` becomes that time's date, so that the date fallbacks
+    and `correct_end_before_start` see the date of the time used. Run it after `null_unknown_midnight`, so an
+    unknown midnight of a listed column or of the CDM one passes to the next, and before
+    `correct_end_before_start`, so an end before its start is corrected whichever columns they come from. Listed
+    columns the table lacks are skipped.
+
+    Examples:
+        >>> from datetime import date, datetime
+        >>> df = pl.LazyFrame({
+        ...     "visit_start_date": [date(2020, 1, 2)] * 3,
+        ...     "visit_start_datetime": [None, datetime(2020, 1, 2, 9), None],
+        ...     "xtn_in_datetime": ["2020-01-01 23:10:00", None, None],
+        ... })
+        >>> out = take_datetime_cols(df, {"visit_start_datetime": ["xtn_in_datetime", "xtn_absent_datetime"]})
+        >>> out.collect().drop("xtn_in_datetime").rows()  # doctest: +NORMALIZE_WHITESPACE
+        [(datetime.date(2020, 1, 1), datetime.datetime(2020, 1, 1, 23, 10)),
+         (datetime.date(2020, 1, 2), datetime.datetime(2020, 1, 2, 9, 0)),
+         (datetime.date(2020, 1, 2), None)]
+    """
+    schema = df.collect_schema()
+    exprs = []
+    for target, listed in datetime_cols.items():
+        present = [c for c in listed if c in schema]
+        if not present:
+            continue
+        listed_time = pl.coalesce([cast_to_datetime(schema, c) for c in present])
+        own = [cast_to_datetime(schema, target)] if target in schema else []
+        exprs.append(pl.coalesce(listed_time, *own).alias(target))
+        date_col = target.removesuffix("_datetime") + "_date"
+        if date_col in schema:
+            exprs.append(
+                pl.when(listed_time.is_not_null())
+                .then(listed_time.dt.date().cast(schema[date_col]))
+                .otherwise(pl.col(date_col))
+                .alias(date_col)
+            )
+    return df.with_columns(exprs)
+
+
 #: Values known only when their row's interval ends, by table: (the prefix of the table's
 #: `<prefix>_{start,end}_{date,datetime}` columns, the value's column). `split_value_at_end` gives each table
 #: `<value>_at_start` and `<value>_at_end`, which its start and end events read.

@@ -28,7 +28,9 @@ from . import dataset_info, premeds_cfg
 from .omop_versions import (
     EXTENSION_COLUMNS,
     SUPPORTED_OMOP_VERSIONS,
+    DATETIME_COLS_KEYS,
     configured_columns,
+    datetime_cols,
     get_schema_loader,
     load_pre_meds_config,
     load_pre_meds_tables,
@@ -47,6 +49,7 @@ from .pre_meds_utils import (
     END_BEFORE_START_TABLES,
     correct_end_before_start,
     count_end_before_start,
+    take_datetime_cols,
     provider_specialty_lookup,
     SPECIALTY_COLUMNS,
     VISIT_TABLES,
@@ -598,6 +601,9 @@ def main(cfg: DictConfig) -> None:
             return None
         return MEDS_input_dir / SOURCE_VALUES_DIR / f"{table_name}.parquet"
 
+    # Per table, the CDM datetimes its block's `start_datetime_cols` and `end_datetime_cols` replace, and by what.
+    table_datetime_cols: dict[str, dict[str, list[str]]] = {}
+
     def add_preprocessor(
         table_name,
         preprocessor_cfg,
@@ -608,6 +614,14 @@ def main(cfg: DictConfig) -> None:
             c for group in configured_columns(preprocessor_cfg).values() for c in group
         ]
         datetime_resolver_cfg = preprocessor_cfg.pop("datetime_resolver", None)
+        cdm_schema = schema_loader.get_polars_schema(table_name)
+        table_datetime_cols[table_name] = datetime_cols(
+            table_name,
+            preprocessor_cfg,
+            [renames.get(c, c) for c in cdm_schema],
+        )
+        for key in DATETIME_COLS_KEYS.values():
+            preprocessor_cfg.pop(key, None)
         functions[table_name] = join_concept(
             table_name=table_name,
             **preprocessor_cfg,
@@ -621,6 +635,11 @@ def main(cfg: DictConfig) -> None:
             functions[table_name] = wrap_with_correct_end_before_start(
                 functions[table_name], table_name
             )
+        if table_datetime_cols[table_name]:
+            # Between the midnight nulling and the end-before-start correction, so that both apply to the times used.
+            functions[table_name] = wrap_with_datetime_cols(
+                functions[table_name], table_name
+            )
         if midnight_is_unknown_time is not False:
             # Before the datetime resolver, so that a note at midnight falls back to the end of its date, and its
             # last edit overrides that only when later.
@@ -632,7 +651,6 @@ def main(cfg: DictConfig) -> None:
                 functions[table_name], datetime_resolver_cfg
             )
         base_fn = functions[table_name]
-        cdm_schema = schema_loader.get_polars_schema(table_name)
 
         def canonical_fn(
             df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
@@ -654,6 +672,18 @@ def main(cfg: DictConfig) -> None:
             df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
         ) -> pl.LazyFrame:
             return base_fn(null_midnights(df, table_name), concept_df, person_df)
+
+        return fn
+
+    def wrap_with_datetime_cols(base_fn, table_name: str):
+        def fn(
+            df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
+        ) -> pl.LazyFrame:
+            return base_fn(
+                take_datetime_cols(df, table_datetime_cols[table_name]),
+                concept_df,
+                person_df,
+            )
 
         return fn
 
@@ -960,11 +990,15 @@ def main(cfg: DictConfig) -> None:
                 )
                 visit_end_lookup = False
                 return table_df, None
-            # The visits' ends as their end events have them: unknown midnights nulled and an end before the start
-            # corrected, as for the visit_occurrence rows themselves.
+            # The visits' ends as their end events have them: unknown midnights nulled, the site's
+            # `start_datetime_cols` and `end_datetime_cols` taken, and an end before the start corrected, as for the
+            # visit_occurrence rows themselves.
             visit_end_lookup = visit_ends(
                 correct_end_before_start(
-                    null_midnights(visit_df, "visit_occurrence"),
+                    take_datetime_cols(
+                        null_midnights(visit_df, "visit_occurrence"),
+                        table_datetime_cols.get("visit_occurrence", {}),
+                    ),
                     END_BEFORE_START_TABLES["visit_occurrence"],
                 )
             )

@@ -165,7 +165,7 @@ with the recommended settings, from what the pre-check measured:
 - `unused_precise_times`: extension datetime columns with real times (fewer than 5% midnights, not judged to fill
     unknown times) that the conversion does not read, on tables where a CDM datetime column is mostly dates
     (more than half its times unknown), with the share of rows that have one. A site config can use them, e.g. a
-    check-in time as the visit start ([site pre-MEDS configs](../tutorials/custom-config.md#change-the-pre-meds-table-configs));
+    check-in time as the visit start ([`start_datetime_cols`](../reference/options.md#start-and-end-datetime-columns));
 - `billing_leak_guard_moves` and `visit_end_corrections`: the rows `billing_leak_guard` moves to their visit's end,
     and the visits ending before they start that `omop_pre_meds` corrects, with the recommended setting;
 - `empty_optional_tables`: what an empty `care_site`, `visit_detail`, `note` or `provider` leaves out.

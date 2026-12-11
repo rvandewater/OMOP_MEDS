@@ -317,6 +317,26 @@ For one run, pass `"overrides=['++stage_cfg.pre_meds_config=/path/to/my_site/sit
 (the packaged ones with your file layered over them); the file's path is not recorded. Keep the file in version
 control with your spec.
 
+### Worked example: visit times from check-in and check-out columns
+
+If your `visit_start_datetime` and `visit_end_datetime` are mostly midnights but your export has the real times in
+extension columns, list them on the `visit_occurrence` block (the packaged block, plus two keys), in order of
+preference:
+
+```yaml title="site_pre_meds.yaml"
+visit_occurrence:
+  # reference_cols, output_data_cols, ... as packaged
+  start_datetime_cols: [xtn_check_in_datetime, xtn_inpatient_admission_datetime]
+  end_datetime_cols: [xtn_check_out_datetime, xtn_discharge_datetime]
+```
+
+Each visit starts at its first non-empty listed start, else its CDM start, and likewise for its end (see
+[the keys](../reference/options.md#start-and-end-datetime-columns)). Do this here rather than with a
+`time: $xtn_check_in_datetime ?? $visit_start_datetime ?? ...` chain in the spec: the spec reads the visits after
+`omop_pre_meds` corrected [ends before their starts](../convert/times.md#ends-before-their-starts) and moved billing
+rows to their visit's end, both from the CDM times. A check-out before its check-in would then still end the visit
+before it starts, and billing rows would move to the CDM end rather than the discharge.
+
 A change that is useful beyond your site belongs in the packaged configs: edit
 `src/OMOP_MEDS/configs/pre_MEDS/omop_<version>.yaml` in a fork, in every version whose CDM has the table, run
 `pytest tests/test_omop_versions.py` (it checks every configured column against the CDM, and that tables the CDM left
