@@ -133,6 +133,19 @@ VISIT_DETAIL_CONCEPTS = {
     "32037": ("Intensive Care", "OMOP4822460"),
     "9201": ("Inpatient Visit", "IP"),
 }
+#: Concept 0, "No matching concept", as a real OMOP concept table has it (the demo's has none): a lookup that
+#: treats it as a concept codes rows without one `None//No matching concept`.
+CONCEPT_ZERO = {
+    "concept_id": "0",
+    "concept_name": "No matching concept",
+    "domain_id": "Metadata",
+    "vocabulary_id": "None",
+    "concept_class_id": "Undefined",
+    "standard_concept": None,
+    "concept_code": "No matching concept",
+    "valid_start_DATE": "1970-01-01",
+    "valid_end_DATE": "2099-12-31",
+}
 CARE_SITES = {"1": "Medical ICU", "2": "Cardiology ward"}
 # (visit_detail_concept_id, care_site_id, with datetimes, with an end)
 VISIT_DETAIL_SEGMENTS = [
@@ -148,7 +161,8 @@ VISIT_DETAIL_SEGMENTS = [
 
 
 def stage_visit_details(version: str, raw: Path) -> pl.DataFrame:
-    """The demo in `version`'s layout plus the concepts, care sites and visit_detail rows above."""
+    """The demo in `version`'s layout plus the concepts (and concept 0, `CONCEPT_ZERO`), care sites and visit_detail
+    rows above."""
     stage_demo_as(version, raw)
     concept = pl.read_csv(raw / "concept.csv", infer_schema=False)
     new = pl.DataFrame(
@@ -164,7 +178,8 @@ def stage_visit_details(version: str, raw: Path) -> pl.DataFrame:
             "valid_end_DATE": "2099-12-31",
         }
     )
-    pl.concat([concept, new], how="diagonal").write_csv(raw / "concept.csv")
+    zero = pl.DataFrame([CONCEPT_ZERO], schema=dict.fromkeys(CONCEPT_ZERO, pl.String))
+    pl.concat([concept, new, zero], how="diagonal").write_csv(raw / "concept.csv")
     relationship = pl.read_csv(raw / "concept_relationship.csv", infer_schema=False)
     pl.concat(
         [

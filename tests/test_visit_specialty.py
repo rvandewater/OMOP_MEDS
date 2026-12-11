@@ -10,15 +10,17 @@ from omop_run import run_omop
 
 INTERNAL_MEDICINE = "Medicare Specialty//11"
 #: provider_id: (specialty_concept_id, specialty_source_value). Provider 1 is listed twice, as some exports do;
-#: provider 2 has only free text, provider 3 nothing.
+#: provider 2 has only free text, provider 3 nothing, provider 4 concept 0 and no text. The concept table has
+#: concept 0 (`stage_visit_details`), as real ones do: concept 0 is still no specialty.
 PROVIDERS = [
     ("1", "38004456", "IM"),
     ("1", "38004456", "IM"),
     ("2", "0", " Cardiology "),
     ("3", None, None),
+    ("4", "0", None),
 ]
 #: The provider of the first visits and of their segments, in order; later visits have none.
-VISIT_PROVIDERS = ["1", "1", "2", "3"]
+VISIT_PROVIDERS = ["1", "1", "2", "3", "4"]
 
 
 def _stage_with_providers(raw: Path) -> tuple[pl.DataFrame, pl.DataFrame]:
@@ -88,8 +90,8 @@ def test_visits_and_segments_get_their_providers_specialty(runs):
         .len()
         .iter_rows()
     )
-    # Two visits and two segments of provider 1 (listed twice, counted once), one each of provider 2's free text;
-    # provider 3 and visits without a provider have none.
+    # Two visits and two segments of provider 1 (listed twice, counted once), one each of provider 2's free text
+    # (concept 0); providers 3 and 4 (concept 0, no text) and visits without a provider have none.
     assert counts == {
         f"VISIT_SPECIALTY//{INTERNAL_MEDICINE}": 2,
         f"VISIT_DETAIL_SPECIALTY//{INTERNAL_MEDICINE}": 2,
@@ -103,6 +105,9 @@ def test_visits_and_segments_get_their_providers_specialty(runs):
         "visit_occurrence": 3,
         "visit_detail": 3,
     }
+    # Concept 0 is never a specialty, although the concept table has a row for it.
+    assert not on["code"].str.contains("No matching concept").any()
+    assert not on["visit_specialty"].str.starts_with("None//").any()
     specialty_events = on.filter(pl.col("code").str.starts_with("VISIT_SPECIALTY//"))
     joined = specialty_events.join(
         starts.filter(pl.col("table_name") == "visit_occurrence"),

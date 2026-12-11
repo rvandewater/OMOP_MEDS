@@ -1196,18 +1196,21 @@ def provider_specialty_lookup(
     `specialty_source_value//<text>`, and otherwise has none. One row per `provider_id` (the lowest specialty
     concept of duplicated providers), so the join cannot multiply visits.
 
+    Concept 0 is "No matching concept": a real concept table has a row for it (vocabulary `None`), so it is never
+    looked up, else every provider without a specialty would get `None//No matching concept`.
+
     Examples:
         >>> provider = pl.LazyFrame({
-        ...     "provider_id": [1, 2, 3, 4, 4],
-        ...     "specialty_concept_id": [38004456, 0, None, 38004456, 38004458],
-        ...     "specialty_source_value": ["IM", " Cardiology ", None, None, None],
+        ...     "provider_id": [1, 2, 3, 4, 4, 5, 6, 6],
+        ...     "specialty_concept_id": [38004456, 0, None, 38004456, 38004458, 0, 0, 38004458],
+        ...     "specialty_source_value": ["IM", " Cardiology ", None, None, None, None, "x", None],
         ... })
         >>> concept = pl.LazyFrame({
-        ...     "concept_id": [38004456, 38004458], "vocabulary_id": ["Medicare Specialty"] * 2,
-        ...     "concept_code": ["11", "13"],
+        ...     "concept_id": [0, 38004456, 38004458], "vocabulary_id": ["None", "Medicare Specialty", "Medicare Specialty"],
+        ...     "concept_code": ["No matching concept", "11", "13"],
         ... })
         >>> provider_specialty_lookup(provider, concept).sort("provider_id").collect().rows()
-        [(1, 'Medicare Specialty//11', 38004456), (2, 'specialty_source_value//Cardiology', None), (3, None, None), (4, 'Medicare Specialty//11', 38004456)]
+        [(1, 'Medicare Specialty//11', 38004456), (2, 'specialty_source_value//Cardiology', None), (3, None, None), (4, 'Medicare Specialty//11', 38004456), (5, None, None), (6, 'Medicare Specialty//13', 38004458)]
     """
     concept = concept_df.select(
         pl.col("concept_id").cast(pl.Int64).alias("visit_specialty_concept_id"),
@@ -1221,6 +1224,7 @@ def provider_specialty_lookup(
             pl.col("provider_id").cast(pl.Int64),
             pl.col("specialty_concept_id")
             .cast(pl.Int64)
+            .replace(0, None)
             .alias("visit_specialty_concept_id"),
             source.alias("_source"),
         )

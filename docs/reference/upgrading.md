@@ -4,6 +4,15 @@ What changes when you upgrade, release by release, and what to do about it. A da
 comparable to one built by another: rebuild both arms of a comparison with the same version
 (`metadata/dataset.json` records it, see [Provenance](../convert/provenance.md)).
 
+## Upgrading to the next release (0.x.y)
+
+- **Concept 0 is no visit specialty** (every OMOP version): a provider whose `specialty_concept_id` is 0 got
+    `VISIT_SPECIALTY//None//No matching concept` (and `VISIT_DETAIL_SPECIALTY//...`, the `visit_specialty` and
+    `provider_specialty` columns), because a real `concept` table has a row for concept 0. It now falls back to its
+    `specialty_source_value`, `VISIT_SPECIALTY//specialty_source_value//<text>`, as documented, or has no
+    specialty; `visit_specialty_concept_id` is null. Those events disappear or change code: rebuild a dataset
+    built by 0.7.x before comparing it. See [Provider specialty](../convert/visits.md#provider-specialty).
+
 ## Upgrading to 0.7.0
 
 0.7.0 changes codes, event times, values and the output's columns, so task definitions, predicates and models made
