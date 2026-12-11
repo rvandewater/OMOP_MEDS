@@ -212,10 +212,13 @@ def test_patient_link_death_table_without_death_columns_yields_null_deaths():
 
 
 def test_patient_link_limit_and_missing_gender():
-    out = _link(_persons(with_gender=False), None, limit=2)
+    # By default the persons are a seeded sample (`limit_persons`); limit_seed=None keeps the first rows.
+    sample = _link(_persons(with_gender=False), None, limit=2)
+    first_rows = _link(_persons(with_gender=False), None, limit=2, limit_seed=None)
 
-    assert out[SUBJECT_ID].to_list() == [1, 2]
-    assert out["gender"].null_count() == 2
+    assert sample[SUBJECT_ID].to_list() == [2, 3]
+    assert first_rows[SUBJECT_ID].to_list() == [1, 2]
+    assert sample["gender"].null_count() == first_rows["gender"].null_count() == 2
 
 
 # --- join_concept -----------------------------------------------------------------------------------------
