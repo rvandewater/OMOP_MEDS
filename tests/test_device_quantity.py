@@ -10,7 +10,13 @@ from pathlib import Path
 
 import polars as pl
 import pytest
-from helpers import CDM, stage_demo_as, write_export
+from helpers import (
+    CDM,
+    assert_same_pre_meds,
+    run_pre_meds_stage,
+    stage_demo_as,
+    write_export,
+)
 from omop_run import run_omop
 
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS
@@ -75,9 +81,14 @@ def _stage(version: str, raw: Path) -> None:
     write_export(devices, CDM[version]["device_exposure"], raw / "device_exposure.csv")
 
 
-@pytest.fixture(scope="module", params=SUPPORTED_OMOP_VERSIONS)
-def devices(request, tmp_path_factory) -> pl.DataFrame:
-    version = request.param
+#: The version run through the whole ETL; the others give the same pre-MEDS tables, so the same events
+#: (`test_every_version_gives_the_same_pre_meds_tables`).
+VERSION = "5.4"
+
+
+@pytest.fixture(scope="module")
+def devices(tmp_path_factory) -> pl.DataFrame:
+    version = VERSION
     tmp = tmp_path_factory.mktemp(f"devices_{version}")
     _stage(version, tmp / "raw")
     run_omop(
@@ -116,3 +127,19 @@ def test_each_exposures_quantity_is_counted_once(devices):
         quantities
     )
     assert devices["numeric_value"].sum() == sum(quantities)
+
+
+@pytest.mark.parametrize("version", sorted(set(SUPPORTED_OMOP_VERSIONS) - {VERSION}))
+def test_every_version_gives_the_same_pre_meds_tables(tmp_path: Path, version):
+    """The device_exposure columns staged are the same in every CDM version: so are the pre-MEDS tables, and the
+    events the tests above check for VERSION (`helpers.assert_same_pre_meds`)."""
+    pre_meds = {}
+    for v in (version, VERSION):
+        _stage(v, tmp_path / f"raw_{v}")
+        pre_meds[v] = run_pre_meds_stage(
+            tmp_path / f"raw_{v}", tmp_path / f"pre_meds_{v}", omop_version=v
+        )
+    assert pl.read_parquet(pre_meds[version] / "device_exposure.parquet").height == len(
+        EXPOSURES
+    )
+    assert_same_pre_meds(pre_meds[version], pre_meds[VERSION])

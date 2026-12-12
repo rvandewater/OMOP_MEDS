@@ -14,7 +14,13 @@ from pathlib import Path
 import polars as pl
 import pytest
 import yaml
-from helpers import stage_local_demo_omop, stage_visit_details
+from helpers import (
+    VISIT_DETAIL_SEGMENTS,
+    assert_same_pre_meds,
+    run_pre_meds_stage,
+    stage_local_demo_omop,
+    stage_visit_details,
+)
 from omegaconf import OmegaConf
 from omop_schema.utils import get_schema_loader
 from omop_run import run_omop
@@ -197,11 +203,12 @@ def _stage_ends_before_starts(version: str, raw: Path) -> pl.DataFrame:
     )
 
 
-@pytest.mark.parametrize(
-    "version, mode",
-    [(v, "false") for v in SUPPORTED_OMOP_VERSIONS]
-    + [("5.4", "true"), ("5.4", "auto")],
-)
+#: The version run through the whole ETL; the others give the same pre-MEDS tables, so the same events
+#: (`test_every_version_corrects_the_ends_alike`).
+VERSION = "5.4"
+
+
+@pytest.mark.parametrize("version, mode", [(VERSION, m) for m in list(MODES)])
 def test_no_visit_ends_before_it_starts(tmp_path: Path, version, mode):
     cases = _stage_ends_before_starts(version, tmp_path / "raw")
     run_omop(
@@ -232,6 +239,26 @@ def test_no_visit_ends_before_it_starts(tmp_path: Path, version, mode):
         assert staged.select((pl.col("start").dt.time() == pl.time(10)).all()).item(), (
             table
         )
+
+
+@pytest.mark.parametrize("version", sorted(set(SUPPORTED_OMOP_VERSIONS) - {VERSION}))
+def test_every_version_corrects_the_ends_alike(tmp_path: Path, version):
+    """The visit and visit_detail columns staged are the same in every CDM version (pre-MEDS gives the visit
+    columns 5.4 renamed their 5.4 names): so are the pre-MEDS tables, and the events
+    `test_no_visit_ends_before_it_starts` checks for VERSION (`helpers.assert_same_pre_meds`)."""
+    pre_meds = {}
+    for v in (version, VERSION):
+        _stage_ends_before_starts(v, tmp_path / f"raw_{v}")
+        pre_meds[v] = run_pre_meds_stage(
+            tmp_path / f"raw_{v}",
+            tmp_path / f"pre_meds_{v}",
+            omop_version=v,
+            midnight_is_unknown_time="false",
+        )
+    assert pl.read_parquet(pre_meds[version] / "visit_detail.parquet").height == len(
+        VISIT_DETAIL_SEGMENTS
+    )
+    assert_same_pre_meds(pre_meds[version], pre_meds[VERSION])
 
 
 #: Visits whose times a site takes from extension columns (`start_datetime_cols`, `end_datetime_cols`), relative to
