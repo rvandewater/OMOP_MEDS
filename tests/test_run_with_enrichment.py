@@ -12,13 +12,12 @@ resources hold no ICD or LOINC codes, so the packs cover two of their local MIMI
 made-up titles and parents. suMEDS reads `vocabulary_id//concept_code` codes the same way for every vocabulary.
 """
 
-import shutil
 from pathlib import Path
 
 import polars as pl
 import pyarrow.parquet as pq
 import pytest
-from helpers import stage_local_demo_omop
+from helpers import stage_local_demo_omop, writable_copy
 from sumeds.cli import enrich_main
 from sumeds.testing.contracts import EnrichmentContract
 
@@ -51,6 +50,12 @@ class TestEnrichment(EnrichmentContract):
     @classmethod
     def raw_dir(cls, tmp_path_factory) -> Path:
         return stage_local_demo_omop(tmp_path_factory.mktemp("raw") / "raw_input")
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def plain_output(cls, local_demo_run) -> Path:
+        """The contract's plain ETL (`skip_stages=[sumeds_enrich]` over `raw_dir`'s demo resources): shared."""
+        return local_demo_run.out
 
     def test_enrichment_extends_exactly_the_pack_codes_and_keeps_the_omop_columns(
         self, plain_output: Path, enriched_output: Path
@@ -87,8 +92,7 @@ class TestEnrichment(EnrichmentContract):
         ontology_source: Path,
     ):
         """Without a record in dataset.json, `suMEDS-enrich OUTPUT_DIR` needs the rules."""
-        root = tmp_path / "plain"
-        shutil.copytree(plain_output, root)
+        root = writable_copy(plain_output, tmp_path / "plain")
         retry = [
             str(root),
             "--rules",

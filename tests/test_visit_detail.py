@@ -1,12 +1,10 @@
 """visit_detail segments (ICU stays, ward transfers) become `VISIT_DETAIL//...//start` and `//end` events."""
 
 from datetime import time
-from pathlib import Path
 
 import polars as pl
 import pytest
-from helpers import CARE_SITES, VISIT_DETAIL_SEGMENTS, stage_visit_details
-from omop_run import run_omop
+from helpers import CARE_SITES, VISIT_DETAIL_SEGMENTS
 
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS
 from OMOP_MEDS.postcheck import read_events
@@ -15,14 +13,12 @@ ICU = "VISIT_DETAIL//Visit//OMOP4822460"
 
 
 @pytest.mark.parametrize("version", SUPPORTED_OMOP_VERSIONS)
-def test_visit_detail_segments_become_start_and_end_events(tmp_path: Path, version):
-    segments = stage_visit_details(version, tmp_path / "raw")
-    cohort = tmp_path / "out"
-    run_omop(
-        cohort,
-        tmp_path / "raw",
-        "skip_stages=[sumeds_enrich]",
-        env={"OMOP_VERSION": version},
+def test_visit_detail_segments_become_start_and_end_events(visit_details_run, version):
+    # The run of `stage_visit_details(version)` as `version`, shared with test_omop_versions.
+    run = visit_details_run(version)
+    raw, cohort = run.raw, run.out
+    segments = pl.read_csv(raw / "visit_detail.csv", infer_schema=False).with_columns(
+        pl.col("visit_occurrence_id", "person_id").cast(pl.Int64)
     )
     events = read_events(cohort)
 
@@ -44,7 +40,7 @@ def test_visit_detail_segments_become_start_and_end_events(tmp_path: Path, versi
     assert details.filter(pl.col("code").str.starts_with(unmapped)).height == 2
     # A segment coded IP is no admission: Visit//IP//start counts the IP visits only.
     n_ip_visits = (
-        pl.read_csv(tmp_path / "raw" / "visit_occurrence.csv", infer_schema=False)
+        pl.read_csv(raw / "visit_occurrence.csv", infer_schema=False)
         .filter(pl.col("visit_concept_id") == "9201")
         .height
     )

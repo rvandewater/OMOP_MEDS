@@ -576,15 +576,16 @@ def _meds_events(root: Path) -> pl.DataFrame:
     return read_events(root)
 
 
-def test_batched_pre_meds_output_converts_like_unbatched(tmp_path: Path):
+def test_batched_pre_meds_output_converts_like_unbatched(
+    tmp_path: Path, local_demo_run
+):
     # MEDS-Extract >= 0.7 only reads `<table>/*.parquet` or `<table>.parquet`; the pre-0.7 batched layout
     # (`<table>.parquet/`) made the whole run fail with "No source files found for prefix 'observation'".
-    unbatched_raw = stage_local_demo_omop(tmp_path / "raw_unbatched")
+    # Unbatched: the shared run of the same demo resources with the default options.
     batched_raw = stage_local_demo_omop(tmp_path / "raw_batched")
     _shard_as_parquet(batched_raw, "observation", n_shards=3)
 
     skip = "skip_stages=[sumeds_enrich]"
-    run_omop(tmp_path / "unbatched", unbatched_raw, skip)
     # Keep the pre-MEDS tables, which the spec deletes after a successful run by default.
     batching = [
         "cleanup_intermediates=false",
@@ -594,7 +595,7 @@ def test_batched_pre_meds_output_converts_like_unbatched(tmp_path: Path):
     run_omop(tmp_path / "batched", batched_raw, skip, overrides)
 
     assert (tmp_path / "batched" / PRE_MEDS_STAGE / "observation").is_dir()
-    unbatched = _meds_events(tmp_path / "unbatched")
+    unbatched = _meds_events(local_demo_run.out)
     batched = _meds_events(tmp_path / "batched")
     assert batched.height == unbatched.height > 0
     assert _sorted(batched).equals(_sorted(unbatched.select(batched.columns)))

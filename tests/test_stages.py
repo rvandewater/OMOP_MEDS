@@ -51,10 +51,9 @@ def raw(tmp_path_factory) -> Path:
 
 
 @pytest.fixture(scope="module")
-def plain_cohort(tmp_path_factory, raw: Path) -> Path:
-    cohort = tmp_path_factory.mktemp("plain") / "MEDS_cohort"
-    run_omop(cohort, raw, "skip_stages=[sumeds_enrich]")
-    return cohort
+def plain_cohort(local_demo_run) -> Path:
+    """The ETL over the same demo resources as `raw`, with the default options (shared)."""
+    return local_demo_run.out
 
 
 def _events(cohort: Path) -> pl.DataFrame:
