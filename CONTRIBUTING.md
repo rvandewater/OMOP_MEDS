@@ -33,6 +33,12 @@ HYDRA_FULL_ERROR=1 pytest src/ tests/ --doctest-modules -n auto --dist loadfile 
 `-n auto --dist loadfile` (pytest-xdist, in the `tests` extra) runs the test files in parallel, one worker per core;
 drop it to run them one after another.
 
+A full ETL run takes 10-30 s, most of the suite's time, so tests share them. Tests that read the output of the same
+input and options use one run per session, also across workers (`tests/conftest.py`: `local_demo_run`,
+`visit_details_run`; its output is read-only). A test of behaviour that does not depend on the OMOP version runs the
+whole ETL in one version and checks that the others give the same pre-MEDS tables (`assert_same_pre_meds` in
+`tests/helpers.py`). Reuse these before adding a run.
+
 The two end-to-end tests run the full ETL over downloaded data:
 
 - `pytest -m synthea` uses OHDSI's [Synthea27Nj](https://github.com/OHDSI/EunomiaDatasets) sample: 28 synthetic

@@ -7,7 +7,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from meds import CodeMetadataSchema
-from helpers import DEMO_RESOURCES_DIR, stage_local_demo_omop
+from helpers import DEMO_RESOURCES_DIR
 from omop_run import run_omop
 
 from OMOP_MEDS import __version__
@@ -110,17 +110,12 @@ def assert_demo_cohort(
 
 
 @pytest.fixture(scope="module")
-def local_demo_cohort(tmp_path_factory) -> Path:
-    """Run the ETL once over the checked-in demo resources and return the MEDS cohort directory.
+def local_demo_cohort(local_demo_run) -> Path:
+    """The MEDS cohort of the ETL over the checked-in demo resources (`conftest.local_demo_run`, shared).
 
     The plain ETL output: tests/test_run_with_enrichment.py runs the suMEDS stage, offline.
     """
-    raw_input_dir = stage_local_demo_omop(
-        tmp_path_factory.mktemp("local_demo_input") / "raw_input"
-    )
-    cohort = tmp_path_factory.mktemp("local_demo_output") / "MEDS_cohort"
-    run_omop(cohort, raw_input_dir, "skip_stages=[sumeds_enrich]")
-    return cohort
+    return local_demo_run.out
 
 
 @pytest.fixture(scope="module")
