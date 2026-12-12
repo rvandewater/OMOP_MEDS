@@ -6,6 +6,8 @@ own. Under pytest-xdist every worker is a process of its own, with its own sessi
 that asks for a run makes it, under a file lock, in a directory all workers of the session share, and the others
 wait for it and read it. Its input and output are made read-only: copy them (`helpers.writable_copy`) to change
 anything.
+
+Under `--dist loadfile`, the modules that run the ETL also start first (`pytest_collection_modifyitems`).
 """
 
 import fcntl
@@ -97,3 +99,51 @@ def visit_details_run(shared_etl_run) -> Callable[[str], SharedRun]:
         )
 
     return run
+
+
+# --- scheduling under pytest-xdist --------------------------------------------------------------------------------
+
+#: The fixtures that run the ETL (or wait for a shared run).
+ETL_FIXTURES = {"shared_etl_run", "local_demo_run", "visit_details_run"}
+#: The modules that run the ETL most (three to five runs each), heaviest first: they start first. Other modules
+#: that run it follow, then the rest. A module missing here only starts later.
+HEAVIEST_MODULES = (
+    "test_end_before_start.py",
+    "test_run_with_enrichment.py",
+    "test_record_type_leak_guard.py",
+    "test_spec_joins.py",
+    "test_stages.py",
+    "test_unknown_midnight.py",
+    "test_visit_specialty.py",
+    "test_visit_context.py",
+)
+
+
+def _runs_the_etl(item: pytest.Item) -> bool:
+    if not isinstance(item, pytest.Function):  # doctests
+        return False
+    return (
+        hasattr(item.module, "run_omop")
+        or bool(ETL_FIXTURES & set(item.fixturenames))
+        or hasattr(item.cls, "run_etl")
+    )
+
+
+def pytest_configure(config):
+    # `--dist loadfile` hands out the modules with the most tests first; the modules that run the ETL, with few
+    # tests but most of the time, would come last and keep a few workers busy long after the others are done.
+    # Keep the collection order instead, which `pytest_collection_modifyitems` starts with those modules.
+    if getattr(config.option, "dist", "no") == "loadfile":
+        config.option.loadscopereorder = False
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    etl_modules = {item.path for item in items if _runs_the_etl(item)}
+
+    def rank(item: pytest.Item) -> int:
+        if item.path.name in HEAVIEST_MODULES:
+            return HEAVIEST_MODULES.index(item.path.name)
+        return len(HEAVIEST_MODULES) + (item.path not in etl_modules)
+
+    # Stable: each module's tests keep their order.
+    items.sort(key=rank)

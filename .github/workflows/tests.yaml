@@ -40,7 +40,8 @@ jobs:
       #              run test suite
       #----------------------------------------------
       # In parallel (pytest-xdist, one worker per core); `loadfile` keeps each module on one worker, so a module's
-      # shared ETL fixture runs once. Synthea and PhysioNet have their own jobs below.
+      # ETL fixture runs once, and tests/conftest.py starts the modules that run the ETL first and runs the ETL
+      # runs several modules share once for all workers. Synthea and PhysioNet have their own jobs below.
       - name: Run tests
         run: |
           pytest src/ tests/ -v --doctest-modules --cov=src --junitxml=junit.xml -n auto --dist loadfile \
