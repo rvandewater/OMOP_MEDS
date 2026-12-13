@@ -85,6 +85,47 @@ Then read `/tmp/meds_debug/.logs/pipeline.log` for warnings such as `No files fo
 `No function needed for <table>`, and check `metadata/dataset.json` (`tables_converted`,
 `tables_present_not_converted`, `missing_vocabulary_tables`).
 
+## Rebuild with the settings of a build
+
+Some settings of a build come from its input data, so a build of a subset of that input (a few persons, one
+patient), or of more data from the same source, would derive them differently:
+
+- with [`midnight_is_unknown_time: auto`](times.md#midnight-times-midnight_is_unknown_time), which midnights are
+    unknown times: a type concept with fewer than 1,000 rows is judged with its whole column, so a small input judges
+    fewer type concepts on their own;
+- with [`source_value_fallback`](../reference/codes.md#source-values-omop_table_source), which source values are frequent
+    enough to become codes: at least `source_value_min_count` rows over the whole table.
+
+`reference_dataset` takes them from an earlier build instead:
+
+```bash
+meds-extract-run spec=OMOP output_dir=$SUBSET_MEDS_DIR do_download=false input_dir=$SUBSET_OMOP_DIR \
+	"overrides=['++stage_cfg.reference_dataset=$MEDS_DIR/metadata/dataset.json']"
+```
+
+The run then:
+
+- takes the reference's recorded [options](../reference/options.md#omop_pre_meds), but `limit_subjects`,
+    `limit_subjects_seed`, `pre_meds_config` and the batching options, which are the run's own. An option left at
+    its default takes the reference's value. One set to a third value (neither the default nor the reference's) is
+    kept with a warning, except `midnight_is_unknown_time`, `source_value_fallback` and `source_value_min_count`,
+    which stop the run: the reference's decisions would not apply;
+- applies the reference's `midnight_decisions` verbatim, without profiling its own input: a type concept the
+    reference did not judge on its own takes its column's decision, and a column it did not judge keeps its
+    midnights, as in the reference;
+- codes by the source values the reference kept (`metadata/omop_meds/source_values.parquet`, see
+    [Provenance](provenance.md#what-datasetjson-records)), without counting them in its own input;
+- compares its input's `vocabulary_version`, its configs' `config_sha256` and the OMOP_MEDS version with the
+    reference's, and warns when they differ: codes, descriptions and `source_value_vocabularies` lookups come from
+    the input's own concept tables, and the pre-MEDS rules from its configs. With
+    `'++stage_cfg.reference_strict=true'` it stops instead, also when the reference recorded no source values (a
+    build before this option);
+- records the reference in its own `dataset.json` (`omop_meds.reference`: the hash of the reference's
+    `dataset.json`, its `dataset_name`, `dataset_version` and OMOP_MEDS version; never its path).
+
+A subset converted this way has the events the reference has for the same persons. Pass the same site
+`pre_meds_config` as the reference, if it had one: the strict check compares the hash of the configs.
+
 ## Intermediate outputs and resuming
 
 **By default, a successful run keeps only the MEDS cohort**: `data/` and `metadata/`, with the run's logs in

@@ -53,7 +53,16 @@ beyond what the OMOP_MEDS version implies:
 - `placeholder_values`, `placeholder_ids` and `placeholder_cols` (per table): the
     [placeholders](../reference/options.md#placeholder-values-and-ids) a site pre-MEDS config set (only if set);
 - `midnight_decisions`: with `midnight_is_unknown_time: auto`, the decision for each `<x>_datetime` column and type
-    concept (see [Date-only and midnight times](times.md#midnight-times-midnight_is_unknown_time));
+    concept (see [Date-only and midnight times](times.md#midnight-times-midnight_is_unknown_time)); the decision
+    with `type_concept_id` null is the column's, for every type concept without one of its own;
+- `source_values_file`: with `source_value_fallback` (and `source_value_min_count` above 1), the file under
+    `metadata/` that lists the source values the build kept, per table (`omop_meds/source_values.parquet`, columns
+    `table` and `source_value`, no counts). They are the texts of the build's `OMOP_<table>_SOURCE//<text>` codes,
+    each with at least `source_value_min_count` rows over the whole table, so protect the file like `codes.parquet`;
+    with `limit_subjects` it may list values the sampled persons do not have;
+- `reference`: with [`reference_dataset`](index.md#rebuild-with-the-settings-of-a-build), the build it took its
+    settings from: the sha256 of its `dataset.json`, its `dataset_name`, `dataset_version` and
+    `omop_meds_version`;
 - `splits`: the split fractions, `seed`, `n_subjects_per_shard` and `external_splits` (whether external splits were
     given);
 - `tables_passed_through`: the tables the spec reads that have no pre-MEDS config, written as read (such as
@@ -172,6 +181,10 @@ A build is reproducible from the same input, the versions in `dataset.json` and 
 versions when you install (`pip install OMOP_MEDS==<omop_meds_version>`, which pins compatible MEDS-Extract and
 suMEDS ranges), and pass the same options. `custom_config: true` tells you the build used a modified spec or
 pre-MEDS config; keep that config with the dataset, as `config_sha256` identifies it but cannot restore it.
+
+The settings a build derives from its data, its `midnight_is_unknown_time: auto` decisions and the source values it
+kept, depend on the whole input: to convert a subset or more data with them, build
+[with the reference's settings](index.md#rebuild-with-the-settings-of-a-build) (`reference_dataset`).
 
 !!! warning "What is not detected"
 
