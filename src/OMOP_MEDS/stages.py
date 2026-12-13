@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 PRE_MEDS_STAGE = "omop_pre_meds"
 CODES_METADATA_STAGE = "omop_codes_metadata"
 #: The extension columns that exist only for an `omop_pre_meds` option: with the option off they hold no value, and
-#: `omop_codes_metadata` leaves them out of the data (`OMOP_MEDS.utils.drop_empty_columns`).
+#: `omop_codes_metadata` leaves them out of the data (`OMOP_MEDS.data_shards.finish_data_shards`).
 OPTION_COLUMNS: dict[str, tuple[str, ...]] = {
     "record_type": ("record_type",),
     "visit_specialty": ("visit_specialty",),
@@ -645,13 +645,6 @@ def _codes_metadata(cfg: DictConfig) -> None:
             [*(["visit_specialty"] if on_all_events else []), *map(str, visit_columns)]
         )
     )
-    if visit_columns:
-        from .utils import fill_visit_columns
-
-        filled = fill_visit_columns(cohort_dir, visit_columns)
-        for column, n in filled.items():
-            logger.info(f"Gave {n:,} more events their visit's {column}.")
-        visit_columns = list(filled)
     settings_fp = pre_MEDS_dir / SETTINGS_FILE
     options = json.loads(settings_fp.read_text()) if settings_fp.is_file() else {}
     off_columns = [
@@ -660,9 +653,18 @@ def _codes_metadata(cfg: DictConfig) -> None:
         if not options.get(option, PRE_MEDS_DEFAULTS[option])
         for c in columns
     ]
-    from .utils import drop_empty_columns
+    from .data_shards import finish_data_shards
 
-    left_out = drop_empty_columns(cohort_dir, off_columns)
+    # One parallel rewrite of the data shards, resumable from the stage's own folder.
+    filled, left_out = finish_data_shards(
+        cohort_dir,
+        visit_columns,
+        off_columns,
+        work_dir=Path(cfg.output_dir) / CODES_METADATA_STAGE,
+    )
+    for column, n in filled.items():
+        logger.info(f"Gave {n:,} more events their visit's {column}.")
+    visit_columns = list(filled)
     if left_out:
         logger.info(f"Left out the columns of options that are off: {left_out}.")
     note_texts = None
