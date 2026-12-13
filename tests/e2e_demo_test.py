@@ -142,13 +142,14 @@ def test_local_e2e_demo_resources(local_demo_cohort: Path):
     assert settings["meds_transforms_version"]
     assert not any(k.startswith("pre_meds_") for k in settings)
     # Every option is recorded, so a build can be traced to its settings; only batching and paths are not
-    # (`pre_meds_*`, `athena_csv_dir`, recorded as `athena_fallback`), and `tables_to_ignore` only as its
+    # (`pre_meds_*`, `athena_csv_dir`, recorded as `athena_fallback`, `reference_dataset`, as `reference` only with
+    # one), and `tables_to_ignore` only as its
     # difference from the default. A new option that is not recorded fails here.
     options = {
         k
         for k in PRE_MEDS_DEFAULTS.keys() | CODES_METADATA_DEFAULTS.keys()
         if not k.startswith("pre_meds_")
-        and k not in ("tables_to_ignore", "athena_csv_dir")
+        and k not in ("tables_to_ignore", "athena_csv_dir", "reference_dataset")
     }
     assert not options - settings.keys(), (
         f"options not in dataset.json: {options - settings.keys()}"

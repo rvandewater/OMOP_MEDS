@@ -467,6 +467,20 @@ def write_frequent_source_values(
     )
 
 
+def write_reference_source_values(
+    source_values: pl.DataFrame, fp: Path, table: str
+) -> None:
+    """Write to `fp` the source values of `table` a reference build kept (`OMOP_MEDS.reference`), in place of
+    `write_frequent_source_values`. Only their count is logged, never a value."""
+    values = source_values.filter(pl.col("table") == table).select(SOURCE_VALUE)
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    values.write_parquet(fp)
+    logger.info(
+        f"{table}: rows without a concept are coded by one of the {values.height:,} source values the reference "
+        "kept; others stay UNK."
+    )
+
+
 def source_value_vocabularies(
     option: Mapping | None, preprocessors: Mapping, omop_version: str
 ) -> dict[str, list[str]]:
@@ -539,8 +553,23 @@ def main(cfg: DictConfig) -> None:
     `cfg` holds the options of the `omop_pre_meds` stage (`OMOP_MEDS.stages.pre_meds_config`). The OMOP tables
     may also be in the one directory below `raw_input_dir` with a person table, and carry the MIMIC-IV OMOP
     demo's `2b_` prefix. Every table in `cfg.required_tables` is written, empty if the input has no rows for
-    it, so that a MESSY spec listing it finds it.
+    it, so that a MESSY spec listing it finds it. With `cfg.reference_dataset`, the reference build's options,
+    `midnight_is_unknown_time: auto` decisions and kept source values are applied (`OMOP_MEDS.reference`).
     """
+    reference = None
+    if cfg.get("reference_dataset"):
+        from .reference import load_reference, reference_options
+        from .stages import PRE_MEDS_DEFAULTS
+
+        reference = load_reference(cfg.reference_dataset)
+        logger.info(
+            f"Building with the settings of the reference build {reference.dataset.get('dataset_name')} "
+            f"{reference.dataset.get('dataset_version')}."
+        )
+        options = {k: cfg[k] for k in PRE_MEDS_DEFAULTS if k in cfg}
+        cfg = OmegaConf.merge(
+            cfg, reference_options(options, reference, PRE_MEDS_DEFAULTS)
+        )
 
     omop_version = normalize_omop_version(
         cfg.get("omop_version") or dataset_info.omop_version
@@ -604,6 +633,23 @@ def main(cfg: DictConfig) -> None:
             "source_value_fallback=true: rows without any concept are coded by their source value, "
             f"OMOP_<table>_SOURCE//<text>, if at least {source_value_min_count} such rows of their table have it."
         )
+    # With a reference, the source values it kept, instead of those frequent enough in this input.
+    reference_source_values = None
+    if reference is not None and source_value_fallback and source_value_min_count > 1:
+        reference_source_values = reference.source_values()
+        if reference_source_values is None:
+            message = (
+                "reference_dataset: the reference recorded no kept source values (omop_meds.source_values_file, "
+                "written from the release after 0.7.1)"
+            )
+            if cfg.get("reference_strict", False):
+                raise ValueError(f"{message} (reference_strict=true).")
+            logger.warning(f"{message}: they are counted on this input instead.")
+        else:
+            logger.info(
+                f"source_value_fallback: coding by the {reference_source_values.height:,} source values the "
+                "reference kept, not by their counts in this input."
+            )
     # Per table, the rules of `auto` mode; None nulls every midnight (True), and False keeps them all.
     midnight_rules: dict[str, dict] | None = None
     # Each event's provenance, its `*_type_concept_id`, as the `record_type` column (on by default).
@@ -1038,9 +1084,28 @@ def main(cfg: DictConfig) -> None:
         batch_input_rows=int(cfg["pre_meds_batch_input_rows"]),
     )
 
+    if reference_source_values is not None:
+        # Every table's list, also of the tables this input lacks, so that this build records the reference's.
+        for table in reference_source_values["table"].unique().sort():
+            write_reference_source_values(
+                reference_source_values, source_values_fp(table), table
+            )
+
     # Decisions of an earlier `auto` run describe that run's tables only.
     (MEDS_input_dir / DECISIONS_FILE).unlink(missing_ok=True)
-    if midnight_is_unknown_time == "auto":
+    if midnight_is_unknown_time == "auto" and reference is not None:
+        # The reference's decisions, verbatim: profiling this input would judge a subset's few rows on their own.
+        from .reference import describe_reference_rules, rules_from_decisions
+
+        midnight_rules = rules_from_decisions(reference.midnight_decisions)
+        write_decisions(MEDS_input_dir, reference.midnight_decisions)
+        logger.info(
+            "midnight_is_unknown_time=auto, with the reference's decisions (a type concept it did not judge takes "
+            "its column's decision; a column it did not judge keeps its midnights):"
+        )
+        for line in describe_reference_rules(midnight_rules):
+            logger.info(f"  {line}")
+    elif midnight_is_unknown_time == "auto":
         midnight_rules = decide_unknown_midnights(
             OMOP_input_dir,
             MEDS_input_dir,
@@ -1643,6 +1708,8 @@ def main(cfg: DictConfig) -> None:
             source_value_fallback
             and source_value_cols
             and (values_fp := source_values_fp(tbl_prefix)) is not None
+            # With a reference, its lists are written above.
+            and reference_source_values is None
         ):
             write_frequent_source_values(
                 data_loader.iter_table_batches(tbl_prefix, in_fp),

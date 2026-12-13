@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 PRE_MEDS_STAGE = "omop_pre_meds"
 CODES_METADATA_STAGE = "omop_codes_metadata"
 #: The extension columns that exist only for an `omop_pre_meds` option: with the option off they hold no value, and
-#: `omop_codes_metadata` leaves them out of the data (`OMOP_MEDS.utils.drop_empty_columns`).
+#: `omop_codes_metadata` leaves them out of the data (`OMOP_MEDS.data_shards.finish_data_shards`).
 OPTION_COLUMNS: dict[str, tuple[str, ...]] = {
     "record_type": ("record_type",),
     "visit_specialty": ("visit_specialty",),
@@ -180,6 +180,15 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     # in the split of their events. Off: the text is not even kept in the pre-MEDS note table (unless the
     # `nlp_features` or a site spec read it). The notes/ folder holds identifying text: protect it like the export.
     "note_text_output": False,
+    # The metadata/dataset.json of an earlier build, to build with its settings (see `OMOP_MEDS.reference`): its
+    # recorded options (an option left at its default takes the reference's value; another value than both is kept
+    # with a warning, or is an error for midnight_is_unknown_time, source_value_fallback and
+    # source_value_min_count), its midnight_is_unknown_time=auto decisions verbatim and its kept source values,
+    # instead of deriving them from this input. Its path is not recorded, only the hash of the file.
+    "reference_dataset": None,
+    # With reference_dataset, stop when the input's vocabulary_version, the configs' config_sha256 or the OMOP_MEDS
+    # version differ from the reference's, or the reference recorded no kept source values; else warn.
+    "reference_strict": False,
     # Batched pre-MEDS processing of very large tables (docs: convert/large-datasets.md).
     "pre_meds_chunked_tables": ["measurement", "observation", "note", "note_nlp"],
     "pre_meds_batching_row_threshold": 10_000_000,
@@ -261,6 +270,8 @@ def _pre_meds(cfg: DictConfig) -> None:
     for key in ("tables_to_ignore", "pre_meds_chunked_tables"):
         options[key] = list(options[key])
     spec = MessyConfig.load(cfg.MESSY_config_fp)
+    if options["reference_dataset"]:
+        options = _apply_reference(cfg, out_dir, options, spec)
     _check_extension_columns(spec, _stage_options(cfg, "finalize_MEDS_metadata") or {})
     # The spec's join targets (`_table: joins:`) without a preprocessor, such as provider, are written as read.
     join_keys: dict[str, list[list[str]]] = {}
@@ -282,6 +293,34 @@ def _pre_meds(cfg: DictConfig) -> None:
         )
     )
     _write_settings(cfg, out_dir, options, spec)
+
+
+def _apply_reference(
+    cfg: DictConfig, out_dir: Path, options: dict[str, Any], spec: Any
+) -> dict[str, Any]:
+    """The run's options with the reference build's (`OMOP_MEDS.reference.reference_options`), after comparing
+    the input's vocabulary version, the configs and the OMOP_MEDS version with the reference's (`check_reference`)
+    before any work."""
+    from . import __version__, dataset_info
+    from .omop_versions import normalize_omop_version
+    from .reference import check_reference, load_reference, reference_options
+
+    reference = load_reference(options["reference_dataset"])
+    options = reference_options(options, reference, PRE_MEDS_DEFAULTS)
+    omop_version = normalize_omop_version(
+        options["omop_version"] or dataset_info.omop_version
+    )
+    run = {
+        "omop_meds_version": __version__,
+        "vocabulary_version": _input_provenance(
+            Path(cfg.input_dir), out_dir, omop_version, ()
+        ).get("vocabulary_version"),
+        **_custom_config(
+            Path(spec.source_fp), omop_version, options["pre_meds_config"]
+        ),
+    }
+    check_reference(reference, run, bool(options["reference_strict"]))
+    return options
 
 
 def _check_extension_columns(spec: Any, finalize_options: dict) -> None:
@@ -333,7 +372,8 @@ def _write_settings(
 ) -> None:
     """Write `SETTINGS_FILE`: what of this run is not implied by the OMOP_MEDS version.
 
-    That is the options but batching and the site config path (`pre_meds_*`), with the resolved OMOP
+    That is the options but batching, the site config path (`pre_meds_*`) and the reference's path (only its
+    hash and version, as `reference`), with the resolved OMOP
     version and `tables_to_ignore` as its difference from the default; the input's tables and source and
     vocabulary versions (`_input_provenance`); the tables of the spec written as read; the registered spec
     (`_registered_spec`); the split settings; and a hash of the configs used (`_custom_config`).
@@ -346,6 +386,7 @@ def _write_settings(
         normalize_omop_version,
     )
     from .pre_meds import METADATA_TABLES, optional_tables_off
+    from .reference import load_reference
     from .unknown_times import read_decisions
 
     omop_version = normalize_omop_version(
@@ -372,6 +413,9 @@ def _write_settings(
             Path(spec.source_fp), omop_version, options["pre_meds_config"]
         ),
         "splits": _split_settings(cfg),
+        "reference": load_reference(options["reference_dataset"]).provenance()
+        if options["reference_dataset"]
+        else {},
         "midnight_decisions": read_decisions(out_dir) or [],
         "datetime_cols": _datetime_cols(omop_version, options["pre_meds_config"]),
         **_placeholders(omop_version, options["pre_meds_config"]),
@@ -390,7 +434,7 @@ def _write_settings(
         k: v
         for k, v in settings.items()
         if not k.startswith("pre_meds_")
-        and k != "tables_to_ignore"
+        and k not in ("tables_to_ignore", "reference_dataset")
         # Every option is recorded, an empty one too; other empty values are left out.
         and (k in PRE_MEDS_DEFAULTS or v not in ([], {}))
     }
@@ -682,13 +726,6 @@ def _codes_metadata(cfg: DictConfig) -> None:
             [*(["visit_specialty"] if on_all_events else []), *map(str, visit_columns)]
         )
     )
-    if visit_columns:
-        from .utils import fill_visit_columns
-
-        filled = fill_visit_columns(cohort_dir, visit_columns)
-        for column, n in filled.items():
-            logger.info(f"Gave {n:,} more events their visit's {column}.")
-        visit_columns = list(filled)
     settings_fp = pre_MEDS_dir / SETTINGS_FILE
     options = json.loads(settings_fp.read_text()) if settings_fp.is_file() else {}
     off_columns = [
@@ -697,9 +734,18 @@ def _codes_metadata(cfg: DictConfig) -> None:
         if not options.get(option, PRE_MEDS_DEFAULTS[option])
         for c in columns
     ]
-    from .utils import drop_empty_columns
+    from .data_shards import finish_data_shards
 
-    left_out = drop_empty_columns(cohort_dir, off_columns)
+    # One parallel rewrite of the data shards, resumable from the stage's own folder.
+    filled, left_out = finish_data_shards(
+        cohort_dir,
+        visit_columns,
+        off_columns,
+        work_dir=Path(cfg.output_dir) / CODES_METADATA_STAGE,
+    )
+    for column, n in filled.items():
+        logger.info(f"Gave {n:,} more events their visit's {column}.")
+    visit_columns = list(filled)
     if left_out:
         logger.info(f"Left out the columns of options that are off: {left_out}.")
     note_texts = None
@@ -746,7 +792,9 @@ def record_provenance(
     specialty (`visit_specialty_on_all_events`), the columns every event of a visit got from its start event
     (`visit_columns_on_all_events`) and the columns of options that are off, which the data leaves out
     (`columns_left_out`; they are also removed from the `*_columns` lists MEDS-Extract wrote) and, with
-    `note_text_output`, the counts `OMOP_MEDS.utils.write_note_texts` returned (`note_texts`). A build without
+    `note_text_output`, the counts `OMOP_MEDS.utils.write_note_texts` returned (`note_texts`). With
+    `source_value_fallback`, the kept source values are written to `metadata/omop_meds/source_values.parquet`
+    (`persist_source_values`), named by `source_values_file`. A build without
     `dataset_version=` is
     versioned by the input's `cdm_release_date`. Other keys are kept, and a re-run gives the same file.
 
@@ -784,6 +832,8 @@ def record_provenance(
             f"No {settings_fp} from {PRE_MEDS_STAGE}: recording the versions only."
         )
         record = {"omop_meds_version": __version__}
+    if source_values := persist_source_values(cohort_dir, pre_MEDS_dir, record):
+        record["source_values_file"] = source_values
     record |= {
         "meds_extract_version": version("MEDS_extract"),
         "meds_transforms_version": version("MEDS_transforms"),
@@ -812,6 +862,51 @@ def record_provenance(
     tmp_fp = dataset_fp.with_name(f".{dataset_fp.name}.tmp")
     tmp_fp.write_text(json.dumps(dataset))
     os.replace(tmp_fp, dataset_fp)
+
+
+def persist_source_values(
+    cohort_dir: Path, pre_MEDS_dir: Path, settings: dict[str, Any]
+) -> str | None:
+    """Write the source values `source_value_fallback` kept (`OMOP_MEDS.pre_meds.write_frequent_source_values`,
+    per table) to `metadata/<SOURCE_VALUES_FILE>` (columns `table`, `source_value`), where a rebuild with
+    `reference_dataset` reads them; the pre-MEDS copies are deleted with the intermediate outputs. Returns its path
+    relative to `metadata/`, or None (and removes an earlier one) when the build kept no list: without the
+    fallback, or with `source_value_min_count` 1, which keeps every value.
+
+    The values are the text of the build's `OMOP_<table>_SOURCE//<text>` codes, each one at least
+    `source_value_min_count` rows of its table have; no row counts are written.
+    """
+    import polars as pl
+
+    from .pre_meds import SOURCE_VALUES_DIR
+    from .pre_meds_utils import SOURCE_VALUE
+    from .reference import SOURCE_VALUES_FILE
+
+    fp = cohort_dir / "metadata" / SOURCE_VALUES_FILE
+    if (
+        not settings.get("source_value_fallback")
+        or int(settings.get("source_value_min_count", MIN_CELL)) <= 1
+    ):
+        fp.unlink(missing_ok=True)
+        return None
+    values_dir = pre_MEDS_dir / SOURCE_VALUES_DIR
+    if not values_dir.is_dir() and fp.is_file():
+        # Recorded by an earlier attempt of this stage, before the pre-MEDS tables were cleaned up.
+        return SOURCE_VALUES_FILE
+    parts = [
+        pl.read_parquet(f, columns=[SOURCE_VALUE]).select(
+            pl.lit(f.stem).alias("table"), SOURCE_VALUE
+        )
+        for f in sorted(values_dir.glob("*.parquet"))
+        # The lookups of source_value_vocabularies are the input's own concepts, not a kept list.
+        if not f.stem.endswith("_lookup")
+    ]
+    values = pl.concat(
+        [pl.DataFrame(schema={"table": pl.String, SOURCE_VALUE: pl.String}), *parts]
+    ).sort("table", SOURCE_VALUE)
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    values.write_parquet(fp)
+    return SOURCE_VALUES_FILE
 
 
 pre_meds_stage = Stage.register(

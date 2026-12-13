@@ -92,7 +92,8 @@ A note whose `note_datetime` is a midnight judged unknown has an unknown time: i
 
     A run with `auto` on a [few persons](index.md#debug-on-a-few-persons-first) shows, in `midnight_decisions`, which
     columns and type concepts look date-only. `true` fits an export whose every midnight is filled in; `false`
-    reproduces a build made before 0.7.0.
+    reproduces a build made before 0.7.0. To convert a subset or more data with the decisions of an earlier build,
+    see [Rebuild with the settings of a build](index.md#rebuild-with-the-settings-of-a-build).
 
 ## Ends before their starts
 
