@@ -28,6 +28,8 @@ comparable to one built by another: rebuild both arms of a comparison with the s
     ([#135](https://github.com/rvandewater/OMOP_MEDS/pull/135)): the cut-off is `dataset_version` when it is a date
     (`YYYY-MM-DD`), else `cdm_source`'s release date, and events are counted after that date, per table and month, not
     after its year.
+- **Kept source values under `metadata/`**: with `source_value_fallback`, a build writes the source values it kept to
+    `metadata/omop_meds/source_values.parquet`, which [`reference_dataset`](../convert/index.md#rebuild-with-the-settings-of-a-build) reads.
 
 ## Upgrading to 0.7.0
 
