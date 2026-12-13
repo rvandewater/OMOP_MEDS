@@ -19,6 +19,17 @@ DATASET_CFG = files(__package_name__).joinpath("dataset.yaml")
 dataset_info = OmegaConf.load(DATASET_CFG)
 premeds_cfg = OmegaConf.load(PRE_MEDS_COMMON_CFG)
 
+
+def __getattr__(name: str):
+    # Imported on first use: every stage process imports this package, and `convert_small` needs polars and
+    # MEDS-Extract.
+    if name == "convert_small":
+        from .small import convert_small
+
+        return convert_small
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "EVENT_CFG",
     "PRE_MEDS_CFG_DIR",
@@ -27,4 +38,5 @@ __all__ = [
     "dataset_info",
     "__package_name__",
     "__version__",
+    "convert_small",
 ]

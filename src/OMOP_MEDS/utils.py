@@ -184,27 +184,10 @@ def fill_visit_columns(cohort_dir: Path, columns: list[str]) -> dict[str, int]:
     filled: dict[str, int] = {}
     for fp in sorted((cohort_dir / "data").rglob("*.parquet")):
         df = pl.scan_parquet(fp)
-        schema = df.collect_schema()
-        present = [c for c in columns if c in schema]
-        if not present or "visit_occurrence_id" not in schema:
+        present = visit_columns_present(df.collect_schema(), columns)
+        if not present:
             continue
-        # `min` skips nulls: a visit's value comes from its visit_occurrence event that has one.
-        visits = (
-            df.filter(event_table(schema) == "visit_occurrence")
-            .group_by("visit_occurrence_id")
-            .agg(pl.col(c).min().alias(f"_visit_{c}") for c in present)
-        )
-        out = df.join(
-            visits, on="visit_occurrence_id", how="left", maintain_order="left"
-        ).with_columns(
-            *(pl.coalesce(c, f"_visit_{c}").alias(c) for c in present),
-            *(
-                (pl.col(c).is_null() & pl.col(f"_visit_{c}").is_not_null()).alias(
-                    f"_filled_{c}"
-                )
-                for c in present
-            ),
-        )
+        out = with_visit_columns(df, present)
         counts = (
             out.select(pl.col(f"_filled_{c}").sum().alias(c) for c in present)
             .collect()
@@ -213,15 +196,46 @@ def fill_visit_columns(cohort_dir: Path, columns: list[str]) -> dict[str, int]:
         for c in present:
             filled[c] = filled.get(c, 0) + counts[c]
         tmp_fp = fp.with_name(f".{fp.name}.tmp")
-        out.drop(
-            *(f"_{kind}_{c}" for kind in ("visit", "filled") for c in present)
-        ).sink_parquet(tmp_fp)
+        out.drop(f"_filled_{c}" for c in present).sink_parquet(tmp_fp)
         os.replace(tmp_fp, fp)
     if missing := [c for c in columns if c not in filled]:
         logger.warning(
             f"No events have the column(s) {missing} (and a visit_occurrence_id): not filled from visits."
         )
     return filled
+
+
+def visit_columns_present(schema: pl.Schema, columns: list[str]) -> list[str]:
+    """The `columns` events of `schema` have, if they have a `visit_occurrence_id` to fill them by (else none)."""
+    if "visit_occurrence_id" not in schema:
+        return []
+    return [c for c in columns if c in schema]
+
+
+def with_visit_columns(df: pl.LazyFrame, columns: list[str]) -> pl.LazyFrame:
+    """`df` (the events of whole subjects) with every event of a visit given the visit's values of `columns`, which
+    `df` must have (`visit_columns_present`), and a `_filled_<column>` flag per column on the events that got one;
+    the rows keep their order. See `fill_visit_columns`."""
+    schema = df.collect_schema()
+    # `min` skips nulls: a visit's value comes from its visit_occurrence event that has one.
+    visits = (
+        df.filter(event_table(schema) == "visit_occurrence")
+        .group_by("visit_occurrence_id")
+        .agg(pl.col(c).min().alias(f"_visit_{c}") for c in columns)
+    )
+    return (
+        df.join(visits, on="visit_occurrence_id", how="left", maintain_order="left")
+        .with_columns(
+            *(pl.coalesce(c, f"_visit_{c}").alias(c) for c in columns),
+            *(
+                (pl.col(c).is_null() & pl.col(f"_visit_{c}").is_not_null()).alias(
+                    f"_filled_{c}"
+                )
+                for c in columns
+            ),
+        )
+        .drop(f"_visit_{c}" for c in columns)
+    )
 
 
 def drop_empty_columns(cohort_dir: Path, columns: list[str]) -> list[str]:
