@@ -1090,11 +1090,12 @@ def cgroup_cpu_limit() -> int | None:
     return max(1, math.ceil(min(quotas))) if quotas else None
 
 
-def machine(
-    output_dir: Path | None, cpus: int | None = None, memory_gb: float | None = None
+def allocation(
+    cpus: int | None = None, memory_gb: float | None = None
 ) -> dict[str, Any]:
-    """CPUs and RAM, and free disk at `output_dir`. CPUs and RAM are those given, else the job's allocation
-    (SLURM's or LSF's variables, the cgroup's limits), else the machine's."""
+    """CPUs and RAM: those given, else the job's allocation (SLURM's or LSF's variables, the cgroup's limits), else
+    the machine's; with where each came from (`cpu_source`, `ram_source`) and whether this runs in a job. Shared by
+    the pre-check (`machine`) and the post-check's worker count."""
     env = os.environ
     in_job = "SLURM_JOB_ID" in env or "LSB_JOBID" in env
     if cpus:
@@ -1122,15 +1123,24 @@ def machine(
         ram, ram_source = limit, "cgroup memory limit"
     else:
         ram, ram_source = physical, "physical memory"
-    info = {
+    return {
         "cpus": cpus,
         "cpu_source": cpu_source,
         "ram_bytes": ram,
         "ram_source": ram_source,
         "in_job": in_job,
     }
+
+
+def machine(
+    output_dir: Path | None, cpus: int | None = None, memory_gb: float | None = None
+) -> dict[str, Any]:
+    """CPUs and RAM (`allocation`), and free disk at `output_dir`. CPUs and RAM are those given, else the job's
+    allocation (SLURM's or LSF's variables, the cgroup's limits), else the machine's."""
+    info = allocation(cpus, memory_gb)
     logger.info(
-        f"CPUs {cpus} ({cpu_source}), memory {ram / 2**30:.1f} GiB ({ram_source})"
+        f"CPUs {info['cpus']} ({info['cpu_source']}), memory {info['ram_bytes'] / 2**30:.1f} GiB "
+        f"({info['ram_source']})"
     )
     if output_dir is not None:
         existing = next(p for p in (output_dir, *output_dir.parents) if p.exists())

@@ -70,7 +70,9 @@ def convert_small(
         work_dir: Where the temporary pre-MEDS tables are written; a new temporary directory by default. They are
             deleted when done.
         options: Further `omop_pre_meds` options (e.g. `reference_strict`, `limit_subjects`); an option left at
-            its default takes the reference's value.
+            its default takes the reference's value. For live use on an ongoing admission, pass
+            `{"open_visit_known_at_end": "query_time", "query_time": "now"}` once those options are in (PR #144),
+            so rows known only at the end of a visit without an end are placed at the query time.
 
     Returns:
         The MEDS events of the persons of `input_dir`.
@@ -219,7 +221,8 @@ def extract_events(
 def finish_events(events: pl.DataFrame, record: Mapping[str, Any]) -> pl.DataFrame:
     """`events` changed as the `omop_codes_metadata` stage of the build that recorded `record` (the `omop_meds`
     block of its `metadata/dataset.json`) changed its data: every event of a visit given the visit's values of its
-    `visit_columns_on_all_events` (`OMOP_MEDS.utils.with_visit_columns`), and its `columns_left_out` dropped.
+    `visit_columns_on_all_events` (`OMOP_MEDS.data_shards.with_visit_columns`, as for the data shards), and its
+    `columns_left_out` dropped.
 
     Examples:
         >>> from datetime import datetime
@@ -234,15 +237,12 @@ def finish_events(events: pl.DataFrame, record: Mapping[str, Any]) -> pl.DataFra
         >>> out.columns, out["visit_specialty"].to_list()
         (['subject_id', 'time', 'code', 'visit_occurrence_id', 'visit_specialty', 'source_block'], ['NUCC//X', 'NUCC//X'])
     """
-    from .utils import visit_columns_present, with_visit_columns
+    from .data_shards import visit_columns_present, with_visit_columns
 
     columns = list(record.get("visit_columns_on_all_events") or [])
-    if present := visit_columns_present(events.schema, columns):
-        events = (
-            with_visit_columns(events.lazy(), present)
-            .drop(f"_filled_{c}" for c in present)
-            .collect()
-        )
+    events, _ = with_visit_columns(
+        events, visit_columns_present(events.schema, columns)
+    )
     return events.drop(record.get("columns_left_out") or [], strict=False)
 
 

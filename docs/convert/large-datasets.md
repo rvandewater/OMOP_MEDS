@@ -6,13 +6,33 @@ Try a run on a few persons first (`++stage_cfg.limit_subjects=50`, see [Debug on
 
 ## Where the time and memory go
 
-| Stage                                                          | Work                                                              | Scales with                                           |
-| -------------------------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------- |
-| `omop_pre_meds`                                                | joins every table to its concepts, one table at a time, streaming | the largest table; [batching](#batching-large-tables) |
-| `convert_to_parquet` ... `merge_to_MEDS_cohort` (MEDS-Extract) | rewrites the tables, shards them by subject and builds the events | subjects per shard; [workers](#parallel-workers)      |
-| `omop_codes_metadata`, `sumeds_enrich`                         | one row per code                                                  | the number of distinct codes                          |
+| Stage                                                          | Work                                                              | Scales with                                                                              |
+| -------------------------------------------------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `omop_pre_meds`                                                | joins every table to its concepts, one table at a time, streaming | the largest table; [batching](#batching-large-tables)                                    |
+| `convert_to_parquet` ... `merge_to_MEDS_cohort` (MEDS-Extract) | rewrites the tables, shards them by subject and builds the events | subjects per shard; [workers](#parallel-workers)                                         |
+| `omop_codes_metadata`                                          | one rewrite of each data shard; one row per code                  | the data shards, [in parallel](#rewriting-the-data-shards); the number of distinct codes |
+| `sumeds_enrich`                                                | one row per code                                                  | the number of distinct codes                                                             |
 
-The OMOP stages run as a single process; MEDS-Extract's stages can run in parallel.
+`omop_pre_meds` and `sumeds_enrich` run as a single process; MEDS-Extract's stages can run in parallel, and
+`omop_codes_metadata` rewrites the data shards in parallel on its own.
+
+### Rewriting the data shards
+
+`omop_codes_metadata` rewrites every data shard once, to give every event of a visit the visit's columns
+(`visit_specialty_on_all_events`, `visit_columns_on_all_events`) and to leave out the columns of options that are
+off (found empty from the Parquet footers, without reading the data). It needs no setting:
+
+- **Workers**: shards are rewritten in worker processes, largest first, as many as fit in the job's CPUs and in
+    65% of its memory (LSF's `LSB_DJOB_NUMPROC`, SLURM's variables, the cgroup's limits and CPU affinity, as the
+    [pre-check](precheck.md) detects them), each with its share of the CPUs as `POLARS_MAX_THREADS`. Fewer run at
+    once when a worker's measured peak memory shows they do not fit, and a killed worker (out of memory) halves
+    them. The log says what it chose, e.g.
+    `omop_codes_metadata: 1298 data shards, 412 already done, 886 to rewrite: 8 workers (8 CPUs LSB_DJOB_NUMPROC, ...)`.
+- **Resume**: each shard done is recorded in `$MEDS_DIR/omop_codes_metadata/data_shards.jsonl`. When the job is
+    killed during the stage, rerunning the same command skips the shards already rewritten; other settings start
+    over.
+
+The output is the same with any number of workers.
 
 ## Batching large tables
 

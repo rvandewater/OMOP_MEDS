@@ -154,7 +154,8 @@ def fill_visit_columns(cohort_dir: Path, columns: list[str]) -> dict[str, int]:
     to one subject, so each data shard holds all of its visits' events and is filled on its own, in one join and
     one rewrite in place (written to a temporary file, then swapped in), keeping its row order. Events that already
     have a value (e.g. visit_detail start events, with their segment's specialty) and events without a
-    `visit_occurrence_id` are unchanged. Columns in no shard are skipped with a warning.
+    `visit_occurrence_id` are unchanged. Columns in no shard are skipped with a warning. `omop_codes_metadata`
+    does this and `drop_empty_columns` in one parallel pass (`OMOP_MEDS.data_shards.finish_data_shards`).
 
     Examples:
         >>> import tempfile
@@ -181,61 +182,9 @@ def fill_visit_columns(cohort_dir: Path, columns: list[str]) -> dict[str, int]:
         >>> out["dept_specialty"].to_list()
         ['Cardiology', 'Cardiology', 'Cardiology', None, None]
     """
-    filled: dict[str, int] = {}
-    for fp in sorted((cohort_dir / "data").rglob("*.parquet")):
-        df = pl.scan_parquet(fp)
-        present = visit_columns_present(df.collect_schema(), columns)
-        if not present:
-            continue
-        out = with_visit_columns(df, present)
-        counts = (
-            out.select(pl.col(f"_filled_{c}").sum().alias(c) for c in present)
-            .collect()
-            .row(0, named=True)
-        )
-        for c in present:
-            filled[c] = filled.get(c, 0) + counts[c]
-        tmp_fp = fp.with_name(f".{fp.name}.tmp")
-        out.drop(f"_filled_{c}" for c in present).sink_parquet(tmp_fp)
-        os.replace(tmp_fp, fp)
-    if missing := [c for c in columns if c not in filled]:
-        logger.warning(
-            f"No events have the column(s) {missing} (and a visit_occurrence_id): not filled from visits."
-        )
-    return filled
+    from .data_shards import finish_data_shards
 
-
-def visit_columns_present(schema: pl.Schema, columns: list[str]) -> list[str]:
-    """The `columns` events of `schema` have, if they have a `visit_occurrence_id` to fill them by (else none)."""
-    if "visit_occurrence_id" not in schema:
-        return []
-    return [c for c in columns if c in schema]
-
-
-def with_visit_columns(df: pl.LazyFrame, columns: list[str]) -> pl.LazyFrame:
-    """`df` (the events of whole subjects) with every event of a visit given the visit's values of `columns`, which
-    `df` must have (`visit_columns_present`), and a `_filled_<column>` flag per column on the events that got one;
-    the rows keep their order. See `fill_visit_columns`."""
-    schema = df.collect_schema()
-    # `min` skips nulls: a visit's value comes from its visit_occurrence event that has one.
-    visits = (
-        df.filter(event_table(schema) == "visit_occurrence")
-        .group_by("visit_occurrence_id")
-        .agg(pl.col(c).min().alias(f"_visit_{c}") for c in columns)
-    )
-    return (
-        df.join(visits, on="visit_occurrence_id", how="left", maintain_order="left")
-        .with_columns(
-            *(pl.coalesce(c, f"_visit_{c}").alias(c) for c in columns),
-            *(
-                (pl.col(c).is_null() & pl.col(f"_visit_{c}").is_not_null()).alias(
-                    f"_filled_{c}"
-                )
-                for c in columns
-            ),
-        )
-        .drop(f"_visit_{c}" for c in columns)
-    )
+    return finish_data_shards(cohort_dir, columns, [], max_workers=1)[0]
 
 
 def drop_empty_columns(cohort_dir: Path, columns: list[str]) -> list[str]:
@@ -245,7 +194,7 @@ def drop_empty_columns(cohort_dir: Path, columns: list[str]) -> list[str]:
     spec names them on every run, so MEDS-Extract writes them, all null, when their option is off. A column that
     has a value somewhere (e.g. a site's spec fills it another way) is kept, with a warning. Each shard is
     rewritten without them in place (to a temporary file, then swapped in), keeping its row order; only the
-    columns' null flags are read to decide.
+    columns' null counts in the Parquet footers are read to decide (a column only where they are missing).
 
     Examples:
         >>> import tempfile
@@ -260,42 +209,9 @@ def drop_empty_columns(cohort_dir: Path, columns: list[str]) -> list[str]:
         >>> left_out, columns
         (['provider_specialty'], ['subject_id', 'code', 'record_type'])
     """
-    shards = sorted((cohort_dir / "data").rglob("*.parquet"))
-    present = [
-        c for c in columns if any(c in pl.read_parquet_schema(fp) for fp in shards)
-    ]
-    if not present:
-        return []
-    filled = (
-        pl.concat(
-            [
-                pl.scan_parquet(fp).select(
-                    pl.col(c).is_not_null().any()
-                    if c in pl.read_parquet_schema(fp)
-                    else pl.lit(False).alias(c)
-                    for c in present
-                )
-                for fp in shards
-            ]
-        )
-        .select(pl.all().any())
-        .collect()
-        .row(0, named=True)
-    )
-    kept = [c for c in present if filled[c]]
-    if kept:
-        logger.warning(
-            f"Keeping {kept} although their option is off: some events have a value in them (a site spec?)."
-        )
-    drop = [c for c in present if not filled[c]]
-    if drop:
-        for fp in shards:
-            here = [c for c in drop if c in pl.read_parquet_schema(fp)]
-            if here:
-                tmp_fp = fp.with_name(f".{fp.name}.tmp")
-                pl.scan_parquet(fp).drop(here).sink_parquet(tmp_fp)
-                os.replace(tmp_fp, fp)
-    return drop
+    from .data_shards import finish_data_shards
+
+    return finish_data_shards(cohort_dir, [], columns, max_workers=1)[1]
 
 
 #: The folder, next to `data/`, that `note_text_output` writes the note text to, one file per data shard.
