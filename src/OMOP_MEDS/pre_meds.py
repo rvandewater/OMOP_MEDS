@@ -4,7 +4,8 @@ import json
 import os
 import shutil
 from collections.abc import Callable, Collection, Iterable, Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
+from typing import Any
 from pathlib import Path
 
 # A POLARS_MAX_THREADS the user set (e.g. as `omop-meds-precheck` recommends) is kept.
@@ -43,6 +44,7 @@ from .omop_versions import (
     pre_meds_config_path,
 )
 from .pre_meds_utils import (
+    ADMISSION_ID,
     SUBJECT_ID,
     get_table_path,
     join_concept,
@@ -68,7 +70,8 @@ from .pre_meds_utils import (
     move_to_visit_end,
     visit_ends,
     open_visits,
-    known_at_open_visit_end,
+    open_visit_placement,
+    last_event_times,
     billing_copy_keys,
     drop_billing_copies_from_files,
     SOURCE_VALUE,
@@ -87,6 +90,7 @@ from .unknown_times import (
     write_decisions,
 )
 from .pre_meds_data_loader import ShardedTableDataLoader
+from .query_time import MANIFEST_FILE, QueryTimes, resolve_query_times
 from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
@@ -120,10 +124,11 @@ SOURCE_VALUES_DIR = ".source_values"
 NOTE_TEXT = "note_text"
 
 
-#: Per table, the rows `open_visit_known_at_end=drop` left out (`OPEN_VISIT_DROPS_FILE` in the pre-MEDS dir),
-#: recorded in `metadata/dataset.json`.
-OPEN_VISIT_DROPS_FILE = "open_visit_drops.json"
-OPEN_VISIT_MODES = ("keep", "drop")
+#: The visits without an end, the rows of them `open_visit_known_at_end` and `open_visit_stale_days` placed or left
+#: out per table, and the query times used (`OPEN_VISITS_FILE` in the pre-MEDS dir), recorded in
+#: `metadata/dataset.json` as `omop_meds.open_visits`.
+OPEN_VISITS_FILE = "open_visits.json"
+OPEN_VISIT_MODES = ("keep", "query_time", "drop")
 
 
 def keeps_note_text(cfg: Mapping, nlp_config: Mapping | None) -> bool:
@@ -1200,26 +1205,148 @@ def main(cfg: DictConfig) -> None:
         )
     visit_end_lookup: pl.LazyFrame | bool | None = None
     # Such rows of a visit without an end (an admission still ongoing at export) cannot be moved to it: kept at
-    # their time by default (`keep`), left out with `drop` (`open_visit_known_at_end`).
+    # their time by default (`keep`), placed at the time their table was queried from the source database
+    # (`query_time`), or left out (`drop`); see `open_visit_known_at_end`. With `open_visit_stale_days`, a visit
+    # without an end that started long before the query time is a data error: its end is its last event.
     open_visit_mode = str(cfg.get("open_visit_known_at_end", "keep")).lower()
     if open_visit_mode not in OPEN_VISIT_MODES:
         raise ValueError(
             f"open_visit_known_at_end must be one of {OPEN_VISIT_MODES}, not {open_visit_mode!r}."
         )
-    if open_visit_mode == "drop" and not leak_guard_rules:
-        logger.warning(
-            "open_visit_known_at_end=drop applies only with billing_leak_guard on: no row is left out."
+    stale_days = cfg.get("open_visit_stale_days")
+    stale_days = None if stale_days in (None, "") else int(stale_days)
+    if stale_days is not None and stale_days < 0:
+        raise ValueError(
+            f"open_visit_stale_days must be a number of days >= 0 or null, not {stale_days}."
         )
+    handles_open_visits = open_visit_mode != "keep" or stale_days is not None
+    if handles_open_visits and not leak_guard_rules:
+        logger.warning(
+            f"open_visit_known_at_end={open_visit_mode} and open_visit_stale_days={stale_days} apply only with "
+            "billing_leak_guard on: no row of a visit without an end is moved or left out."
+        )
+        handles_open_visits = False
+    query_times: QueryTimes | None = None
+    if handles_open_visits and (
+        open_visit_mode == "query_time" or stale_days is not None
+    ):
+        query_times = resolve_query_times(
+            cfg.get("query_time"),
+            dict.fromkeys(
+                [Path(cfg.raw_input_dir), find_omop_root(Path(cfg.raw_input_dir))]
+            ),
+            cfg.get("dataset_version"),
+        )
+        if query_times is None:
+            needs = (
+                "open_visit_known_at_end=query_time"
+                if open_visit_mode == "query_time"
+                else "open_visit_stale_days"
+            )
+            raise ValueError(
+                f"{needs} needs the time the input was queried from its source database: set the omop_pre_meds "
+                f"option query_time (an ISO datetime in the data's local time, or now), export with a {MANIFEST_FILE} "
+                "(tables.<table>.queried_until), or name the build by its export date (dataset_version=YYYY-MM-DD)."
+            )
+    # Visits without an end whose rows `open_visit_known_at_end` places (not stale), and the substitute ends of
+    # the stale ones (`visit_occurrence_id`, `_visit_end`): read once, with the visits' ends.
     open_visit_ids: pl.Series | None = None
-    open_visit_drops_fp = MEDS_input_dir / OPEN_VISIT_DROPS_FILE
+    stale_visit_ends: pl.DataFrame | None = None
+    open_visits_fp = MEDS_input_dir / OPEN_VISITS_FILE
     # A partial run's earlier tables are not converted again: their counts stay.
-    open_visit_drops: dict[str, int] = (
-        json.loads(open_visit_drops_fp.read_text())
-        if open_visit_mode == "drop" and open_visit_drops_fp.is_file()
+    open_visit_record: dict[str, Any] = (
+        json.loads(open_visits_fp.read_text())
+        if handles_open_visits and open_visits_fp.is_file()
         else {}
     )
-    if open_visit_mode != "drop":
-        open_visit_drops_fp.unlink(missing_ok=True)
+    open_visit_rows: dict[str, dict[str, int]] = open_visit_record.setdefault(
+        "rows", {}
+    )
+    if not handles_open_visits:
+        open_visits_fp.unlink(missing_ok=True)
+
+    def stale_last_events(stale: pl.DataFrame, end_dtype: pl.DataType) -> pl.DataFrame:
+        """The substitute end of each stale visit without an end: the latest of its start and its last event in
+        the converted tables with a visit (`last_event_times`), at most the visit table's query time. One
+        streaming pass over those tables' visit and date columns, only when some visit is stale."""
+        ids = stale.get_column(ADMISSION_ID)
+        parts = [
+            stale.select(ADMISSION_ID, pl.col("_visit_start").alias("_last_event"))
+        ]
+        for fp in all_fps:
+            table = table_name_from_path(fp)
+            if (
+                table not in functions
+                or table in off_tables
+                or table == "visit_occurrence"
+            ):
+                continue
+            for batch in data_loader.iter_table_batches(table, fp):
+                last = last_event_times(
+                    take_datetime_cols(
+                        null_midnights(batch, table), table_datetime_cols.get(table, {})
+                    ),
+                    ids,
+                )
+                if last is None:
+                    break
+                parts.append(last.collect(engine="streaming"))
+        cap, _ = query_times.for_table("visit_occurrence")
+        return (
+            pl.concat(parts)
+            .group_by(ADMISSION_ID)
+            .agg(pl.col("_last_event").max())
+            .drop_nulls("_last_event")
+            .select(
+                ADMISSION_ID,
+                pl.min_horizontal("_last_event", pl.lit(cap))
+                .cast(end_dtype)
+                .alias("_visit_end"),
+            )
+        )
+
+    def read_open_visits(
+        corrected_visits: pl.LazyFrame, end_dtype: pl.DataType
+    ) -> None:
+        """Split the visits without an end into the stale ones (`stale_visit_ends`) and the rest
+        (`open_visit_ids`)."""
+        nonlocal open_visit_ids, stale_visit_ends
+        # One small frame of the visits without an end, read once.
+        open_df = open_visits(corrected_visits).collect(engine="streaming")
+        n_stale = 0
+        if stale_days is not None:
+            cutoff = query_times.for_table("visit_occurrence")[0] - timedelta(
+                days=stale_days
+            )
+            open_visit_record.setdefault("query_times", {}).update(
+                query_times.record(["visit_occurrence"])
+            )
+            is_stale = (pl.col("_visit_start") < cutoff).fill_null(False)
+            stale = open_df.filter(is_stale)
+            open_df = open_df.filter(~is_stale)
+            n_stale = stale.height
+            if n_stale:
+                stale_visit_ends = stale_last_events(stale, end_dtype)
+            logger.info(
+                f"open_visit_stale_days={stale_days}: {n_stale:,} visits without an end started before {cutoff} "
+                "and are taken as missing their end: the rows known only at their end are moved to the visit's "
+                "last event."
+            )
+        open_visit_ids = open_df.get_column(ADMISSION_ID)
+        open_visit_record["visits"] = {
+            "without_end": open_df.height + n_stale,
+            "stale": n_stale,
+        }
+        if open_visit_mode != "keep":
+            where = (
+                "placed at the time their table was queried"
+                if open_visit_mode == "query_time"
+                else "left out"
+            )
+            logger.info(
+                f"open_visit_known_at_end={open_visit_mode}: {open_df.height:,} visits have no end; the rows known "
+                f"only at their end are {where}."
+            )
 
     def maybe_move_to_visit_end(
         table: str, table_df: pl.LazyFrame
@@ -1227,9 +1354,11 @@ def main(cfg: DictConfig) -> None:
         """`move_to_visit_end` with the visits' ends, if `billing_leak_guard` is on and there is a visit table, and
         the copy keys of the rows it can move, taken before it moves them (`billing_copy_keys`; None if the guard
         moves nothing in the table): a row without a visit with one of these keys is dropped once the table is
-        written (`drop_billing_copies_from_files`). With `open_visit_known_at_end=drop`, the rows it would move
-        but whose visit has no end (`known_at_open_visit_end`) are left out and counted in `open_visit_drops`."""
-        nonlocal visit_end_lookup, open_visit_ids
+        written (`drop_billing_copies_from_files`). The rows it would move but whose visit has no end
+        (`open_visit_placement`) go to their visit's last event if it is stale (`open_visit_stale_days`), else to
+        their table's query time (`open_visit_known_at_end=query_time`), are left out (`drop`) or keep their time
+        (`keep`), counted in `open_visit_rows`."""
+        nonlocal visit_end_lookup
         if not leak_guard_rules or visit_end_lookup is False:
             return table_df, None
         if visit_end_lookup is None:
@@ -1252,45 +1381,83 @@ def main(cfg: DictConfig) -> None:
                 END_BEFORE_START_TABLES["visit_occurrence"],
             )
             visit_end_lookup = visit_ends(corrected_visits)
-            if open_visit_mode == "drop":
-                # One small column of visit ids, read once.
-                open_visit_ids = (
-                    open_visits(corrected_visits)
-                    .collect(engine="streaming")
-                    .get_column("visit_occurrence_id")
-                )
-                logger.info(
-                    f"open_visit_known_at_end=drop: {len(open_visit_ids):,} visits have no end; the rows known "
-                    "only at their end are left out."
+            if handles_open_visits:
+                read_open_visits(
+                    corrected_visits, visit_end_lookup.collect_schema()["_visit_end"]
                 )
         copy_keys = billing_copy_keys(table_df, leak_guard_rules)
-        is_open = (
-            known_at_open_visit_end(
-                table_df.collect_schema(), open_visit_ids, leak_guard_rules
+        ends = visit_end_lookup
+        has_open = open_visit_ids is not None and len(open_visit_ids) > 0
+        placement = (
+            open_visit_placement(
+                table_df.collect_schema(),
+                open_visit_ids if open_visit_mode != "keep" else None,
+                None
+                if stale_visit_ends is None
+                else stale_visit_ends.get_column(ADMISSION_ID),
+                leak_guard_rules,
             )
-            if open_visit_ids is not None and len(open_visit_ids)
+            if (has_open and open_visit_mode != "keep") or stale_visit_ends is not None
             else None
         )
-        if is_open is not None:
+        if placement is not None:
             # One more streaming pass, only when some visit has no end.
-            n = table_df.select(is_open.sum()).collect(engine="streaming").item() or 0
-            if n:
-                table_df = table_df.filter(~is_open)
-                open_visit_drops[table] = open_visit_drops.get(table, 0) + int(n)
+            n_open, n_stale = (
+                table_df.select(
+                    (placement == "open").sum().alias("open"),
+                    (placement == "stale_last_event").sum().alias("stale"),
+                )
+                .collect(engine="streaming")
+                .row(0)
+            )
+            counts = open_visit_rows.setdefault(table, {})
+            if n_stale:
+                counts["stale_last_event"] = counts.get("stale_last_event", 0) + int(
+                    n_stale
+                )
+                ends = pl.concat(
+                    [ends, stale_visit_ends.lazy()], how="vertical_relaxed"
+                )
+            if n_open:
+                counts[open_visit_mode] = counts.get(open_visit_mode, 0) + int(n_open)
+                if open_visit_mode == "drop":
+                    table_df = table_df.filter((placement != "open").fill_null(True))
+                else:
+                    qt, _ = query_times.for_table(table)
+                    ends = pl.concat(
+                        [
+                            ends,
+                            pl.LazyFrame({ADMISSION_ID: open_visit_ids}).with_columns(
+                                pl.lit(qt)
+                                .cast(ends.collect_schema()["_visit_end"])
+                                .alias("_visit_end")
+                            ),
+                        ],
+                        how="vertical_relaxed",
+                    )
+                    open_visit_record.setdefault("query_times", {}).update(
+                        query_times.record([table])
+                    )
+            if not counts:
+                open_visit_rows.pop(table)
         return (
-            move_to_visit_end(table_df, visit_end_lookup, leak_guard_rules),
+            move_to_visit_end(table_df, ends, leak_guard_rules),
             copy_keys,
         )
 
-    def log_open_visit_drops(table: str) -> None:
-        if open_visit_mode != "drop":
+    def log_open_visit_rows(table: str) -> None:
+        if not handles_open_visits:
             return
-        if n := open_visit_drops.get(table):
+        for where, n in open_visit_rows.get(table, {}).items():
+            what = {
+                "query_time": "placed at the time the table was queried",
+                "drop": "left out",
+                "stale_last_event": "moved to the last event of their stale visit",
+            }[where]
             logger.info(
-                f"open_visit_known_at_end=drop: left out {n:,} rows of {table} known only at their visit's end "
-                "whose visit has no end."
+                f"{table}: {n:,} rows known only at their visit's end whose visit has no end {what}."
             )
-        open_visit_drops_fp.write_text(json.dumps(open_visit_drops))
+        open_visits_fp.write_text(json.dumps(open_visit_record))
 
     def join_event_context(
         table: str, table_df: pl.LazyFrame
@@ -1603,7 +1770,7 @@ def main(cfg: DictConfig) -> None:
         log_end_before_start(tbl_prefix)
         log_milestones_before_start(tbl_prefix)
         log_placeholders(tbl_prefix)
-        log_open_visit_drops(tbl_prefix)
+        log_open_visit_rows(tbl_prefix)
 
     required = cfg.get("required_tables") or []
     for table in required:
@@ -1644,8 +1811,8 @@ def main(cfg: DictConfig) -> None:
         )
         logger.info(f"Wrote {table} without rows, as the input has none or it is off.")
 
-    if open_visit_mode == "drop":
-        open_visit_drops_fp.write_text(json.dumps(open_visit_drops))
+    if handles_open_visits:
+        open_visits_fp.write_text(json.dumps(open_visit_record))
     logger.info(
         f"Done! All dataframes processed and written to {str(MEDS_input_dir.resolve())}"
     )

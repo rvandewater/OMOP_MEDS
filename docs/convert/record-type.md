@@ -97,7 +97,7 @@ set to that end (`visit_end_datetime`, else the end of `visit_end_date`, as the 
 midnight end is the end of its date, and an [end before its start](times.md#ends-before-their-starts) is corrected
 first). A time
 already at or after the visit's end is kept, so the move is to `max(time, visit end)`. Rows without a
-`visit_occurrence_id`, or whose visit has no end ([unless left out](#visits-without-an-end-open_visit_known_at_end)) or is missing from `visit_occurrence`, keep their times. The
+`visit_occurrence_id`, or whose visit has no end ([unless placed otherwise](#visits-without-an-end-open_visit_known_at_end)) or is missing from `visit_occurrence`, keep their times. The
 setting, and with it on, the rules applied, are recorded in `metadata/dataset.json` (`omop_meds.billing_leak_guard`,
 `omop_meds.known_at_visit_end`).
 
@@ -107,17 +107,62 @@ A visit with neither `visit_end_datetime` nor `visit_end_date` has no end to mov
 (`open_visit_known_at_end=keep`) its rows known only at its end keep their times, often the visit's start, so a
 billing code or discharge diagnosis is visible during the stay. A batch export may have a few such visits; when
 converting patients whose stays are still ongoing (e.g. at run time, for live predictions), every open admission
-has none. There, set `drop`: these rows are left out until the visit has an end.
+has none. `open_visit_known_at_end` sets what happens to these rows:
+
+| Value                      | The rows known only at the end of a visit without one                                      |
+| -------------------------- | ------------------------------------------------------------------------------------------ |
+| `keep` (default)           | keep their times, often the visit's start: they leak into predictions during the stay      |
+| `query_time` (recommended) | move to the time their table was queried from the source database: `max(time, query time)` |
+| `drop`                     | are left out                                                                               |
+
+`query_time` is leak-free and loses no data. Such a row was in the database when its table was queried, so it was
+known at the latest then; a prediction at any earlier time in the stay does not see it, and the row is kept. For a
+training build the query time is after every other event of the export, so the row comes last in its patient's
+timeline. `drop` is stricter than needed: it leaves out rows that `query_time` would place without a leak.
+
+The query time comes from, in this order:
+
+1. the `omop_pre_meds` option `query_time`: an ISO 8601 datetime in the data's local time (e.g. `2026-12-13  09:15:00`), or `now`, the converting machine's local time. Give it for a live conversion, where the data was
+    queried just before;
+2. the export's manifest, `_manifest.json` in `input_dir` (or the directory below it with the OMOP tables), as
+    [export-omop-db](https://github.com/rvandewater/export-omop-db) writes it: the row's own table's
+    `tables.<table>.queried_until`, the time of the last query that fetched that table's rows, so every row of the
+    table was in the database by then. A table without one (an empty table, or an older manifest) gets the
+    export's `finished`. These times carry the export machine's UTC offset (e.g. `2026-12-13T09:15:02+01:00`); the
+    data's timestamps are naive local times, so the offset is dropped and the local wall-clock time taken. This
+    assumes the export machine and the database share a time zone;
+3. `dataset_version` when it is a date (`YYYY-MM-DD`, the export date): the end of that day, 23:59:59, with a
+    warning that it is precise to the day only.
+
+Without any of them, `query_time` stops the run. Use `query_time` for a training build from an export-omop-db
+export (its manifest gives the times), and for a live conversion with an explicit `query_time`.
 
 ```bash
-meds-extract-run spec=OMOP ... "overrides=['++stage_cfg.open_visit_known_at_end=drop']"
+meds-extract-run spec=OMOP ... "overrides=['++stage_cfg.open_visit_known_at_end=query_time']"
+# live: the time the data was queried
+meds-extract-run spec=OMOP ... "overrides=['++stage_cfg.open_visit_known_at_end=query_time','++stage_cfg.query_time=2026-12-13T09:15:00']"
 ```
 
-The pre-MEDS step logs, per table, how many rows it leaves out, and `metadata/dataset.json` records them
-(`omop_meds.open_visit_known_at_end_dropped`). It applies only with `billing_leak_guard` on, and only to visits in
-`visit_occurrence`: rows whose `visit_occurrence_id` is missing from it are kept. An end that is a placeholder,
-such as a far-future date, is not detected: rows of such a visit are moved to it. Counting the rows costs one more
-pass over each table with rows known only at their visit's end, when some visit has no end.
+#### Old visits without an end: `open_visit_stale_days`
+
+In a batch export, a visit without an end that started long before the export is not an ongoing stay but a
+missing end, a data error. With `open_visit_stale_days=N`, a visit without an end that started more than `N` days
+before the query time (the visit table's) gets a substitute end: its last event, the latest start (and a visit
+detail's end) of its rows in the converted tables with a `visit_occurrence_id` and the visit's own start, at most
+the query time. Its rows known only at its end move there, as to a closed visit's end. Other visits without an end
+follow `open_visit_known_at_end`. Off (`null`) by default; it needs a query time, as `query_time` does. Finding the
+last events costs one more pass over the visit and date columns of the tables with a visit, only when some visit is
+stale.
+
+Both apply only with `billing_leak_guard` on, and only to visits in `visit_occurrence`: rows whose
+`visit_occurrence_id` is missing from it are kept. An end that is a placeholder, such as a far-future date, is not
+detected: rows of such a visit are moved to it. With `query_time`, `drop` or `open_visit_stale_days`, the pre-MEDS
+step logs, per table, how many rows it placed or left out, at the cost of one more pass over each table with rows
+known only at their visit's end, when some visit has no end. `metadata/dataset.json` records them as
+`omop_meds.open_visits`: the visits without an end (`visits`: `without_end`, `stale`), the rows per table and
+placement (`rows`: `query_time`, `stale_last_event`, `drop`), and the query time used per table and its source
+(`query_times`: `option`, `manifest`, `manifest_finished`, `dataset_version`). All OMOP versions (5.3, 5.4, 5.5)
+behave the same.
 
 ### Copies without a visit
 
