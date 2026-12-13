@@ -126,10 +126,100 @@ rows with its `plausibleStartBeforeEnd` check.
     These ends were kept before 0.7.0, so a build of such an export now has later visit ends: tasks that end or
     trigger at a discharge (e.g. an ACES `hospital_discharge` predicate on `//end`) can change.
 
+## Implausible dates
+
+Exports also carry dates that are not when anything happened, and the conversion keeps them by default:
+
+- **future events**: scheduled appointments (a visit booked for next month is in the export as a visit), planned
+    drug ends and other planned dates after the export date. A model trained on them sees the future: a
+    prediction made on the export date would know which patients have a follow-up booked.
+- **placeholders**: far-past dates for a missing date (an observation in 1800, a birth year of 1900) and far-future
+    ones (a visit or drug ending in 2122 or 2177).
+- **events before birth**: a wrong or placeholder birth date, or prenatal records filed under the child.
+
+The [post-check](postcheck.md) counts them (checks `life` and `after_release`). These `omop_codes_metadata`
+options drop them, in the same rewrite of the data shards that fills visit columns (no extra pass). All are off by
+default, and every OMOP version behaves the same.
+
+| Option                           | Drops                                                                                                                                                          |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `event_time_min`                 | timed events before this ISO date or datetime (`before_min`)                                                                                                   |
+| `event_time_max`                 | timed events after this ISO datetime, or after the end of this date; `dataset_version` takes the build's `dataset_version=` (the end of its day) (`after_max`) |
+| `drop_events_before_birth`       | timed events earlier than the subject's `MEDS_BIRTH` time minus `birth_margin_days` (`before_birth`)                                                           |
+| `birth_margin_days`              | (default 0) how many days before birth are still kept: e.g. `270` keeps prenatal records                                                                       |
+| `report_placeholder_birth_years` | nothing: with the filter on, the persons born in these years (default `[1900]`) or before `event_time_min`'s year are counted                                  |
+
+Untimed (static) events, such as gender or race, and the `MEDS_BIRTH` and `MEDS_DEATH` events are never dropped, and
+no person is dropped: a person with a placeholder birth year keeps their events, and is counted so that you can
+decide (for example exclude them in your cohort definition). An event that breaks several rules is counted under the
+first of `before_min`, `after_max`, `before_birth`. A visit column given to every event of a visit
+([`visit_columns_on_all_events`](visits.md#provider-specialty)) still comes from the visit's start event when the
+start event is dropped.
+
+For most exports we recommend:
+
+```bash
+meds-extract-run spec=OMOP output_dir=/tmp/omop_meds_output do_download=false input_dir=/path/to/omop_input \
+  dataset_version=2026-12-11 \
+  "overrides=['++stage_cfg.event_time_min=1900-01-01','++stage_cfg.event_time_max=dataset_version','++stage_cfg.drop_events_before_birth=true']"
+```
+
+with `dataset_version=` the export date: `event_time_max: dataset_version` needs it to be a date (or datetime), and
+stops with an error otherwise. Add `'++stage_cfg.birth_margin_days=270'` for maternal and neonatal data. The counts
+per table and reason, the settings and the placeholder birth year persons go to the log and to
+`metadata/dataset.json`, as `omop_meds.event_time_window`:
+
+```json
+{
+  "event_time_min": "1900-01-01T00:00:00",
+  "event_time_max": "2026-12-11T23:59:59.999999",
+  "event_time_max_from": "dataset_version",
+  "drop_events_before_birth": true,
+  "birth_margin_days": 0,
+  "report_placeholder_birth_years": [
+    1900
+  ],
+  "events_dropped": 1252,
+  "events_dropped_by_reason": {
+    "before_min": 12,
+    "after_max": 1200,
+    "before_birth": 40
+  },
+  "events_dropped_by_table": {
+    "visit_occurrence": {
+      "after_max": 1150
+    },
+    "...": {}
+  },
+  "placeholder_birth_year_persons": 30,
+  "applied_by": "omop_codes_metadata"
+}
+```
+
+The options are part of the stage's resume manifest: a rerun with other values rewrites every shard again.
+
+### An existing build
+
+`omop-meds-filter-times` applies the same filter to a build without converting it again. It rewrites each data
+shard in place (to a temporary file, then swapped in), in parallel worker processes sized to the job's CPUs and
+memory, and resumes after an interruption. `--dry-run` only counts:
+
+```bash
+omop-meds-filter-times --meds-dir /tmp/omop_meds_output --event-time-min 1900-01-01 \
+  --event-time-max dataset_version --drop-events-before-birth --dry-run
+omop-meds-filter-times --meds-dir /tmp/omop_meds_output --event-time-min 1900-01-01 \
+  --event-time-max dataset_version --drop-events-before-birth
+```
+
+It prints the counts and records them in `metadata/dataset.json` (`omop_meds.event_time_window`, with `applied_by: omop-meds-filter-times`); a second pass adds what it drops to the counts recorded. `metadata/codes.parquet` is left
+as it is, so it can list codes whose events were all dropped. Copy the build first if you want to keep the
+unfiltered events. In Python, `OMOP_MEDS.time_window.filter_event_times` applies the filter to one frame of events.
+
 ## Related
 
 - [Notes and leakage-safe note times](notes.md): last-edit timestamps.
 - [Differences with meds_etl_omop](../reference/meds-etl-omop.md#prior-art-on-unknown-times): how meds_etl and FEMR
     handle unknown times.
+- [Post-check](postcheck.md): counts events before birth and after the export date.
 - THEMIS conventions on [dates](https://ohdsi.github.io/Themis/tag_dates.html) and
     [observation periods for EHR data](https://ohdsi.github.io/Themis/obs_periods_for_ehr.html).

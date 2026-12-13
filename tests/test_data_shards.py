@@ -72,7 +72,7 @@ def test_parallel_rewrite_equals_serial(tmp_path):
             cohort, FILL, OFF, cohort / "work", max_workers=workers
         )
     assert results[1] == results[2]
-    filled, left_out = results[1]
+    filled, left_out, _ = results[1]
     assert (
         list(filled) == ["visit_specialty", "dept_specialty"]
         and filled["dept_specialty"] > 0
