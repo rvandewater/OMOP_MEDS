@@ -104,6 +104,11 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     # after discharge but often dated at the visit's start, a leak into every prediction during the stay. On by
     # default; `omop-meds-precheck` counts the rows it moves.
     "billing_leak_guard": True,
+    # With billing_leak_guard, what to do with a row it would move whose visit has no end (an admission still
+    # ongoing at export, or a missing end): `keep` (default) leaves it at its time, often the visit's start, which
+    # then leaks during the stay; `drop` leaves it out, counted per table in the log and in metadata/dataset.json
+    # (`open_visit_known_at_end_dropped`). A placeholder end (e.g. a far-future date) is not detected.
+    "open_visit_known_at_end": "keep",
     # Code a row with no concept at all (every concept column 0 or null) by its source value (the table block's
     # `source_value_cols`, e.g. procedure_source_value) as `OMOP_<table>_SOURCE//<text>`, instead of
     # `OMOP_<table>//UNK`. Off by default: source values are free text, of high cardinality, and a site may consider
@@ -357,6 +362,7 @@ def _write_settings(
         )
         if options["billing_leak_guard"]
         else {},
+        "open_visit_known_at_end_dropped": _open_visit_drops(out_dir),
     }
     settings = {
         k: v
@@ -370,6 +376,14 @@ def _write_settings(
     (out_dir / SETTINGS_FILE).write_text(
         json.dumps(settings, default=lambda v: OmegaConf.to_container(v, resolve=True))
     )
+
+
+def _open_visit_drops(out_dir: Path) -> dict[str, int]:
+    """Per table, the rows `open_visit_known_at_end=drop` left out ({} without the option)."""
+    from .pre_meds import OPEN_VISIT_DROPS_FILE
+
+    fp = out_dir / OPEN_VISIT_DROPS_FILE
+    return json.loads(fp.read_text()) if fp.is_file() else {}
 
 
 def _registered_spec(spec_ref: str) -> dict[str, str]:

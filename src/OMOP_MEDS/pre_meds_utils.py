@@ -1691,6 +1691,61 @@ def visit_ends(visit_df: pl.LazyFrame) -> pl.LazyFrame:
     )
 
 
+def open_visits(visit_df: pl.LazyFrame) -> pl.LazyFrame:
+    """The visits without an end (no `visit_end_datetime` and no `visit_end_date` in any of their rows): the
+    `visit_occurrence_id`s `visit_ends` leaves out, such as admissions still ongoing when the data was exported.
+
+    Examples:
+        >>> from datetime import date, datetime
+        >>> visits = pl.LazyFrame({
+        ...     "visit_occurrence_id": ["1", "2", "3", "3"],
+        ...     "visit_end_datetime": [datetime(2020, 1, 3, 10), None, None, None],
+        ...     "visit_end_date": [None, None, date(2020, 1, 5), None],
+        ... })
+        >>> open_visits(visits).collect()["visit_occurrence_id"].to_list()
+        [2]
+    """
+    end = build_preferred_event_datetime(
+        visit_df.collect_schema(),
+        primary_datetime_col="visit_end_datetime",
+        primary_date_col="visit_end_date",
+        output_col="_visit_end",
+    )
+    return (
+        visit_df.select(pl.col(ADMISSION_ID).cast(pl.Int64, strict=False), end)
+        .drop_nulls(ADMISSION_ID)
+        .group_by(ADMISSION_ID)
+        .agg(pl.col("_visit_end").max())
+        .filter(pl.col("_visit_end").is_null())
+        .select(ADMISSION_ID)
+        .sort(ADMISSION_ID)
+    )
+
+
+def known_at_open_visit_end(
+    schema: Any, open_visit_ids: pl.Series, rules: Mapping[str, Iterable[int]]
+) -> pl.Expr | None:
+    """Whether a row is known only at its visit's end (`known_at_visit_end`) and its visit has no end
+    (`open_visits`): `move_to_visit_end` cannot place it, so it keeps its time, often the visit's start, though it
+    is known only once the visit ends. None if the table has no rule column or no `visit_occurrence_id`.
+
+    Examples:
+        >>> df = pl.DataFrame({"visit_occurrence_id": [1, 2, 2, None], "condition_type_concept_id": [32821, 32821, 32817, 32821]})
+        >>> df.select(known_at_open_visit_end(df.schema, pl.Series([2]), {"type_concept_id": [32821]}))["open"].to_list()
+        [False, True, False, False]
+    """
+    known = known_at_visit_end(schema, rules)
+    if known is None or ADMISSION_ID not in schema:
+        return None
+    in_open_visit = (
+        pl.col(ADMISSION_ID)
+        .cast(pl.Int64, strict=False)
+        .is_in(open_visit_ids.cast(pl.Int64).implode())
+        .fill_null(False)
+    )
+    return (known & in_open_visit).alias("open")
+
+
 def known_at_visit_end(
     schema: Any, rules: Mapping[str, Iterable[int]]
 ) -> pl.Expr | None:

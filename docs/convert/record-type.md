@@ -97,9 +97,27 @@ set to that end (`visit_end_datetime`, else the end of `visit_end_date`, as the 
 midnight end is the end of its date, and an [end before its start](times.md#ends-before-their-starts) is corrected
 first). A time
 already at or after the visit's end is kept, so the move is to `max(time, visit end)`. Rows without a
-`visit_occurrence_id`, or whose visit has no end or is missing from `visit_occurrence`, keep their times. The
+`visit_occurrence_id`, or whose visit has no end ([unless left out](#visits-without-an-end-open_visit_known_at_end)) or is missing from `visit_occurrence`, keep their times. The
 setting, and with it on, the rules applied, are recorded in `metadata/dataset.json` (`omop_meds.billing_leak_guard`,
 `omop_meds.known_at_visit_end`).
+
+### Visits without an end: `open_visit_known_at_end`
+
+A visit with neither `visit_end_datetime` nor `visit_end_date` has no end to move its rows to. By default
+(`open_visit_known_at_end=keep`) its rows known only at its end keep their times, often the visit's start, so a
+billing code or discharge diagnosis is visible during the stay. A batch export may have a few such visits; when
+converting patients whose stays are still ongoing (e.g. at run time, for live predictions), every open admission
+has none. There, set `drop`: these rows are left out until the visit has an end.
+
+```bash
+meds-extract-run spec=OMOP ... "overrides=['++stage_cfg.open_visit_known_at_end=drop']"
+```
+
+The pre-MEDS step logs, per table, how many rows it leaves out, and `metadata/dataset.json` records them
+(`omop_meds.open_visit_known_at_end_dropped`). It applies only with `billing_leak_guard` on, and only to visits in
+`visit_occurrence`: rows whose `visit_occurrence_id` is missing from it are kept. An end that is a placeholder,
+such as a far-future date, is not detected: rows of such a visit are moved to it. Counting the rows costs one more
+pass over each table with rows known only at their visit's end, when some visit has no end.
 
 ### Copies without a visit
 

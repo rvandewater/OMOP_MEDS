@@ -299,3 +299,77 @@ def test_every_guarded_table_has_an_event_start_time(version: str):
         if block.get("datetime_resolver"):
             schema["preferred_time"] = pl.Datetime("us")
         assert event_start_time(schema) is not None, (version, table)
+
+
+def test_open_visit_known_at_end_drop_leaves_out_billing_rows_of_visits_without_an_end(
+    tmp_path: Path, caplog
+):
+    """A billing row of a visit without an end cannot be moved to it: kept at its time by default (`keep`), left
+    out and counted with `open_visit_known_at_end=drop`. Other rows of that visit, and billing rows of a visit
+    with an end, are kept either way."""
+    import json
+
+    from OMOP_MEDS.pre_meds import OPEN_VISIT_DROPS_FILE
+
+    raw = tmp_path / "raw"
+    stage_local_demo_omop(raw)
+    (p1, open_visit, start1, _), (p2, closed_visit, start2, end2), _ = _visits(
+        raw
+    ).rows()
+    visits_fp = raw / "visit_occurrence.csv"
+    is_open = pl.col("visit_occurrence_id") == str(open_visit)
+    pl.read_csv(visits_fp, infer_schema=False).with_columns(
+        visit_end_date=pl.when(is_open).then(None).otherwise("visit_end_date"),
+        visit_end_datetime=pl.when(is_open).then(None).otherwise("visit_end_datetime"),
+    ).write_csv(visits_fp)
+    conditions = pl.DataFrame(
+        [
+            (
+                1,
+                p1,
+                open_visit,
+                BILLING,
+                CODE,
+                start1.date(),
+                start1,
+            ),  # left out with drop
+            (2, p1, open_visit, EHR, CODE, start1.date(), start1),  # not a billing row
+            (3, p2, closed_visit, BILLING, CODE, start2.date(), start2),  # moved
+        ],
+        schema=[
+            "condition_occurrence_id",
+            "person_id",
+            "visit_occurrence_id",
+            "condition_type_concept_id",
+            "condition_concept_id",
+            "condition_start_date",
+            "condition_start_datetime",
+        ],
+        orient="row",
+    )
+    write_export(
+        conditions.with_columns(pl.all().cast(pl.String)),
+        CDM["5.3"]["condition_occurrence"],
+        raw / "condition_occurrence.csv",
+    )
+
+    def starts(written: pl.DataFrame) -> dict[int, datetime]:
+        return dict(
+            written.select(
+                "condition_occurrence_id", "condition_start_datetime"
+            ).iter_rows()
+        )
+
+    kept = _pre_meds(raw, tmp_path / "keep", sharded=False)
+    assert starts(kept) == {1: start1, 2: start1, 3: end2}
+    assert not (tmp_path / "keep" / OPEN_VISIT_DROPS_FILE).exists()
+
+    with caplog.at_level(logging.INFO, logger="OMOP_MEDS.pre_meds"):
+        dropped = _pre_meds(
+            raw, tmp_path / "drop", sharded=False, open_visit_known_at_end="drop"
+        )
+    assert starts(dropped) == {2: start1, 3: end2}
+    assert "left out 1 rows of condition_occurrence" in caplog.text
+    counts = json.loads((tmp_path / "drop" / OPEN_VISIT_DROPS_FILE).read_text())
+    # The demo's own billing observations of that visit are left out too.
+    assert counts["condition_occurrence"] == 1

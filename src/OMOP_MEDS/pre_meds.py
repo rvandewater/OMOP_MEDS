@@ -1,5 +1,6 @@
 """Performs pre-MEDS data wrangling for OMOP datasets."""
 
+import json
 import os
 import shutil
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -66,6 +67,8 @@ from .pre_meds_utils import (
     add_record_type,
     move_to_visit_end,
     visit_ends,
+    open_visits,
+    known_at_open_visit_end,
     billing_copy_keys,
     drop_billing_copies_from_files,
     SOURCE_VALUE,
@@ -115,6 +118,12 @@ SOURCE_VALUES_DIR = ".source_values"
 #: The note's text: the bulk of a note table and its most identifying column. No event of the packaged spec reads
 #: it, so the pre-MEDS note table keeps it only when something does (`keeps_note_text`).
 NOTE_TEXT = "note_text"
+
+
+#: Per table, the rows `open_visit_known_at_end=drop` left out (`OPEN_VISIT_DROPS_FILE` in the pre-MEDS dir),
+#: recorded in `metadata/dataset.json`.
+OPEN_VISIT_DROPS_FILE = "open_visit_drops.json"
+OPEN_VISIT_MODES = ("keep", "drop")
 
 
 def keeps_note_text(cfg: Mapping, nlp_config: Mapping | None) -> bool:
@@ -1190,15 +1199,37 @@ def main(cfg: DictConfig) -> None:
             "the guard would move."
         )
     visit_end_lookup: pl.LazyFrame | bool | None = None
+    # Such rows of a visit without an end (an admission still ongoing at export) cannot be moved to it: kept at
+    # their time by default (`keep`), left out with `drop` (`open_visit_known_at_end`).
+    open_visit_mode = str(cfg.get("open_visit_known_at_end", "keep")).lower()
+    if open_visit_mode not in OPEN_VISIT_MODES:
+        raise ValueError(
+            f"open_visit_known_at_end must be one of {OPEN_VISIT_MODES}, not {open_visit_mode!r}."
+        )
+    if open_visit_mode == "drop" and not leak_guard_rules:
+        logger.warning(
+            "open_visit_known_at_end=drop applies only with billing_leak_guard on: no row is left out."
+        )
+    open_visit_ids: pl.Series | None = None
+    open_visit_drops_fp = MEDS_input_dir / OPEN_VISIT_DROPS_FILE
+    # A partial run's earlier tables are not converted again: their counts stay.
+    open_visit_drops: dict[str, int] = (
+        json.loads(open_visit_drops_fp.read_text())
+        if open_visit_mode == "drop" and open_visit_drops_fp.is_file()
+        else {}
+    )
+    if open_visit_mode != "drop":
+        open_visit_drops_fp.unlink(missing_ok=True)
 
     def maybe_move_to_visit_end(
-        table_df: pl.LazyFrame,
+        table: str, table_df: pl.LazyFrame
     ) -> tuple[pl.LazyFrame, pl.LazyFrame | None]:
         """`move_to_visit_end` with the visits' ends, if `billing_leak_guard` is on and there is a visit table, and
         the copy keys of the rows it can move, taken before it moves them (`billing_copy_keys`; None if the guard
         moves nothing in the table): a row without a visit with one of these keys is dropped once the table is
-        written (`drop_billing_copies_from_files`)."""
-        nonlocal visit_end_lookup
+        written (`drop_billing_copies_from_files`). With `open_visit_known_at_end=drop`, the rows it would move
+        but whose visit has no end (`known_at_open_visit_end`) are left out and counted in `open_visit_drops`."""
+        nonlocal visit_end_lookup, open_visit_ids
         if not leak_guard_rules or visit_end_lookup is False:
             return table_df, None
         if visit_end_lookup is None:
@@ -1213,19 +1244,53 @@ def main(cfg: DictConfig) -> None:
             # The visits' ends as their end events have them: unknown midnights nulled, the site's
             # `start_datetime_cols` and `end_datetime_cols` taken, and an end before the start corrected, as for the
             # visit_occurrence rows themselves.
-            visit_end_lookup = visit_ends(
-                correct_end_before_start(
-                    take_datetime_cols(
-                        null_midnights(visit_df, "visit_occurrence"),
-                        table_datetime_cols.get("visit_occurrence", {}),
-                    ),
-                    END_BEFORE_START_TABLES["visit_occurrence"],
-                )
+            corrected_visits = correct_end_before_start(
+                take_datetime_cols(
+                    null_midnights(visit_df, "visit_occurrence"),
+                    table_datetime_cols.get("visit_occurrence", {}),
+                ),
+                END_BEFORE_START_TABLES["visit_occurrence"],
             )
+            visit_end_lookup = visit_ends(corrected_visits)
+            if open_visit_mode == "drop":
+                # One small column of visit ids, read once.
+                open_visit_ids = (
+                    open_visits(corrected_visits)
+                    .collect(engine="streaming")
+                    .get_column("visit_occurrence_id")
+                )
+                logger.info(
+                    f"open_visit_known_at_end=drop: {len(open_visit_ids):,} visits have no end; the rows known "
+                    "only at their end are left out."
+                )
+        copy_keys = billing_copy_keys(table_df, leak_guard_rules)
+        is_open = (
+            known_at_open_visit_end(
+                table_df.collect_schema(), open_visit_ids, leak_guard_rules
+            )
+            if open_visit_ids is not None and len(open_visit_ids)
+            else None
+        )
+        if is_open is not None:
+            # One more streaming pass, only when some visit has no end.
+            n = table_df.select(is_open.sum()).collect(engine="streaming").item() or 0
+            if n:
+                table_df = table_df.filter(~is_open)
+                open_visit_drops[table] = open_visit_drops.get(table, 0) + int(n)
         return (
             move_to_visit_end(table_df, visit_end_lookup, leak_guard_rules),
-            billing_copy_keys(table_df, leak_guard_rules),
+            copy_keys,
         )
+
+    def log_open_visit_drops(table: str) -> None:
+        if open_visit_mode != "drop":
+            return
+        if n := open_visit_drops.get(table):
+            logger.info(
+                f"open_visit_known_at_end=drop: left out {n:,} rows of {table} known only at their visit's end "
+                "whose visit has no end."
+            )
+        open_visit_drops_fp.write_text(json.dumps(open_visit_drops))
 
     def join_event_context(
         table: str, table_df: pl.LazyFrame
@@ -1262,7 +1327,7 @@ def main(cfg: DictConfig) -> None:
                     {"visit_specialty": "provider_specialty"},
                     cfg["provider_specialty"],
                 )
-            table_df, copy_keys = maybe_move_to_visit_end(table_df)
+            table_df, copy_keys = maybe_move_to_visit_end(table, table_df)
         if table in VALUE_AT_END_TABLES:
             # After the leak guard, which can move the start and end.
             table_df = split_value_at_end(table_df, *VALUE_AT_END_TABLES[table])
@@ -1538,6 +1603,7 @@ def main(cfg: DictConfig) -> None:
         log_end_before_start(tbl_prefix)
         log_milestones_before_start(tbl_prefix)
         log_placeholders(tbl_prefix)
+        log_open_visit_drops(tbl_prefix)
 
     required = cfg.get("required_tables") or []
     for table in required:
@@ -1578,6 +1644,8 @@ def main(cfg: DictConfig) -> None:
         )
         logger.info(f"Wrote {table} without rows, as the input has none or it is off.")
 
+    if open_visit_mode == "drop":
+        open_visit_drops_fp.write_text(json.dumps(open_visit_drops))
     logger.info(
         f"Done! All dataframes processed and written to {str(MEDS_input_dir.resolve())}"
     )
