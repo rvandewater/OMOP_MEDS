@@ -112,6 +112,36 @@ PROCEDURE_END_COLUMNS = {
 OPTIONAL_TABLES = ("payer_plan_period", "note_nlp", "episode")
 #: The directory, in the pre-MEDS output, of the source values `source_value_fallback` may use, one file per table.
 SOURCE_VALUES_DIR = ".source_values"
+#: The note's text: the bulk of a note table and its most identifying column. No event of the packaged spec reads
+#: it, so the pre-MEDS note table keeps it only when something does (`keeps_note_text`).
+NOTE_TEXT = "note_text"
+
+
+def keeps_note_text(cfg: Mapping, nlp_config: Mapping | None) -> bool:
+    """Whether the pre-MEDS note table keeps `note_text`: with `note_text_output` on (the post-stage writes it to
+    `notes/`), with the `nlp_features` reading it, or when the spec's note block reads it (`required_tables`,
+    the columns per table of the spec, as the `omop_pre_meds` stage passes them).
+
+    Examples:
+        >>> keeps_note_text({"required_tables": {"note": ["note_id", "note_title"]}}, None)
+        False
+        >>> keeps_note_text({"required_tables": {"note": ["note_id", "note_text"]}}, None)
+        True
+        >>> keeps_note_text({"note_text_output": True}, None)
+        True
+        >>> keeps_note_text({}, {"enabled": True, "text_column": "note_text"})
+        True
+    """
+    required = cfg.get("required_tables") or {}
+    spec_reads = isinstance(required, Mapping) and NOTE_TEXT in (
+        required.get("note") or []
+    )
+    nlp_reads = bool(
+        nlp_config
+        and nlp_config.get("enabled", False)
+        and nlp_config.get("text_column") == NOTE_TEXT
+    )
+    return bool(cfg.get("note_text_output", False)) or spec_reads or nlp_reads
 
 
 def optional_tables_off(options: Mapping, omop_version: str) -> set[str]:
@@ -513,6 +543,16 @@ def main(cfg: DictConfig) -> None:
     functions = {}
     schema_loader = get_schema_loader(omop_version)
     nlp_config = common.get("nlp_features", None)
+    keep_note_text = keeps_note_text(cfg, nlp_config)
+    if not keep_note_text:
+        logger.info(
+            f"{NOTE_TEXT} not kept in pre-MEDS (no NLP features, no note text output, spec doesn't read it)."
+        )
+    elif cfg.get("note_text_output", False):
+        logger.warning(
+            "note_text_output=true: the note text is kept in the pre-MEDS note table and written to notes/ in the "
+            "output: identifying text, to protect like the OMOP export."
+        )
     # Texts that mean "no value" and provider/care site IDs that mean "no row" (a site's dummy rows): nulled, so
     # that they give no event or category. Unset (nothing nulled) unless a site config sets them.
     placeholder_values, placeholder_ids = placeholder_settings(common)
@@ -654,6 +694,13 @@ def main(cfg: DictConfig) -> None:
             PLACEHOLDER_COLS_KEY,
         ):
             preprocessor_cfg.pop(key, None)
+        if table_name == "note" and not keep_note_text:
+            # Most of the note table's size, and its most identifying text: left on disk only while needed.
+            preprocessor_cfg["output_data_cols"] = [
+                c
+                for c in preprocessor_cfg.get("output_data_cols") or []
+                if c != NOTE_TEXT
+            ]
         if placeholder_cols:
             # Listing a column is enough: a site spec selects on it, so it is kept.
             output_data_cols = list(preprocessor_cfg.get("output_data_cols") or [])

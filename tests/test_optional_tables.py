@@ -176,7 +176,7 @@ def runs(tmp_path_factory):
         tmp / "on",
         raw,
         "skip_stages=[sumeds_enrich]",
-        f"overrides=['cleanup_intermediates=false',{','.join(ON)}]",
+        f"overrides=['cleanup_intermediates=false',{','.join(ON)},'++stage_cfg.note_text_output=true']",
         env=env,
     )
     run_omop(tmp / "off", raw, "skip_stages=[sumeds_enrich]", env=env)
@@ -192,6 +192,44 @@ def test_off_by_default_the_tables_give_no_events(runs):
     present = _provenance(tmp / "off")["tables_present_not_converted"]
     assert set(OPTIONAL_TABLES) <= set(present)
     assert set(OPTIONAL_TABLES) <= set(_provenance(tmp / "on")["tables_converted"])
+
+
+def test_note_text_output_writes_each_note_events_text_next_to_its_shard(runs):
+    """With note_text_output (on in the `on` run only), notes/ mirrors data/: each note event of a shard, with
+    its time and code, and the note's text from the input. The data itself is unchanged (the test above)."""
+    tmp, *_ = runs
+    data, notes = tmp / "on" / "data", tmp / "on" / "notes"
+    shards = sorted(fp.relative_to(data) for fp in data.rglob("*.parquet"))
+    assert sorted(fp.relative_to(notes) for fp in notes.rglob("*.parquet")) == shards
+    assert not (tmp / "off" / "notes").exists()
+    raw_notes = pl.read_csv(tmp / "raw" / "note.csv", infer_schema=False).select(
+        pl.col("note_id").cast(pl.Int64), "note_title", "note_text"
+    )
+    written = []
+    for shard in shards:
+        events = pl.read_parquet(data / shard).filter(
+            pl.col("source_block") == "note/note"
+        )
+        texts = pl.read_parquet(notes / shard)
+        assert texts.select("subject_id", "time", "link_id", "code").equals(
+            events.select("subject_id", "time", "link_id", "code")
+        )
+        written.append(texts)
+    written = pl.concat(written)
+    expected = written.select("link_id").join(
+        raw_notes, left_on="link_id", right_on="note_id", how="left"
+    )
+    assert written.height == raw_notes.height
+    assert written.select("note_title", "note_text").equals(
+        expected.select("note_title", "note_text")
+    )
+    provenance = _provenance(tmp / "on")
+    assert provenance["note_text_output"] is True
+    assert (provenance["note_texts_written"], provenance["notes_without_text"]) == (
+        raw_notes.height,
+        0,
+    )
+    assert "note_texts_written" not in _provenance(tmp / "off")
 
 
 def test_payer_periods_start_and_end_at_the_end_of_their_dates(runs):
