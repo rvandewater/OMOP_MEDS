@@ -65,14 +65,18 @@ def finish_codes_metadata(
 
     logger.info(f"Writing code metadata from {codes_source} to {codes_dest}")
     data = pl.scan_parquet(MEDS_cohort_dir / "data/**/*.parquet")
+    # Counted per (code, table) with the streaming engine, then per code: the in-memory engine would load the
+    # code of every event (billions in a large dataset) before grouping; the pairs are few (codes x tables).
     collected = (
         data.select("code", event_table(data.collect_schema()))
+        .group_by("code", "table_name")
+        .agg(pl.len().alias("occurrence_count"))
+        .collect(engine="streaming")
         .group_by("code")
         .agg(
-            pl.len().alias("occurrence_count"),
+            pl.col("occurrence_count").sum(),
             pl.col("table_name").drop_nulls().unique().sort().alias("tables"),
         )
-        .collect()
         .with_columns(
             pl.when(pl.col("tables").list.len() > 0).then(pl.col("tables")),
             pl.col("code").str.replace(r"(//start|//end)$", "").alias("base_code"),
