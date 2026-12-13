@@ -8,6 +8,7 @@ import shutil
 from pathlib import Path
 
 import polars as pl
+from MEDS_extract.config import MessyConfig
 from omegaconf import OmegaConf
 
 from OMOP_MEDS.omop_versions import (
@@ -15,6 +16,7 @@ from OMOP_MEDS.omop_versions import (
     get_schema_loader,
     load_pre_meds_tables,
 )
+from OMOP_MEDS.stages import _pre_meds
 
 DEMO_RESOURCES_DIR = Path(__file__).resolve().parent / "demo_resources"
 
@@ -218,3 +220,64 @@ def stage_visit_details(version: str, raw: Path) -> pl.DataFrame:
     return segments.with_columns(
         pl.col("visit_occurrence_id", "person_id").cast(pl.Int64)
     )
+
+
+def writable_copy(src: Path, dst: Path) -> Path:
+    """Copy `src` (a shared, read-only run's input or output: `conftest.SharedRun`) to `dst`, writable."""
+    shutil.copytree(src, dst)
+    for path in [dst, *dst.rglob("*")]:
+        path.chmod(0o755 if path.is_dir() else 0o644)
+    return dst
+
+
+def run_pre_meds_stage(raw: Path, out: Path, **options) -> Path:
+    """The `omop_pre_meds` stage of `meds-extract-run spec=OMOP` alone, in this process: `raw` to pre-MEDS tables
+    in `out`, with the stage `options` (e.g. `omop_version`). Without MEDS-Extract's stages, it takes a second or
+    two instead of a whole run."""
+    _pre_meds(
+        OmegaConf.create(
+            {
+                "worker": 0,
+                "input_dir": str(raw),
+                "MESSY_config_fp": "OMOP",
+                "stages": [],
+                "do_overwrite": True,
+                "stage_cfg": {**options, "output_dir": str(out)},
+            }
+        )
+    )
+    return out
+
+
+def _pre_meds_tables(pre_meds_dir: Path) -> dict[str, pl.DataFrame]:
+    tables = {}
+    for fp in pre_meds_dir.iterdir():
+        if fp.suffix == ".parquet":
+            tables[fp.stem] = pl.read_parquet(fp)
+        elif fp.is_dir() and not fp.name.startswith("."):
+            tables[fp.name] = pl.read_parquet(fp / "*.parquet")
+    return tables
+
+
+def assert_same_pre_meds(pre_meds_dir: Path, reference_dir: Path) -> None:
+    """Assert that two pre-MEDS outputs (`run_pre_meds_stage`) convert to the same MEDS data and code metadata.
+
+    MEDS-Extract's stages and the code metadata stage read only the pre-MEDS tables, the same spec for every OMOP
+    version, and from the stage's settings only its options: two inputs whose pre-MEDS tables are the same in
+    every column the spec reads give the same events, whatever their OMOP version. So a test of the MEDS output of
+    one version covers another whose pre-MEDS tables this finds the same. They are compared in every column both
+    have; a column only one of them has is one of its CDM version's own, which the spec must not read.
+    """
+    tables, reference = _pre_meds_tables(pre_meds_dir), _pre_meds_tables(reference_dir)
+    assert tables.keys() == reference.keys()
+    read = MessyConfig.load("OMOP").needed_source_columns()
+    for name, df in tables.items():
+        ref = reference[name]
+        common = [c for c in ref.columns if c in df.columns]
+        assert set(read.get(name, [])) <= set(common), (name, read[name], common)
+        # With the dtypes: `equals` compares them too.
+        assert (
+            df.select(common)
+            .sort(common, nulls_last=True)
+            .equals(ref.select(common).sort(common, nulls_last=True))
+        ), name

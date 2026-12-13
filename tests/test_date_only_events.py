@@ -11,7 +11,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 import yaml
-from helpers import CONFIGS, stage_demo_as
+from helpers import CONFIGS
 from omop_run import run_omop
 
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS
@@ -82,12 +82,14 @@ def _events(cohort: Path) -> pl.DataFrame:
 
 
 def test_an_export_without_datetimes_times_every_event_by_its_date(
-    tmp_path: Path,
+    tmp_path: Path, visit_details_run
 ):
-    with_datetimes = stage_demo_as("5.4", tmp_path / "raw")
+    # The demo with visit_detail segments, as OMOP 5.4: the run is shared (`conftest.visit_details_run`); the
+    # export without datetimes is converted with the same arguments.
+    with_datetimes = visit_details_run("5.4")
     date_only = tmp_path / "raw_date_only"
     date_only.mkdir()
-    for fp in with_datetimes.glob("*.csv"):
+    for fp in with_datetimes.raw.glob("*.csv"):
         df = pl.read_csv(fp, infer_schema=False)
         df.with_columns(
             pl.lit(None, pl.Utf8).alias(c)
@@ -95,10 +97,16 @@ def test_an_export_without_datetimes_times_every_event_by_its_date(
             if c.endswith("_datetime")
         ).write_csv(date_only / fp.name)
 
-    for raw in (with_datetimes, date_only):
-        run_omop(tmp_path / f"out_{raw.name}", raw, "skip_stages=[sumeds_enrich]")
-    full = _events(tmp_path / "out_raw")
-    dates = _events(tmp_path / "out_raw_date_only")
+    run_omop(
+        tmp_path / "out_date_only",
+        date_only,
+        "skip_stages=[sumeds_enrich]",
+        "overrides=['++stage_cfg.omop_version=5.4']",
+        env={"OMOP_VERSION": "5.3"},
+    )
+    full = _events(with_datetimes.out)
+    dates = _events(tmp_path / "out_date_only")
+    assert full.filter(pl.col("table_name") == "visit_detail").height > 0
 
     # Births come from year/month/day_of_birth instead, at midnight; static rows have no time.
     timed = (pl.col("code") != "MEDS_BIRTH") & pl.col("time").is_not_null()
