@@ -41,11 +41,13 @@ DATA_DERIVED_OPTIONS = (
     "source_value_fallback",
     "source_value_min_count",
 )
-#: Options that are the run's own: which persons it converts, how it batches, and the reference itself.
+#: Options that are the run's own: which persons it converts, how it batches, when its input was queried
+#: (`query_time`, which a later export of the same database does not share), and the reference itself.
 RUN_OPTIONS = (
     "limit_subjects",
     "limit_subjects_seed",
     "pre_meds_config",
+    "query_time",
     "reference_dataset",
     "reference_strict",
 )
