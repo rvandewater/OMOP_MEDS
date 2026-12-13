@@ -1,4 +1,5 @@
 import logging
+import shutil
 import os
 from collections.abc import Mapping
 from pathlib import Path
@@ -281,6 +282,130 @@ def drop_empty_columns(cohort_dir: Path, columns: list[str]) -> list[str]:
                 pl.scan_parquet(fp).drop(here).sink_parquet(tmp_fp)
                 os.replace(tmp_fp, fp)
     return drop
+
+
+#: The folder, next to `data/`, that `note_text_output` writes the note text to, one file per data shard.
+NOTES_DIR = "notes"
+NOTE_TEXT_COLUMNS = ["subject_id", "time", "link_id", "code", "note_title", "note_text"]
+
+
+def write_note_texts(cohort_dir: Path, pre_MEDS_dir: Path) -> dict[str, int]:
+    """Write the text of every note event of `data/<split>/<shard>.parquet` to `notes/<split>/<shard>.parquet`
+    (`NOTE_TEXT_COLUMNS`), so a subject's notes are in the split and shard of their events; returns the number of
+    rows written (`note_texts_written`) and of those without text (`notes_without_text`).
+
+    A note event is an event of the `note` table (`event_table`); its `time` is the event's leakage-safe time and
+    `link_id` its `note_id`, by which `note_title` and `note_text` are joined from the pre-MEDS note table. The
+    pre-MEDS table is read once, streaming, and split by the shard of its subject into a staging folder; each
+    shard then joins only its own notes. Each data shard gets a file, empty without note events. A `notes/` of an
+    earlier run is replaced. No text is logged.
+
+    Examples:
+        >>> import tempfile
+        >>> from datetime import datetime
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     for split, subject in (("train", 1), ("held_out", 2)):
+        ...         fp = Path(d, "data", split, "0.parquet")
+        ...         fp.parent.mkdir(parents=True)
+        ...         pl.DataFrame({
+        ...             "subject_id": [subject, subject], "time": [datetime(2020, 1, 1), datetime(2020, 1, 2)],
+        ...             "code": ["NOTE//X", "LOINC//1"], "link_id": [10 * subject, None],
+        ...             "source_block": ["note/note", "measurement/measurement"],
+        ...         }).write_parquet(fp)
+        ...     pre = Path(d, "omop_pre_meds")
+        ...     pre.mkdir()
+        ...     pl.DataFrame({"note_id": [10, 20], "person_id": [1, 2], "note_title": ["T1", "T2"],
+        ...                   "note_text": ["text one", None]}).write_parquet(pre / "note.parquet")
+        ...     counts = write_note_texts(Path(d), pre)
+        ...     train = pl.read_parquet(Path(d, "notes", "train", "0.parquet"))
+        ...     held_out = pl.read_parquet(Path(d, "notes", "held_out", "0.parquet"))
+        ...     staging_left = Path(d, "notes", ".staging").exists()
+        >>> counts, staging_left
+        ({'note_texts_written': 2, 'notes_without_text': 1}, False)
+        >>> train.columns
+        ['subject_id', 'time', 'link_id', 'code', 'note_title', 'note_text']
+        >>> train.select("subject_id", "link_id", "note_title").rows(), held_out["subject_id"].to_list()
+        ([(1, 10, 'T1')], [2])
+    """
+    note_fp = pre_MEDS_dir / "note.parquet"
+    note_fps = (
+        [note_fp]
+        if note_fp.is_file()
+        else sorted((pre_MEDS_dir / "note").glob("*.parquet"))
+    )
+    if not note_fps:
+        raise FileNotFoundError(
+            f"note_text_output: no pre-MEDS note table in {pre_MEDS_dir} to read the note text from (was it "
+            "removed by cleanup_intermediates? rerun the whole ETL)."
+        )
+    notes = pl.scan_parquet(note_fps)
+    if "note_text" not in notes.collect_schema():
+        raise ValueError(
+            f"note_text_output: the pre-MEDS note table in {pre_MEDS_dir} has no note_text column (a site "
+            "pre-MEDS config without note_text in the note block's output_data_cols, or nlp_features, which "
+            "replace the text by its features)."
+        )
+    shards = sorted((cohort_dir / "data").rglob("*.parquet"))
+    out_dir = cohort_dir / NOTES_DIR
+    shutil.rmtree(out_dir, ignore_errors=True)
+    staging = out_dir / ".staging"
+
+    def note_events(fp: Path) -> pl.LazyFrame:
+        df = pl.scan_parquet(fp)
+        return df.filter(event_table(df.collect_schema()) == "note").select(
+            "subject_id", "time", "link_id", "code"
+        )
+
+    # The shard of each subject with notes: small next to the notes, so the text is read only once.
+    subject_shards = pl.concat(
+        [
+            note_events(fp)
+            .select(pl.col("subject_id").cast(pl.Int64))
+            .unique()
+            .with_columns(shard=pl.lit(i, pl.Int64))
+            for i, fp in enumerate(shards)
+        ]
+    ).collect()
+    text_schema = {"note_id": pl.Int64, "note_title": pl.String, "note_text": pl.String}
+    notes.select(
+        pl.col("person_id").cast(pl.Int64).alias("subject_id"),
+        *(pl.col(c).cast(t) for c, t in text_schema.items()),
+    ).join(subject_shards.lazy(), on="subject_id").drop("subject_id").sink_parquet(
+        pl.PartitionBy(staging, key="shard", include_key=False), mkdir=True
+    )
+    counts = {"note_texts_written": 0, "notes_without_text": 0}
+    for i, fp in enumerate(shards):
+        part = staging / f"shard={i}"
+        texts = (
+            pl.scan_parquet(part / "*.parquet")
+            if part.is_dir()
+            else pl.LazyFrame(schema=text_schema)
+        )
+        events = note_events(fp)
+        link_type = events.collect_schema()["link_id"]
+        out = events.join(
+            texts.unique("note_id").with_columns(pl.col("note_id").cast(link_type)),
+            left_on="link_id",
+            right_on="note_id",
+            how="left",
+            maintain_order="left",
+        ).select(NOTE_TEXT_COLUMNS)
+        out_fp = out_dir / fp.relative_to(cohort_dir / "data")
+        out_fp.parent.mkdir(parents=True, exist_ok=True)
+        out.sink_parquet(out_fp)
+        n, without = (
+            pl.scan_parquet(out_fp)
+            .select(
+                pl.len(),
+                (pl.col("note_text").is_null() | (pl.col("note_text") == "")).sum(),
+            )
+            .collect()
+            .row(0)
+        )
+        counts["note_texts_written"] += n
+        counts["notes_without_text"] += without
+    shutil.rmtree(staging, ignore_errors=True)
+    return counts
 
 
 def code_concept_links(pre_MEDS_dir: Path, event_cfg) -> pl.DataFrame:

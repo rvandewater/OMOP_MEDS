@@ -17,7 +17,6 @@ from helpers import (
     VISIT_COLUMNS_RENAMED_IN_5_4,
     stage_demo_as,
 )
-from omop_run import run_omop
 
 from OMOP_MEDS.omop_versions import (
     EXTENSION_COLUMNS,
@@ -311,26 +310,19 @@ def test_pre_meds_keeps_each_versions_cdm_columns(tmp_path: Path, monkeypatch, v
 
 
 def test_the_same_export_in_each_versions_layout_gives_the_same_meds_events(
-    tmp_path: Path, monkeypatch
+    visit_details_run,
 ):
+    """The demo with visit_detail segments (`helpers.stage_visit_details`, which adds the specimens of
+    `stage_demo_as`) in each version's column layout; the version given as the stage option, which takes
+    precedence over OMOP_VERSION (5.3). The runs are shared (`conftest.visit_details_run`)."""
     events = {}
     for version in SUPPORTED_OMOP_VERSIONS:
-        raw = stage_demo_as(version, tmp_path / f"raw_{version}")
-        cohort = tmp_path / f"out_{version}"
-        # The stage option, which takes precedence over OMOP_VERSION.
-        monkeypatch.setenv("OMOP_VERSION", "5.3")
-        run_omop(
-            cohort,
-            raw,
-            "skip_stages=[sumeds_enrich]",
-            f"overrides=['++stage_cfg.omop_version={version}']",
-        )
-
-        df = read_events(cohort)
+        df = read_events(visit_details_run(version).out)
         events[version] = df.sort(df.columns, nulls_last=True)
 
     assert (
         events["5.3"].filter(pl.col("table_name") == "specimen").height == N_SPECIMENS
     )
+    assert events["5.3"].filter(pl.col("table_name") == "visit_detail").height > 0
     assert events["5.4"].equals(events["5.3"])
     assert events["5.5"].equals(events["5.3"])

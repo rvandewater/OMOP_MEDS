@@ -158,6 +158,11 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     # Oncology episodes (CDM 5.4+) as `EPISODE//...//start|end` events. Abstracted after the fact: boundaries and
     # numbers can depend on later data.
     "episode": False,
+    # Write the note text next to the MEDS data, as `notes/<split>/<shard>.parquet`: one row per note event of the
+    # data shard of the same name (subject_id, time, link_id, code, note_title, note_text), so a subject's notes are
+    # in the split of their events. Off: the text is not even kept in the pre-MEDS note table (unless the
+    # `nlp_features` or a site spec read it). The notes/ folder holds identifying text: protect it like the export.
+    "note_text_output": False,
     # Batched pre-MEDS processing of very large tables (docs: convert/large-datasets.md).
     "pre_meds_chunked_tables": ["measurement", "observation", "note", "note_nlp"],
     "pre_meds_batching_row_threshold": 10_000_000,
@@ -617,7 +622,9 @@ def _codes_metadata(cfg: DictConfig) -> None:
     Each code is linked to the OMOP concept it was built from and gets that concept's `concept_name` as its
     description, and the `vocabulary_id//concept_code` of every concept it "Maps to" as parents, from the
     pre-MEDS vocabulary tables of `omop_pre_meds`. With `athena_csv_dir`, gaps are filled from a local Athena
-    download. See `OMOP_MEDS.utils.finish_codes_metadata`.
+    download. See `OMOP_MEDS.utils.finish_codes_metadata`. With the `omop_pre_meds` option `note_text_output`, it
+    also writes the note text of each data shard to `notes/` (`OMOP_MEDS.utils.write_note_texts`), after the
+    subject split and before the pre-MEDS tables are cleaned up.
     """
     if cfg.worker != 0:
         return
@@ -658,6 +665,15 @@ def _codes_metadata(cfg: DictConfig) -> None:
     left_out = drop_empty_columns(cohort_dir, off_columns)
     if left_out:
         logger.info(f"Left out the columns of options that are off: {left_out}.")
+    note_texts = None
+    if options.get("note_text_output", False):
+        from .utils import write_note_texts
+
+        note_texts = write_note_texts(cohort_dir, pre_MEDS_dir)
+        logger.info(
+            f"Wrote the text of {note_texts['note_texts_written']:,} note events to notes/; "
+            f"{note_texts['notes_without_text']:,} of them have no text."
+        )
     codes_fp = finish_codes_metadata(cohort_dir, pre_MEDS_dir, spec_fp)
     athena_csv_dir = stage_cfg.get("athena_csv_dir")
     if athena_csv_dir and codes_fp is not None:
@@ -672,6 +688,7 @@ def _codes_metadata(cfg: DictConfig) -> None:
         visit_specialty_on_all_events=on_all_events,
         visit_columns_on_all_events=[c for c in visit_columns if c not in left_out],
         columns_left_out=left_out,
+        note_texts=note_texts,
     )
 
 
@@ -682,6 +699,7 @@ def record_provenance(
     visit_specialty_on_all_events: bool = False,
     columns_left_out: list[str] | None = None,
     visit_columns_on_all_events: list[str] | None = None,
+    note_texts: dict[str, int] | None = None,
 ) -> None:
     """Record in `metadata/dataset.json` which OMOP_MEDS version and settings built the dataset.
 
@@ -690,7 +708,8 @@ def record_provenance(
     versions, whether the Athena fallback was used (never its path), whether every event of a visit got its
     specialty (`visit_specialty_on_all_events`), the columns every event of a visit got from its start event
     (`visit_columns_on_all_events`) and the columns of options that are off, which the data leaves out
-    (`columns_left_out`; they are also removed from the `*_columns` lists MEDS-Extract wrote). A build without
+    (`columns_left_out`; they are also removed from the `*_columns` lists MEDS-Extract wrote) and, with
+    `note_text_output`, the counts `OMOP_MEDS.utils.write_note_texts` returned (`note_texts`). A build without
     `dataset_version=` is
     versioned by the input's `cdm_release_date`. Other keys are kept, and a re-run gives the same file.
 
@@ -735,6 +754,7 @@ def record_provenance(
         "visit_specialty_on_all_events": visit_specialty_on_all_events,
         "visit_columns_on_all_events": list(visit_columns_on_all_events or []),
         "columns_left_out": sorted(columns_left_out or []),
+        **(note_texts or {}),
     }
     dataset = json.loads(dataset_fp.read_text())
     # MEDS-Extract listed the extension columns before they were left out.
