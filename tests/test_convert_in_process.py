@@ -1,4 +1,4 @@
-"""`convert_small`: a few persons converted in one process have the events the batch build gave them.
+"""`convert_in_process`: a few persons converted in one process have the events the batch build gave them.
 
 The order of events of a subject at the same time follows the pre-MEDS tables' row order, which differs between two
 batch runs of the same input too (observation, death and note rows): the events are compared in their order by
@@ -9,8 +9,8 @@ from pathlib import Path
 import polars as pl
 from helpers import run_pre_meds_stage
 
+from OMOP_MEDS.in_process import convert_in_process
 from OMOP_MEDS.postcheck import shard_files
-from OMOP_MEDS.small import convert_small
 
 
 def _subset(raw: Path, subset: Path, persons: list[int], vocabulary: bool) -> None:
@@ -44,7 +44,7 @@ def test_a_few_persons_converted_in_one_process_have_the_batch_events(
         _subset(
             local_demo_run.raw, subset, persons[:n], vocabulary=vocabulary_dir is None
         )
-        events = convert_small(
+        events = convert_in_process(
             subset,
             reference,
             vocabulary_dir=vocabulary_dir,

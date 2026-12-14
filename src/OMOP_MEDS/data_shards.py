@@ -86,7 +86,7 @@ def with_visit_columns(
     """`df` (the events of whole subjects) with every event of a visit given the visit's values of the `fill`
     columns, which `df` must have (`visit_columns_present`), and per column the number of events that got one; row
     and column order are kept. The one implementation of `visit_columns_on_all_events`, for the data shards
-    (`rewrite_shard`) and for `OMOP_MEDS.small.convert_small`; see `OMOP_MEDS.utils.fill_visit_columns`."""
+    (`rewrite_shard`) and for `OMOP_MEDS.in_process.convert_in_process`; see `OMOP_MEDS.utils.fill_visit_columns`."""
     import polars as pl
 
     from .utils import event_table

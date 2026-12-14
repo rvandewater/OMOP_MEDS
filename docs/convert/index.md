@@ -130,16 +130,16 @@ A subset converted this way has the events the reference has for the same person
 
 `meds-extract-run` starts each stage as a process of its own and splits the subjects into train, tuning and
 held-out sets: on a few persons it takes 15-20 seconds, nearly all of it process start-up, and its default split
-needs at least three subjects. [`convert_small`](../api/OMOP_MEDS/small.md) converts a small input in the
+needs at least three subjects. [`convert_in_process`](../api/OMOP_MEDS/in_process.md) converts a small input in the
 Python process that calls it, in well under a second on a few persons. It runs the same code, the pre-MEDS
 conversion and MEDS-Extract's event extraction of the spec, with
 [the settings of a reference build](#rebuild-with-the-settings-of-a-build), and returns the events as one Polars
 frame. It writes no splits, shards or metadata:
 
 ```python
-from OMOP_MEDS import convert_small
+from OMOP_MEDS import convert_in_process
 
-events = convert_small(
+events = convert_in_process(
     "/path/to/few_persons_omop",  # the OMOP tables of a few persons
     "/path/to/meds/metadata/dataset.json",  # the batch build to take the settings from
     vocabulary_dir="/path/to/meds/omop_pre_meds",  # optional: its pre-MEDS vocabulary
@@ -149,7 +149,7 @@ events = convert_small(
 or, writing a Parquet file:
 
 ```bash
-omop-meds-convert-small --input-dir $FEW_OMOP_DIR --reference $MEDS_DIR/metadata/dataset.json \
+omop-meds-convert-in-process --input-dir $FEW_OMOP_DIR --reference $MEDS_DIR/metadata/dataset.json \
 	--vocabulary-dir $MEDS_DIR/omop_pre_meds --out events.parquet
 ```
 

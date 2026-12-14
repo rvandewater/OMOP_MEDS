@@ -1,8 +1,8 @@
-"""Convert a small OMOP input, such as a few persons, to MEDS events in one process (`convert_small`).
+"""Convert a small OMOP input, such as a few persons, to MEDS events in one process (`convert_in_process`).
 
 `meds-extract-run spec=OMOP` runs every stage as a process of its own and splits and shards the subjects: on a
 few persons it takes seconds of process start-up for well under a second of work, and its default split needs at
-least three subjects. `convert_small` runs the same code in this process: the `omop_pre_meds` stage's pre-MEDS
+least three subjects. `convert_in_process` runs the same code in this process: the `omop_pre_meds` stage's pre-MEDS
 conversion (`OMOP_MEDS.pre_meds.main`), MEDS-Extract's event extraction of the spec (`TableConfig.apply_join` and
 `TableConfig.extract_events`), its merge (`merge_subdirs_and_sort`'s deduplication and sort) and its final schema
 (`meds.DataSchema.align`), and the changes `omop_codes_metadata` makes to the events. It writes no splits, shards or
@@ -35,7 +35,7 @@ VOCABULARY_FILES = ("concept.parquet", "concept_relationship.parquet", "codes.pa
 INTERNAL_COLUMNS = ("code_components", "metadata_components")
 
 
-def convert_small(
+def convert_in_process(
     input_dir: Path | str,
     reference_dataset: Path | str,
     *,
@@ -107,7 +107,9 @@ def convert_small(
     input_dir = Path(input_dir).expanduser()
     if work_dir is not None:
         Path(work_dir).mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="omop_meds_small_", dir=work_dir) as tmp:
+    with tempfile.TemporaryDirectory(
+        prefix="omop_meds_in_process_", dir=work_dir
+    ) as tmp:
         tmp = Path(tmp)
         pre_meds_dir = tmp / PRE_MEDS_STAGE
         pre_meds_dir.mkdir()
@@ -248,7 +250,7 @@ def finish_events(events: pl.DataFrame, record: Mapping[str, Any]) -> pl.DataFra
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
-        prog="omop-meds-convert-small",
+        prog="omop-meds-convert-in-process",
         description="Convert a small OMOP input (e.g. a few persons) to MEDS events in one process, with the "
         "settings of a reference build. For whole datasets, use meds-extract-run spec=OMOP.",
     )
@@ -277,7 +279,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--work-dir", type=Path, help="Where temporary files go.")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
-    events = convert_small(
+    events = convert_in_process(
         args.input_dir,
         args.reference,
         vocabulary_dir=args.vocabulary_dir,

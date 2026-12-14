@@ -21,12 +21,12 @@ premeds_cfg = OmegaConf.load(PRE_MEDS_COMMON_CFG)
 
 
 def __getattr__(name: str):
-    # Imported on first use: every stage process imports this package, and `convert_small` needs polars and
+    # Imported on first use: every stage process imports this package, and `convert_in_process` needs polars and
     # MEDS-Extract.
-    if name == "convert_small":
-        from .small import convert_small
+    if name == "convert_in_process":
+        from .in_process import convert_in_process
 
-        return convert_small
+        return convert_in_process
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -38,5 +38,5 @@ __all__ = [
     "dataset_info",
     "__package_name__",
     "__version__",
-    "convert_small",
+    "convert_in_process",
 ]
