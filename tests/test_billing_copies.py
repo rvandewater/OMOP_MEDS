@@ -299,3 +299,145 @@ def test_every_guarded_table_has_an_event_start_time(version: str):
         if block.get("datetime_resolver"):
             schema["preferred_time"] = pl.Datetime("us")
         assert event_start_time(schema) is not None, (version, table)
+
+
+def test_open_visit_known_at_end_places_billing_rows_of_visits_without_an_end(
+    tmp_path: Path, caplog
+):
+    """A billing row of a visit without an end cannot be moved to it: kept at its time by default (`keep`), placed
+    at its table's query time (`query_time`: the option, else the input's `_manifest.json`), or left out (`drop`).
+    With `open_visit_stale_days`, an open visit that started long before the query time ends at its last event.
+    Other rows of these visits, and billing rows of a visit with an end, are unaffected."""
+    import json
+
+    from OMOP_MEDS.pre_meds import OPEN_VISITS_FILE
+
+    raw = tmp_path / "raw"
+    stage_local_demo_omop(raw)
+    (p1, open_visit, start1, _), (p2, closed_visit, start2, end2), (p3, *_) = _visits(
+        raw
+    ).rows()
+    visits_fp = raw / "visit_occurrence.csv"
+    visits = pl.read_csv(visits_fp, infer_schema=False)
+    is_open = pl.col("visit_occurrence_id") == str(open_visit)
+    # A visit of p3 without an end, more than a year before the others: stale with open_visit_stale_days=30.
+    stale_visit, stale_start = 999_999_001, start1 - timedelta(days=400)
+    stale_row = visits.head(1).with_columns(
+        visit_occurrence_id=pl.lit(str(stale_visit)),
+        person_id=pl.lit(str(p3)),
+        visit_start_date=pl.lit(str(stale_start.date())),
+        visit_start_datetime=pl.lit(str(stale_start)),
+        preceding_visit_occurrence_id=pl.lit(None, pl.String),
+    )
+    pl.concat([visits, stale_row]).with_columns(
+        visit_end_date=pl.when(
+            is_open | (pl.col("visit_occurrence_id") == str(stale_visit))
+        )
+        .then(None)
+        .otherwise("visit_end_date"),
+        visit_end_datetime=pl.when(
+            is_open | (pl.col("visit_occurrence_id") == str(stale_visit))
+        )
+        .then(None)
+        .otherwise("visit_end_datetime"),
+    ).write_csv(visits_fp)
+    stale_last = stale_start + timedelta(days=5)
+    rows = [
+        # id, person, visit, type, concept, start date, start datetime
+        (1, p1, open_visit, BILLING, CODE, start1.date(), start1),  # open visit
+        (2, p1, open_visit, EHR, CODE, start1.date(), start1),  # not a billing row
+        (3, p2, closed_visit, BILLING, CODE, start2.date(), start2),  # moved to its end
+        (
+            4,
+            p3,
+            stale_visit,
+            BILLING,
+            CODE,
+            stale_start.date(),
+            stale_start,
+        ),  # stale visit
+        (
+            5,
+            p3,
+            stale_visit,
+            EHR,
+            CODE,
+            stale_last.date(),
+            stale_last,
+        ),  # its last event
+    ]
+    write_export(
+        pl.DataFrame(
+            rows,
+            schema=[
+                "condition_occurrence_id",
+                "person_id",
+                "visit_occurrence_id",
+                "condition_type_concept_id",
+                "condition_concept_id",
+                "condition_start_date",
+                "condition_start_datetime",
+            ],
+            orient="row",
+        ).with_columns(pl.all().cast(pl.String)),
+        CDM["5.3"]["condition_occurrence"],
+        raw / "condition_occurrence.csv",
+    )
+
+    def run(name: str, **options) -> tuple[dict[int, datetime], dict]:
+        written = _pre_meds(raw, tmp_path / name, sharded=False, **options)
+        fp = tmp_path / name / OPEN_VISITS_FILE
+        record = json.loads(fp.read_text()) if fp.exists() else {}
+        starts = written.select("condition_occurrence_id", "condition_start_datetime")
+        return dict(starts.iter_rows()), record
+
+    unchanged = {2: start1, 3: end2, 5: stale_last}
+    starts, record = run("keep")
+    assert starts == {1: start1, 4: stale_start, **unchanged}
+    assert record == {}
+
+    with caplog.at_level(logging.INFO, logger="OMOP_MEDS.pre_meds"):
+        starts, record = run("drop", open_visit_known_at_end="drop")
+    assert starts == unchanged
+    assert record["rows"]["condition_occurrence"] == {"drop": 2}
+    assert (
+        "condition_occurrence: 2 rows known only at their visit's end whose visit has no end left out"
+        in caplog.text
+    )
+
+    query_time = start1 + timedelta(days=2)
+    starts, record = run(
+        "query_time",
+        open_visit_known_at_end="query_time",
+        query_time=query_time.isoformat(),
+        open_visit_stale_days=30,
+    )
+    assert starts == {1: query_time, 4: stale_last, **unchanged}
+    assert record["rows"]["condition_occurrence"] == {
+        "query_time": 1,
+        "stale_last_event": 1,
+    }
+    assert record["visits"] == {"without_end": 2, "stale": 1}
+    assert record["query_times"]["condition_occurrence"] == {
+        "query_time": query_time.isoformat(),
+        "source": "option",
+    }
+
+    # The exporter's manifest: the table's queried_until, its UTC offset dropped (the data's local time).
+    queried_until = start1 + timedelta(days=3, hours=1, seconds=2)
+    (raw / "_manifest.json").write_text(
+        json.dumps(
+            {
+                "timezone": "CET",
+                "tables": {
+                    "condition_occurrence": {
+                        "queried_at": start1.isoformat() + "+01:00",
+                        "queried_until": queried_until.isoformat() + "+01:00",
+                    }
+                },
+            }
+        )
+    )
+    starts, record = run("manifest", open_visit_known_at_end="query_time")
+    assert starts == {1: queried_until, 4: queried_until, **unchanged}
+    assert record["query_times"]["condition_occurrence"]["source"] == "manifest"
