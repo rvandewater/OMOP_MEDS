@@ -1691,6 +1691,85 @@ def visit_ends(visit_df: pl.LazyFrame) -> pl.LazyFrame:
     )
 
 
+def open_visits(visit_df: pl.LazyFrame) -> pl.LazyFrame:
+    """The visits without an end (no `visit_end_datetime` and no `visit_end_date` in any of their rows): the
+    `visit_occurrence_id`s `visit_ends` leaves out, such as admissions still ongoing when the data was exported,
+    with their start (`_visit_start`: `visit_start_datetime`, else the end of `visit_start_date`; the earliest of a
+    repeated id).
+
+    Examples:
+        >>> from datetime import date, datetime
+        >>> visits = pl.LazyFrame({
+        ...     "visit_occurrence_id": ["1", "2", "3", "3"],
+        ...     "visit_start_date": [date(2020, 1, 1)] * 4,
+        ...     "visit_start_datetime": [None, datetime(2020, 1, 1, 8), None, None],
+        ...     "visit_end_datetime": [datetime(2020, 1, 3, 10), None, None, None],
+        ...     "visit_end_date": [None, None, date(2020, 1, 5), None],
+        ... })
+        >>> open_visits(visits).collect().rows()
+        [(2, datetime.datetime(2020, 1, 1, 8, 0))]
+    """
+    schema = visit_df.collect_schema()
+    end = build_preferred_event_datetime(
+        schema,
+        primary_datetime_col="visit_end_datetime",
+        primary_date_col="visit_end_date",
+        output_col="_visit_end",
+    )
+    start = build_preferred_event_datetime(
+        schema,
+        primary_datetime_col="visit_start_datetime",
+        primary_date_col="visit_start_date",
+        output_col="_visit_start",
+    )
+    return (
+        visit_df.select(pl.col(ADMISSION_ID).cast(pl.Int64, strict=False), end, start)
+        .drop_nulls(ADMISSION_ID)
+        .group_by(ADMISSION_ID)
+        .agg(pl.col("_visit_end").max(), pl.col("_visit_start").min())
+        .filter(pl.col("_visit_end").is_null())
+        .select(ADMISSION_ID, pl.col("_visit_start").cast(pl.Datetime("us")))
+        .sort(ADMISSION_ID)
+    )
+
+
+def open_visit_placement(
+    schema: Any,
+    query_time_ids: pl.Series | None,
+    stale_ids: pl.Series | None,
+    rules: Mapping[str, Iterable[int]],
+) -> pl.Expr | None:
+    """Where a row of a visit without an end goes (`open_visit_known_at_end`, `open_visit_stale_days`): for a row
+    known only at its visit's end (`known_at_visit_end`), `stale_last_event` if its visit is in `stale_ids`, else
+    `open` if in `query_time_ids` (the other visits without an end), else null. None if the table has no rule
+    column or no `visit_occurrence_id`.
+
+    Examples:
+        >>> df = pl.DataFrame({"visit_occurrence_id": [1, 2, 2, 3, None], "condition_type_concept_id": [32821, 32821, 32817, 32821, 32821]})
+        >>> place = open_visit_placement(df.schema, pl.Series([2]), pl.Series([3]), {"type_concept_id": [32821]})
+        >>> df.select(place)["placement"].to_list()
+        [None, 'open', None, 'stale_last_event', None]
+    """
+    known = known_at_visit_end(schema, rules)
+    if known is None or ADMISSION_ID not in schema:
+        return None
+    visit = pl.col(ADMISSION_ID).cast(pl.Int64, strict=False)
+
+    def in_ids(ids: pl.Series | None) -> pl.Expr:
+        if ids is None or not len(ids):
+            return pl.lit(False)
+        return visit.is_in(ids.cast(pl.Int64).implode()).fill_null(False)
+
+    return (
+        pl.when(known & in_ids(stale_ids))
+        .then(pl.lit("stale_last_event"))
+        .when(known & in_ids(query_time_ids))
+        .then(pl.lit("open"))
+        .otherwise(pl.lit(None, pl.String))
+        .alias("placement")
+    )
+
+
 def known_at_visit_end(
     schema: Any, rules: Mapping[str, Iterable[int]]
 ) -> pl.Expr | None:
@@ -1807,6 +1886,52 @@ EVENT_START_DATE_COLUMNS = (
     "observation_date",
     "specimen_date",
 )
+
+#: The date columns of a row's events that `last_event_times` takes: each table's first event
+#: (`EVENT_START_DATE_COLUMNS`), a note's date and a visit detail's start and end. Other end dates are left out:
+#: a drug exposure's end, for one, is often planned or imputed from the days' supply, not observed.
+LAST_EVENT_DATE_COLUMNS = (
+    *EVENT_START_DATE_COLUMNS,
+    "note_date",
+    "visit_detail_start_date",
+    "visit_detail_end_date",
+)
+
+
+def last_event_times(df: pl.LazyFrame, visit_ids: pl.Series) -> pl.LazyFrame | None:
+    """The time of the last event of each visit of `visit_ids` in `df` (an OMOP table with `visit_occurrence_id`):
+    the latest of its rows' `LAST_EVENT_DATE_COLUMNS` (each `<x>_datetime`, else the end of `<x>_date`), as
+    `visit_occurrence_id` and `_last_event`. None if `df` has no visit or none of these columns.
+
+    Examples:
+        >>> from datetime import date, datetime
+        >>> df = pl.LazyFrame({
+        ...     "visit_occurrence_id": [1, 1, 2, 3],
+        ...     "measurement_date": [date(2020, 1, 1), date(2020, 1, 4), date(2020, 1, 9), None],
+        ...     "measurement_datetime": [datetime(2020, 1, 1, 9), None, None, None],
+        ... })
+        >>> last_event_times(df, pl.Series([1, 3])).sort("visit_occurrence_id").collect().rows()
+        [(1, datetime.datetime(2020, 1, 4, 23, 59, 59))]
+    """
+    schema = df.collect_schema()
+    date_cols = [c for c in LAST_EVENT_DATE_COLUMNS if c in schema]
+    if ADMISSION_ID not in schema or not date_cols:
+        return None
+    times = [
+        build_preferred_event_datetime(
+            schema, f"{c}time" if f"{c}time" in schema else None, c, output_col=c
+        ).cast(pl.Datetime("us"))
+        for c in date_cols
+    ]
+    return (
+        df.select(pl.col(ADMISSION_ID).cast(pl.Int64, strict=False), *times)
+        .filter(pl.col(ADMISSION_ID).is_in(visit_ids.cast(pl.Int64).implode()))
+        .select(ADMISSION_ID, pl.max_horizontal(date_cols).alias("_last_event"))
+        .drop_nulls("_last_event")
+        .group_by(ADMISSION_ID)
+        .agg(pl.col("_last_event").max())
+    )
+
 
 #: What makes a row known only at its visit's end a copy of another (`billing_copies`): the same person, the same
 #: time of its first event (`event_start_time`) and the same code (the two parts of the MEDS code).

@@ -106,7 +106,7 @@ meds-extract-run spec=OMOP output_dir=$SUBSET_MEDS_DIR do_download=false input_d
 The run then:
 
 - takes the reference's recorded [options](../reference/options.md#omop_pre_meds), but `limit_subjects`,
-    `limit_subjects_seed`, `pre_meds_config` and the batching options, which are the run's own. An option left at
+    `limit_subjects_seed`, `pre_meds_config`, `query_time` and the batching options, which are the run's own. An option left at
     its default takes the reference's value. One set to a third value (neither the default nor the reference's) is
     kept with a warning, except `midnight_is_unknown_time`, `source_value_fallback` and `source_value_min_count`,
     which stop the run: the reference's decisions would not apply;

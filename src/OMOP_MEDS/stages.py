@@ -104,6 +104,23 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     # after discharge but often dated at the visit's start, a leak into every prediction during the stay. On by
     # default; `omop-meds-precheck` counts the rows it moves.
     "billing_leak_guard": True,
+    # With billing_leak_guard, what to do with a row it would move whose visit has no end (an admission still
+    # ongoing at export, or a missing end): `keep` (default) leaves it at its time, often the visit's start, which
+    # then leaks during the stay; `query_time` (recommended) places it at the time its table was queried from the
+    # source database (`query_time`, else the input's _manifest.json, else a dataset_version that is a date), when
+    # it was known at the latest; `drop` leaves it out. Counted per table in the log and in metadata/dataset.json
+    # (`open_visits`). A placeholder end (e.g. a far-future date) is not detected.
+    "open_visit_known_at_end": "keep",
+    # When the input was queried from its source database, as an ISO datetime in the data's local time (an offset
+    # is dropped), or `now`; null takes it from the export's _manifest.json (`tables.<table>.queried_until`), else
+    # from dataset_version if it is a date (the end of that day). Read by `open_visit_known_at_end=query_time` and
+    # `open_visit_stale_days`.
+    "query_time": None,
+    # With billing_leak_guard, a visit without an end that started more than this many days before the query time
+    # is taken as missing its end (a data error, not an ongoing stay): its rows known only at its end move to its
+    # last event, as to a closed visit's end. null (default): off, every visit without an end follows
+    # `open_visit_known_at_end`.
+    "open_visit_stale_days": None,
     # Code a row with no concept at all (every concept column 0 or null) by its source value (the table block's
     # `source_value_cols`, e.g. procedure_source_value) as `OMOP_<table>_SOURCE//<text>`, instead of
     # `OMOP_<table>//UNK`. Off by default: source values are free text, of high cardinality, and a site may consider
@@ -209,7 +226,13 @@ def pre_meds_config(
             ...
         ValueError: Unknown pre-MEDS option(s) ['typo']; known: ...
     """
-    known = {*PRE_MEDS_DEFAULTS, "do_overwrite", "required_tables", "join_keys"}
+    known = {
+        *PRE_MEDS_DEFAULTS,
+        "do_overwrite",
+        "required_tables",
+        "join_keys",
+        "dataset_version",
+    }
     if unknown := sorted(set(options) - known):
         raise ValueError(
             f"Unknown pre-MEDS option(s) {unknown}; known: {sorted(known)}"
@@ -262,6 +285,10 @@ def _pre_meds(cfg: DictConfig) -> None:
             do_overwrite=bool(cfg.get("do_overwrite", False)),
             required_tables=spec.needed_source_columns(),
             join_keys=join_keys,
+            # The build's version: a date is the export date, a query time of last resort.
+            dataset_version=OmegaConf.select(
+                cfg, "etl_metadata.dataset_version", default=None
+            ),
             **options,
         )
     )
@@ -401,6 +428,7 @@ def _write_settings(
         )
         if options["billing_leak_guard"]
         else {},
+        "open_visits": _open_visits(out_dir),
     }
     settings = {
         k: v
@@ -414,6 +442,15 @@ def _write_settings(
     (out_dir / SETTINGS_FILE).write_text(
         json.dumps(settings, default=lambda v: OmegaConf.to_container(v, resolve=True))
     )
+
+
+def _open_visits(out_dir: Path) -> dict:
+    """The visits without an end, the rows of them placed or left out per table and the query times used, as
+    `omop_pre_meds` wrote them ({} with `open_visit_known_at_end=keep` and no `open_visit_stale_days`)."""
+    from .pre_meds import OPEN_VISITS_FILE
+
+    fp = out_dir / OPEN_VISITS_FILE
+    return json.loads(fp.read_text()) if fp.is_file() else {}
 
 
 def _registered_spec(spec_ref: str) -> dict[str, str]:
