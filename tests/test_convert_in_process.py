@@ -4,6 +4,7 @@ The order of events of a subject at the same time follows the pre-MEDS tables' r
 batch runs of the same input too (observation, death and note rows): the events are compared in their order by
 subject and time, and as a whole."""
 
+from datetime import date
 from pathlib import Path
 
 import polars as pl
@@ -64,3 +65,46 @@ def test_a_few_persons_converted_in_one_process_have_the_batch_events(
             expected.sort(events.columns, nulls_last=True)
         ), n
     assert not any((tmp_path / "work").iterdir())
+
+
+def test_cli_site_config_and_a_spec_join(tmp_path, local_demo_run):
+    """The command line writes the events; a site pre-MEDS config and a spec with a join and a site table work."""
+    import pytest
+
+    from OMOP_MEDS import EVENT_CFG
+    from OMOP_MEDS.in_process import main
+
+    reference = local_demo_run.out / "metadata" / "dataset.json"
+    batch = pl.concat([pl.read_parquet(fp) for fp in shard_files(local_demo_run.out)])
+    person = batch["subject_id"].sort()[0]
+    subset = tmp_path / "subset"
+    _subset(local_demo_run.raw, subset, [person], vocabulary=True)
+    # A site table read as is (not a CDM table), joined to person on its id, as a site spec does.
+    pl.DataFrame(
+        {"person_id": [person], "event_date": [date(2150, 1, 2)]},
+        schema_overrides={"person_id": pl.Int64},
+    ).write_parquet(subset / "site_xtn.parquet")
+    spec = tmp_path / "site_spec.yaml"
+    spec.write_text(
+        Path(EVENT_CFG).read_text()
+        + "\nsite_xtn:\n  _table:\n    joins:\n      person: {key: person_id, cols: [year_of_birth]}\n"
+        "  site_event:\n    code: SITE_EVENT\n    time: $event_date\n"
+    )
+    site_config = tmp_path / "site_pre_meds.yaml"
+    site_config.write_text("{}\n")
+    out = tmp_path / "events.parquet"
+    main([
+        "--input-dir", str(subset), "--reference", str(reference), "--out", str(out),
+        "--spec", str(spec), "--pre-meds-config", str(site_config), "--work-dir", str(tmp_path / "work"),
+    ])  # fmt: skip
+    events = pl.read_parquet(out)
+    assert events.filter(pl.col("code") == "SITE_EVENT")["subject_id"].to_list() == [
+        person
+    ]
+    assert (
+        events.filter(pl.col("code") != "SITE_EVENT").height
+        == batch.filter(pl.col("subject_id") == person).height
+    )
+
+    with pytest.raises(ValueError, match="Unknown omop_pre_meds option"):
+        convert_in_process(subset, reference, options={"no_such_option": 1})
