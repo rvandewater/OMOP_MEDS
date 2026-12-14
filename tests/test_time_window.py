@@ -5,7 +5,14 @@ from datetime import datetime as dt
 from pathlib import Path
 
 import polars as pl
-from OMOP_MEDS.time_window import TimeWindow, filter_event_times, main
+import pytest
+from OMOP_MEDS.time_window import (
+    TimeWindow,
+    filter_event_times,
+    main,
+    record_in_dataset,
+    resolve_window,
+)
 
 
 def _events(subject: int, birth: dt) -> pl.DataFrame:
@@ -136,3 +143,76 @@ def test_filter_times_cli_dry_run_then_apply(tmp_path: Path, capsys):
         ]
         == 12
     )
+
+    # A pass with other settings adds its drops and keeps the earlier settings.
+    main([*args[:3], "1901-01-01", *args[4:]])
+    capsys.readouterr()
+    record = json.loads(dataset_fp.read_text())["omop_meds"]["event_time_window"]
+    assert record["event_time_min"].startswith("1901-01-01")
+    assert [s["event_time_min"][:10] for s in record["earlier_settings"]] == [
+        "1900-01-01"
+    ]
+
+
+@pytest.mark.parametrize(
+    "options, dataset, message",
+    [
+        ({"event_time_min": "1900-13-01"}, {}, "not an ISO date"),
+        ({"event_time_max": "2026-12-11T00:00+01:00"}, {}, "has a time zone"),
+        ({"event_time_max": "dataset_version"}, {}, "it is None"),
+        ({"birth_margin_days": -1}, {}, "is negative"),
+    ],
+)
+def test_resolve_window_rejects_bad_settings(options, dataset, message):
+    with pytest.raises(ValueError, match=message):
+        resolve_window(options, dataset)
+
+
+def test_resolve_window_accepts_dates_and_one_birth_year():
+    from datetime import date
+
+    window = resolve_window(
+        {"event_time_max": date(2026, 12, 11), "report_placeholder_birth_years": 1901},
+        {},
+    )
+    assert window.time_max == dt(2026, 12, 11, 23, 59, 59, 999999)
+    assert window.placeholder_birth_years == (1901,)
+
+
+def test_filter_times_cli_refuses_unusable_input(tmp_path: Path):
+    with pytest.raises(SystemExit):  # no data/ folder
+        main(["--meds-dir", str(tmp_path), "--event-time-min", "1900-01-01"])
+    (tmp_path / "data").mkdir()
+    with pytest.raises(SystemExit):  # nothing to filter
+        main(["--meds-dir", str(tmp_path)])
+    with pytest.raises(SystemExit):  # dataset_version without a dataset.json
+        main(["--meds-dir", str(tmp_path), "--event-time-max", "dataset_version"])
+    assert not record_in_dataset(tmp_path, {"events_dropped": 0})
+
+
+def test_stage_option_filters_the_build(tmp_path: Path):
+    """The options reach `omop_codes_metadata`, which drops the events after `dataset_version` and records it."""
+    from helpers import stage_local_demo_omop
+    from omop_run import run_omop
+
+    from OMOP_MEDS.postcheck import read_events
+
+    # The public demo's visits run from 2110 to 2202: a mid-range "export date" drops the later ones.
+    run_omop(
+        tmp_path / "out",
+        stage_local_demo_omop(tmp_path / "raw"),
+        "skip_stages=[sumeds_enrich]",
+        "dataset_version=2148-12-31",
+        "overrides=['++stage_cfg.event_time_max=dataset_version','++stage_cfg.drop_events_before_birth=true']",
+    )
+    events = read_events(tmp_path / "out")
+    timed = events.filter(
+        pl.col("time").is_not_null()
+        & ~pl.col("code").is_in(["MEDS_BIRTH", "MEDS_DEATH"])
+    )
+    assert timed["time"].max() <= dt(2148, 12, 31, 23, 59, 59, 999999)
+    dataset = json.loads((tmp_path / "out" / "metadata" / "dataset.json").read_text())
+    record = dataset["omop_meds"]["event_time_window"]
+    assert record["applied_by"] == "omop_codes_metadata"
+    assert record["event_time_max_from"] == "dataset_version"
+    assert record["events_dropped_by_reason"]["after_max"] > 0
