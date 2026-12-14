@@ -1,4 +1,5 @@
-"""The rewrite of the MEDS data shards in `omop_codes_metadata`: visit columns filled, empty option columns left out.
+"""The rewrite of the MEDS data shards in `omop_codes_metadata`: visit columns filled, empty option columns left out,
+and, when its options ask for it, events with implausible times dropped (`OMOP_MEDS.time_window`).
 
 Each data shard is read and written once, in parallel worker processes, and a manifest in the stage's own folder
 records each shard done, so a rerun after an interruption carries on where it stopped. See `finish_data_shards`.
@@ -15,16 +16,19 @@ from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wai
 from concurrent.futures.process import BrokenProcessPool
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pyarrow.parquet as pq
+
+if TYPE_CHECKING:
+    from .time_window import TimeWindow
 
 logger = logging.getLogger(__name__)
 
 #: The manifest `finish_data_shards` keeps in its working folder: a header line with the settings and the
 #: decisions, then one JSON line per shard done.
 MANIFEST_FILE = "data_shards.jsonl"
-MANIFEST_VERSION = 1
+MANIFEST_VERSION = 2
 #: The peak memory of a worker: a base for the interpreter and Polars, plus this many times its shard's size on
 #: disk (measured on synthetic MEDS shards of 0.2M to 4M events: about 22 times, 1.3 GiB for 4M events in 57 MiB).
 #: A first estimate only: the workers' measured peaks lower the concurrency when they need more.
@@ -69,23 +73,67 @@ def _empty_columns(
     return out
 
 
-def rewrite_shard(fp: str, fill: list[str], drop: list[str]) -> dict[str, Any]:
+def rewrite_shard(
+    fp: str,
+    fill: list[str],
+    drop: list[str],
+    window: dict[str, Any] | None = None,
+    count_only: bool = False,
+) -> dict[str, Any]:
     """Rewrite one data shard to a temporary file next to it: `fill` columns get their visit's value (see
-    `OMOP_MEDS.utils.fill_visit_columns`), `drop` columns are left out, row and column order are kept. Returns the
-    temporary file (`tmp`), its `size` and `mtime_ns`, per `fill` column the number of events `filled`, and the
-    process's peak memory (`peak_rss`). The caller swaps the file in."""
+    `OMOP_MEDS.utils.fill_visit_columns`), `drop` columns are left out, and with `window` (a
+    `OMOP_MEDS.time_window.TimeWindow` as `to_dict`) the events it rules out are dropped; row and column order are
+    kept. Returns the temporary file (`tmp`, None when nothing changed, which is not rewritten), its `size` and
+    `mtime_ns`, per `fill` column the number of events `filled`, the `window` counts
+    (`OMOP_MEDS.time_window.filter_event_times`) and the process's peak memory (`peak_rss`). The caller swaps the
+    file in. With `count_only`, only the window's counts are taken (from the columns it reads) and nothing is
+    written."""
     import polars as pl
 
     from .resources import peak_rss
     from .utils import event_table
 
     path = Path(fp)
+    window_counts: dict[str, Any] = {}
+    if window is not None:
+        from .time_window import filter_event_times
+
+        if count_only:
+            columns = pq.ParquetFile(path).schema_arrow.names
+            df = pl.read_parquet(
+                path,
+                columns=[
+                    c
+                    for c in (
+                        "subject_id",
+                        "time",
+                        "code",
+                        "source_block",
+                        "table_name",
+                    )
+                    if c in columns
+                ],
+            )
+            _, window_counts = filter_event_times(df, window)
+            st = path.stat()
+            return {
+                "tmp": None,
+                "size": st.st_size,
+                "mtime_ns": st.st_mtime_ns,
+                "filled": {},
+                "window": window_counts,
+                "peak_rss": peak_rss(),
+            }
     df = pl.read_parquet(path)
+    # A visit's values come from all its events, those the window drops too (its start event can be one).
+    full = df
     counts: dict[str, int] = {}
+    if window is not None:
+        df, window_counts = filter_event_times(df, window)
     if fill:
         # `min` skips nulls: a visit's value comes from its visit_occurrence event that has one.
         visits = (
-            df.lazy()
+            full.lazy()
             .filter(event_table(df.schema) == "visit_occurrence")
             .group_by("visit_occurrence_id")
             .agg(pl.col(c).min().alias(f"_visit_{c}") for c in fill)
@@ -98,6 +146,7 @@ def rewrite_shard(fp: str, fill: list[str], drop: list[str]) -> dict[str, Any]:
             .drop("visit_occurrence_id")
             .collect()
         )
+        del visits
         if values.height != df.height:
             raise RuntimeError(
                 f"Joining the visits of {path} changed its number of rows."
@@ -115,15 +164,22 @@ def rewrite_shard(fp: str, fill: list[str], drop: list[str]) -> dict[str, Any]:
         df = df.with_columns(
             pl.coalesce(df[c], values[f"_visit_{c}"]).alias(c) for c in fill
         )
-    df = df.drop(drop)
-    tmp = path.with_name(f".{path.name}.tmp")
-    df.write_parquet(tmp)
-    st = tmp.stat()
+    del full
+    filled = {c: int(counts[c]) for c in fill}
+    if window is not None and not fill and not drop and not window_counts["dropped"]:
+        st = path.stat()
+        tmp = None
+    else:
+        df = df.drop(drop)
+        tmp = path.with_name(f".{path.name}.tmp")
+        df.write_parquet(tmp)
+        st = tmp.stat()
     return {
-        "tmp": str(tmp),
+        "tmp": None if tmp is None else str(tmp),
         "size": st.st_size,
         "mtime_ns": st.st_mtime_ns,
-        "filled": {c: int(counts[c]) for c in fill},
+        "filled": filled,
+        "window": window_counts,
         "peak_rss": peak_rss(),
     }
 
@@ -131,7 +187,7 @@ def rewrite_shard(fp: str, fill: list[str], drop: list[str]) -> dict[str, Any]:
 class _Manifest:
     """The JSON-lines manifest of a `finish_data_shards` run: a header (`fingerprint` of the settings and shards,
     and the columns decided to `drop` and `keep`), then a line per shard done (`shard`, `size`, `mtime_ns` of the
-    file written, `filled` counts). A truncated last line (an interrupted append) is ignored."""
+    file written, `filled` counts, `window` counts). A truncated last line (an interrupted append) is ignored."""
 
     def __init__(self, fp: Path | None) -> None:
         self.fp = fp
@@ -181,10 +237,13 @@ def finish_data_shards(
     off_columns: list[str],
     work_dir: Path | None = None,
     max_workers: int = 0,
-) -> tuple[dict[str, int], list[str]]:
-    """Give every event of a visit its visit's values of `fill_columns` and leave out the `off_columns` no event
-    has a value in, rewriting each data shard once; returns, per filled column, how many events got a value, and
-    the columns left out.
+    window: TimeWindow | None = None,
+    count_only: bool = False,
+) -> tuple[dict[str, int], list[str], dict[str, Any]]:
+    """Give every event of a visit its visit's values of `fill_columns`, leave out the `off_columns` no event
+    has a value in and drop the events `window` rules out (`OMOP_MEDS.time_window`), rewriting each data shard
+    once; returns, per filled column, how many events got a value, the columns left out, and the window's counts
+    summed over the shards (`OMOP_MEDS.time_window.filter_event_times`; empty without an active window).
 
     The same as `OMOP_MEDS.utils.fill_visit_columns` then `OMOP_MEDS.utils.drop_empty_columns`, in one pass:
 
@@ -200,7 +259,8 @@ def finish_data_shards(
        worker gets its share of the CPUs as `POLARS_MAX_THREADS`.
     4. With `work_dir`, each shard done is recorded in its `MANIFEST_FILE`; a rerun with the same columns and
        shards skips the shards recorded (if they are unchanged since) and keeps the counts and decisions recorded.
-       Other settings or shards start over.
+       Other settings or shards start over. The window's settings are part of the settings.
+    5. With `count_only`, the window's counts are taken and nothing is written (`work_dir` is not used).
 
     Examples:
         >>> import tempfile
@@ -220,12 +280,13 @@ def finish_data_shards(
         ...     out = pl.read_parquet(fp)
         ...     rerun = finish_data_shards(Path(d), ["visit_specialty"], ["record_type"], work, max_workers=1)
         >>> result, rerun == result
-        (({'visit_specialty': 1}, ['record_type']), True)
+        (({'visit_specialty': 1}, ['record_type'], {}), True)
         >>> out.columns, out["visit_specialty"].to_list()
         (['subject_id', 'time', 'code', 'visit_occurrence_id', 'visit_specialty', 'source_block'], ['NUCC//X', 'NUCC//X', None])
     """
     data_dir = cohort_dir / "data"
     shards = sorted(data_dir.rglob("*.parquet"))
+    window_dict = window.to_dict() if window is not None and window.active else None
     rels = [_rel(fp, data_dir) for fp in shards]
     fingerprint = sha256(
         json.dumps(
@@ -233,11 +294,15 @@ def finish_data_shards(
                 "version": MANIFEST_VERSION,
                 "fill": list(fill_columns),
                 "off": list(off_columns),
+                "window": window_dict,
                 "shards": rels,
             }
         ).encode()
     ).hexdigest()
-    manifest = _Manifest(work_dir / MANIFEST_FILE if work_dir is not None else None)
+    # A count records no shard as done: the shards are unchanged.
+    manifest = _Manifest(
+        work_dir / MANIFEST_FILE if work_dir is not None and not count_only else None
+    )
     manifest.load(fingerprint)
     footers = {fp: pq.ParquetFile(fp).metadata for fp in shards}
     names = {fp: footers[fp].schema.to_arrow_schema().names for fp in shards}
@@ -293,7 +358,7 @@ def finish_data_shards(
             else []
         )
         drop_here = [c for c in drop if c in here]
-        if fill or drop_here:
+        if fill or drop_here or window_dict is not None:
             tasks.append((fp, rel, fill, drop_here))
         else:
             st = fp.stat()
@@ -303,10 +368,15 @@ def finish_data_shards(
                     "size": st.st_size,
                     "mtime_ns": st.st_mtime_ns,
                     "filled": {},
+                    "window": {},
                 }
             )
     tasks.sort(key=lambda t: t[0].stat().st_size, reverse=True)
-    _run(tasks, manifest, len(shards), len(done), max_workers)
+    # Only given when set, so the rewrite's call is unchanged without a window.
+    extra: dict[str, Any] = {}
+    if window_dict is not None:
+        extra = {"window": window_dict, "count_only": count_only}
+    _run(tasks, manifest, len(shards), len(done), max_workers, extra)
 
     filled: dict[str, int] = {}
     for c in fill_columns:
@@ -317,7 +387,13 @@ def finish_data_shards(
         logger.warning(
             f"No events have the column(s) {missing} (and a visit_occurrence_id): not filled from visits."
         )
-    return filled, list(drop)
+    window_counts: dict[str, Any] = {}
+    if window_dict is not None:
+        from .time_window import merge_counts
+
+        for r in manifest.done.values():
+            window_counts = merge_counts(window_counts, r.get("window") or {})
+    return filled, list(drop), window_counts
 
 
 def _gib(n: float) -> str:
@@ -330,9 +406,12 @@ def _run(
     n_shards: int,
     n_done: int,
     max_workers: int,
+    extra: dict[str, Any] | None = None,
 ) -> None:
-    """Rewrite the shards of `tasks` (largest first), recording each in `manifest` before its file is swapped in:
-    a crash in between leaves the old shard, which a rerun rewrites again."""
+    """Rewrite the shards of `tasks` (largest first, with the keyword arguments `extra`), recording each in
+    `manifest` before its file is swapped in: a crash in between leaves the old shard, which a rerun rewrites
+    again."""
+    extra = extra or {}
     from .resources import MEMORY_SHARE, current_rss, plan_workers
 
     def finish(fp: Path, rel: str, result: dict[str, Any]) -> None:
@@ -342,9 +421,11 @@ def _run(
                 "size": result["size"],
                 "mtime_ns": result["mtime_ns"],
                 "filled": result["filled"],
+                "window": result.get("window") or {},
             }
         )
-        os.replace(result["tmp"], fp)
+        if result["tmp"] is not None:
+            os.replace(result["tmp"], fp)
 
     head = f"omop_codes_metadata: {n_shards} data shards, {n_done} already done, {len(tasks)} to rewrite"
     if not tasks:
@@ -353,7 +434,7 @@ def _run(
     if max_workers == 1 or len(tasks) == 1:
         logger.info(f"{head}, in this process.")
         for fp, rel, fill, drop in tasks:
-            finish(fp, rel, rewrite_shard(str(fp), fill, drop))
+            finish(fp, rel, rewrite_shard(str(fp), fill, drop, **extra))
         return
 
     from .precheck import allocation
@@ -380,7 +461,7 @@ def _run(
     )
     if limit == 1:
         for fp, rel, fill, drop in tasks:
-            finish(fp, rel, rewrite_shard(str(fp), fill, drop))
+            finish(fp, rel, rewrite_shard(str(fp), fill, drop, **extra))
         return
 
     queue = deque(range(len(tasks)))  # largest first
@@ -406,9 +487,9 @@ def _run(
                     while queue and not shrink and len(pending) < limit:
                         fp, _, fill, drop = tasks[queue[0]]
                         # Taken off the queue once submitted: submitting to a broken pool raises.
-                        pending[executor.submit(rewrite_shard, str(fp), fill, drop)] = (
-                            queue.popleft()
-                        )
+                        pending[
+                            executor.submit(rewrite_shard, str(fp), fill, drop, **extra)
+                        ] = queue.popleft()
                     finished, _ = wait(pending, return_when=FIRST_COMPLETED)
                     for future in finished:
                         # Popped once done: a shard whose worker was killed is rewritten again.

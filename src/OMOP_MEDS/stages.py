@@ -209,6 +209,19 @@ CODES_METADATA_DEFAULTS: dict[str, Any] = {
     # Event columns (e.g. a site spec's department on the visit start event) to give every event of a visit, filled
     # the same way from the visit's start event; `visit_specialty_on_all_events` adds `visit_specialty`.
     "visit_columns_on_all_events": [],
+    # Drop events with implausible times in the same rewrite of the data shards (see `OMOP_MEDS.time_window`;
+    # docs: convert/times.md#implausible-dates). Untimed, MEDS_BIRTH and MEDS_DEATH events are never dropped, nor
+    # are persons. Timed events before this ISO date or datetime (e.g. "1900-01-01"):
+    "event_time_min": None,
+    # Timed events after this ISO datetime, or after the end of this date; `dataset_version` takes the build's
+    # dataset_version (the export date, e.g. `dataset_version=2026-12-11`):
+    "event_time_max": None,
+    # Timed events earlier than the subject's MEDS_BIRTH minus `birth_margin_days` (e.g. 270 keeps prenatal
+    # records):
+    "drop_events_before_birth": False,
+    "birth_margin_days": 0,
+    # With the filter on, count the persons born in these years (or before event_time_min's year): kept, reported.
+    "report_placeholder_birth_years": [1900],
 }
 
 
@@ -734,15 +747,33 @@ def _codes_metadata(cfg: DictConfig) -> None:
         if not options.get(option, PRE_MEDS_DEFAULTS[option])
         for c in columns
     ]
-    from .data_shards import finish_data_shards
+    from meds import dataset_metadata_filepath
 
+    from .data_shards import finish_data_shards
+    from .time_window import WINDOW_OPTIONS, log_counts, resolve_window, window_record
+
+    window_options = {
+        k: OmegaConf.to_container(v) if OmegaConf.is_config(v) else v
+        for k in WINDOW_OPTIONS
+        for v in [stage_cfg.get(k, CODES_METADATA_DEFAULTS[k])]
+    }
+    dataset_fp = cohort_dir / dataset_metadata_filepath
+    window = resolve_window(
+        window_options,
+        json.loads(dataset_fp.read_text()) if dataset_fp.is_file() else None,
+    )
     # One parallel rewrite of the data shards, resumable from the stage's own folder.
-    filled, left_out = finish_data_shards(
+    filled, left_out, window_counts = finish_data_shards(
         cohort_dir,
         visit_columns,
         off_columns,
         work_dir=Path(cfg.output_dir) / CODES_METADATA_STAGE,
+        window=window,
     )
+    event_time_window = None
+    if window.active:
+        event_time_window = window_record(window, window_counts, CODES_METADATA_STAGE)
+        log_counts(event_time_window, CODES_METADATA_STAGE)
     for column, n in filled.items():
         logger.info(f"Gave {n:,} more events their visit's {column}.")
     visit_columns = list(filled)
@@ -772,6 +803,8 @@ def _codes_metadata(cfg: DictConfig) -> None:
         visit_columns_on_all_events=[c for c in visit_columns if c not in left_out],
         columns_left_out=left_out,
         note_texts=note_texts,
+        time_window_options=window_options,
+        event_time_window=event_time_window,
     )
 
 
@@ -783,6 +816,8 @@ def record_provenance(
     columns_left_out: list[str] | None = None,
     visit_columns_on_all_events: list[str] | None = None,
     note_texts: dict[str, int] | None = None,
+    time_window_options: dict[str, Any] | None = None,
+    event_time_window: dict[str, Any] | None = None,
 ) -> None:
     """Record in `metadata/dataset.json` which OMOP_MEDS version and settings built the dataset.
 
@@ -792,7 +827,9 @@ def record_provenance(
     specialty (`visit_specialty_on_all_events`), the columns every event of a visit got from its start event
     (`visit_columns_on_all_events`) and the columns of options that are off, which the data leaves out
     (`columns_left_out`; they are also removed from the `*_columns` lists MEDS-Extract wrote) and, with
-    `note_text_output`, the counts `OMOP_MEDS.utils.write_note_texts` returned (`note_texts`). With
+    `note_text_output`, the counts `OMOP_MEDS.utils.write_note_texts` returned (`note_texts`), the implausible time
+    options as given (`time_window_options`) and, when they dropped events, the filter's settings and counts as
+    `event_time_window` (`OMOP_MEDS.time_window.window_record`). With
     `source_value_fallback`, the kept source values are written to `metadata/omop_meds/source_values.parquet`
     (`persist_source_values`), named by `source_values_file`. A build without
     `dataset_version=` is
@@ -842,7 +879,10 @@ def record_provenance(
         "visit_columns_on_all_events": list(visit_columns_on_all_events or []),
         "columns_left_out": sorted(columns_left_out or []),
         **(note_texts or {}),
+        **(time_window_options or {}),
     }
+    if event_time_window is not None:
+        record["event_time_window"] = event_time_window
     dataset = json.loads(dataset_fp.read_text())
     # MEDS-Extract listed the extension columns before they were left out.
     for key, value in dataset.items():
