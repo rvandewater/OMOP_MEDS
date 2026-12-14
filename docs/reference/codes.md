@@ -278,7 +278,14 @@ vocabulary tables, each code gets:
 - `parent_codes`: the `vocabulary_id//concept_code` of every concept it "Maps to" in
     [`concept_relationship`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept_relationship). A standard
     concept maps to itself, so a prefixed code (e.g. `CONDITION_ERA//SNOMED//44054006//start`) lists the vocabulary
-    code of its concept (`SNOMED//44054006`), while a code that already is that vocabulary code does not list itself;
+    code of its concept (`SNOMED//44054006`), while a code that already is that vocabulary code does not list itself.
+    When the input has a [`concept_ancestor`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept_ancestor)
+    table, `parent_codes` also lists the `vocabulary_id//concept_code` of every ancestor of the code's own concept
+    (`min_levels_of_separation` > 0, valid concepts only), so a build has the source's own SNOMED, RxNorm, LOINC, ...
+    hierarchy without an Athena download: all descendants of a concept (e.g. every kind of heart failure) are the
+    codes that list it. The hierarchy holds standard and classification concepts, so a non-standard (source) code,
+    e.g. ICD10CM, gets no ancestors of its own; its "Maps to" parent is in the hierarchy. The
+    `omop_codes_metadata` option [`code_ancestors`](options.md#omop_codes_metadata) (default `true`) turns this off;
 - `vocabulary_id` and `concept_code` of the concept;
 - `domain_id`, `concept_class_id` and `standard_concept` of the concept, as strings, to filter codes by domain, class
     or standardness. They are null for a code without a concept (e.g. `MEDS_BIRTH`) or whose concept is not in the
@@ -288,4 +295,4 @@ vocabulary tables, each code gets:
 The file validates against [`meds.CodeMetadataSchema`](https://github.com/Medical-Event-Data-Standard/meds#the-codemetadataschema-schema).
 Concepts missing from the source's `concept` table keep their `concept_id` but get no description; the
 [Athena fallback](../convert/code-metadata.md#athena-fallback) fills them, and
-[suMEDS](../convert/code-metadata.md#sumeds-enrichment) adds vocabulary ancestors.
+[suMEDS](../convert/code-metadata.md#sumeds-enrichment) adds vocabulary ancestors from its own packs.

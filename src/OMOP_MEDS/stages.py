@@ -8,7 +8,8 @@ The registered spec `OMOP` (`configs/event_configs.yaml`) runs the whole ETL wit
    raw tables;
 2. MEDS-Extract's canonical stages extract the MEDS events;
 3. `omop_codes_metadata` (a post-stage) writes `metadata/codes.parquet`: every code with its OMOP concept's
-   description and "Maps to" parents, from the source database's own vocabulary tables;
+   description, "Maps to" parents and `concept_ancestor` ancestors, from the source database's own vocabulary
+   tables;
 4. `sumeds_enrich` (registered by suMEDS) adds vocabulary titles and ancestors, and records the enrichment in
    `metadata/dataset.json`.
 
@@ -202,6 +203,10 @@ CODES_METADATA_DEFAULTS: dict[str, Any] = {
     # A local OHDSI Athena vocabulary download (the directory with CONCEPT.csv and CONCEPT_RELATIONSHIP.csv),
     # to fill descriptions and parents of concepts missing from the source's own concept tables.
     "athena_csv_dir": None,
+    # Add every code's ancestors in the source's own vocabulary hierarchy (its `concept_ancestor` table, e.g.
+    # SNOMED, RxNorm, LOINC) to its parent_codes, after the "Maps to" parents. Skipped, with an info log, when the
+    # input has no concept_ancestor table.
+    "code_ancestors": True,
     # Also give every event of a visit the visit's provider specialty in the `visit_specialty` column (filled from
     # the visit's start event; see `visit_specialty` of `omop_pre_meds`). Off: only visit and visit_detail start
     # events carry it.
@@ -254,7 +259,8 @@ def _pre_meds(cfg: DictConfig) -> None:
 
     It joins every event table to its concepts (`preferred_vocabulary_name`, `preferred_concept_name`,
     `preferred_concept_id`), resolves note times, links persons to their death and birth, and writes the
-    vocabulary tables the code metadata stage reads (`concept`, `concept_relationship`, `codes`). Every table
+    vocabulary tables the code metadata stage reads (`concept`, `concept_relationship`, `codes`, and
+    `concept_ancestor` when the input has it). Every table
     the spec extracts is written: a table the input lacks, or that has no rows, is written empty, so the one
     registered spec fits every OMOP dataset. See `PRE_MEDS_DEFAULTS` for the options.
     """
@@ -701,8 +707,9 @@ def _codes_metadata(cfg: DictConfig) -> None:
     """Write `metadata/codes.parquet`: every code in the data with its OMOP concept's metadata.
 
     Each code is linked to the OMOP concept it was built from and gets that concept's `concept_name` as its
-    description, and the `vocabulary_id//concept_code` of every concept it "Maps to" as parents, from the
-    pre-MEDS vocabulary tables of `omop_pre_meds`. With `athena_csv_dir`, gaps are filled from a local Athena
+    description, and the `vocabulary_id//concept_code` of every concept it "Maps to" and, with `code_ancestors`, of
+    every ancestor of its concept in `concept_ancestor` as parents, from the pre-MEDS vocabulary tables of
+    `omop_pre_meds`. With `athena_csv_dir`, gaps are filled from a local Athena
     download. See `OMOP_MEDS.utils.finish_codes_metadata`. With the `omop_pre_meds` option `note_text_output`, it
     also writes the note text of each data shard to `notes/` (`OMOP_MEDS.utils.write_note_texts`), after the
     subject split and before the pre-MEDS tables are cleaned up.
@@ -711,6 +718,7 @@ def _codes_metadata(cfg: DictConfig) -> None:
         return
     from MEDS_extract.config import MessyConfig
 
+    from .pre_meds_utils import CONCEPT_ANCESTOR_FILE
     from .utils import enrich_codes_metadata_with_athena, finish_codes_metadata
 
     stage_cfg = cfg.stage_cfg
@@ -757,7 +765,13 @@ def _codes_metadata(cfg: DictConfig) -> None:
             f"Wrote the text of {note_texts['note_texts_written']:,} note events to notes/; "
             f"{note_texts['notes_without_text']:,} of them have no text."
         )
-    codes_fp = finish_codes_metadata(cohort_dir, pre_MEDS_dir, spec_fp)
+    code_ancestors = (
+        bool(stage_cfg.get("code_ancestors", True))
+        and (pre_MEDS_dir / CONCEPT_ANCESTOR_FILE).is_file()
+    )
+    codes_fp = finish_codes_metadata(
+        cohort_dir, pre_MEDS_dir, spec_fp, code_ancestors=code_ancestors
+    )
     athena_csv_dir = stage_cfg.get("athena_csv_dir")
     if athena_csv_dir and codes_fp is not None:
         logger.info("Filling code metadata gaps from the Athena vocabulary download.")
@@ -768,6 +782,7 @@ def _codes_metadata(cfg: DictConfig) -> None:
         cohort_dir,
         pre_MEDS_dir,
         athena_fallback=bool(athena_csv_dir),
+        code_ancestors=code_ancestors and codes_fp is not None,
         visit_specialty_on_all_events=on_all_events,
         visit_columns_on_all_events=[c for c in visit_columns if c not in left_out],
         columns_left_out=left_out,
@@ -780,6 +795,7 @@ def record_provenance(
     pre_MEDS_dir: Path,
     athena_fallback: bool = False,
     visit_specialty_on_all_events: bool = False,
+    code_ancestors: bool = False,
     columns_left_out: list[str] | None = None,
     visit_columns_on_all_events: list[str] | None = None,
     note_texts: dict[str, int] | None = None,
@@ -788,8 +804,9 @@ def record_provenance(
 
     MEDS-Extract names MEDS-Transforms as the ETL; this sets `etl_name`/`etl_version` to OMOP_MEDS and adds an
     `omop_meds` block: the settings `omop_pre_meds` wrote (`SETTINGS_FILE`), the MEDS-Extract and MEDS-Transforms
-    versions, whether the Athena fallback was used (never its path), whether every event of a visit got its
-    specialty (`visit_specialty_on_all_events`), the columns every event of a visit got from its start event
+    versions, whether the Athena fallback was used (never its path), whether the codes got their
+    `concept_ancestor` ancestors (`code_ancestors`: the option on and the table in the input), whether every
+    event of a visit got its specialty (`visit_specialty_on_all_events`), the columns every event of a visit got from its start event
     (`visit_columns_on_all_events`) and the columns of options that are off, which the data leaves out
     (`columns_left_out`; they are also removed from the `*_columns` lists MEDS-Extract wrote) and, with
     `note_text_output`, the counts `OMOP_MEDS.utils.write_note_texts` returned (`note_texts`). With
@@ -810,7 +827,7 @@ def record_provenance(
         >>> dataset["dataset_name"], dataset["etl_name"], dataset["etl_version"] == __version__
         ('X', 'OMOP_MEDS', True)
         >>> sorted(dataset["omop_meds"])
-        ['athena_fallback', 'columns_left_out', 'meds_extract_version', 'meds_transforms_version', 'omop_meds_version', 'visit_columns_on_all_events', 'visit_specialty_on_all_events']
+        ['athena_fallback', 'code_ancestors', 'columns_left_out', 'meds_extract_version', 'meds_transforms_version', 'omop_meds_version', 'visit_columns_on_all_events', 'visit_specialty_on_all_events']
     """
     from importlib.metadata import version
 
@@ -838,6 +855,7 @@ def record_provenance(
         "meds_extract_version": version("MEDS_extract"),
         "meds_transforms_version": version("MEDS_transforms"),
         "athena_fallback": athena_fallback,
+        "code_ancestors": code_ancestors,
         "visit_specialty_on_all_events": visit_specialty_on_all_events,
         "visit_columns_on_all_events": list(visit_columns_on_all_events or []),
         "columns_left_out": sorted(columns_left_out or []),

@@ -1,7 +1,9 @@
 # Athena fallback and suMEDS enrichment
 
 `metadata/codes.parquet` describes every code from the source's own vocabulary tables (see
-[How codes are built](../reference/codes.md#code-metadata)). Two optional steps fill what those tables lack:
+[How codes are built](../reference/codes.md#code-metadata)), including, when the input has a `concept_ancestor`
+table, every code's ancestors in that hierarchy as parent codes (option `code_ancestors`, on by default). Two
+optional steps fill what those tables lack:
 
 | Step                                    | Fills                                                                                                  | Needs                           | On by default |
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------- | ------------- |

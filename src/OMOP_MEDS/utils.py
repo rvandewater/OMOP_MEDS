@@ -13,7 +13,7 @@ from meds import CodeMetadataSchema
 from omegaconf import OmegaConf
 from sumeds import EnrichmentConfig, enrich_metadata
 
-from .pre_meds_utils import CONCEPT_ATTRIBUTES
+from .pre_meds_utils import CONCEPT_ANCESTOR_FILE, CONCEPT_ATTRIBUTES
 
 logger = logging.getLogger(__name__)
 
@@ -40,13 +40,18 @@ CODES_METADATA_COLUMNS = [
 
 
 def finish_codes_metadata(
-    MEDS_cohort_dir: Path, pre_MEDS_dir: Path, event_cfg_path: Path | None = None
+    MEDS_cohort_dir: Path,
+    pre_MEDS_dir: Path,
+    event_cfg_path: Path | None = None,
+    code_ancestors: bool = True,
 ) -> Path | None:
     """Writes `metadata/codes.parquet`: every code in the MEDS data with its OMOP concept's metadata.
 
     Each code is linked to the OMOP concept it was built from (see `code_concept_links`) and gets that
     concept's `concept_name` as description and, as parent codes, the `vocabulary_id//concept_code` of
     every concept it "Maps to" in the source `concept_relationship` table (`extract_codes_metadata`).
+    With `code_ancestors` and the source's `concept_ancestor` table in the pre-MEDS dir, the parent codes also
+    hold the codes of all ancestors of the code's concept (`concept_ancestor_codes`).
     Each code is listed once, with its occurrence count over all tables and the sorted names of the OMOP tables
     it occurs in (`tables`, from `event_table`; null when the data names no table).
 
@@ -83,10 +88,26 @@ def finish_codes_metadata(
         )
     )
     links = code_concept_links(pre_MEDS_dir, OmegaConf.load(event_cfg_path))
+    merged = collected.join(links, on="code", how="left").join(
+        _concept_metadata(codes_source), on="concept_id", how="left"
+    )
+    ancestors = (
+        concept_ancestor_codes(pre_MEDS_dir, merged["concept_id"])
+        if code_ancestors
+        else None
+    )
+    if ancestors is not None:
+        merged = merged.join(ancestors, on="concept_id", how="left").with_columns(
+            pl.concat_list(
+                pl.col("parent_codes", "ancestor_codes").fill_null(
+                    pl.lit([], pl.List(pl.String))
+                )
+            )
+            .list.unique()
+            .alias("parent_codes")
+        )
     merged = (
-        collected.join(links, on="code", how="left")
-        .join(_concept_metadata(codes_source), on="concept_id", how="left")
-        .with_columns(
+        merged.with_columns(
             _drop_self_parent(pl.col("parent_codes")),
             pl.coalesce("description", source_value_description(pl.col("code"))),
         )
@@ -447,6 +468,75 @@ def _concept_column(
         return paired[0]
     concept_ids = [c for c in code_columns if c.endswith("_concept_id")]
     return concept_ids[0] if len(concept_ids) == 1 else None
+
+
+def concept_ancestor_codes(
+    pre_MEDS_dir: Path, concept_ids: pl.Series
+) -> pl.DataFrame | None:
+    """The `vocabulary_id//concept_code` of every ancestor of each of `concept_ids`, as `concept_id`,
+    `ancestor_codes`: from the source's `concept_ancestor` table, which `omop_pre_meds` copies to the pre-MEDS dir
+    (`OMOP_MEDS.pre_meds_utils.write_concept_ancestor`). None, with an info log, without that file.
+
+    Only proper ancestors (`min_levels_of_separation` > 0, never the concept itself) that are valid concepts of
+    the `concept` table (no `invalid_reason`) are listed; a concept without any is left out. The hierarchy is that
+    of the standard and classification concepts, so a non-standard (source) concept, e.g. an ICD10CM code, gets no
+    ancestors of its own: its "Maps to" parent links it into the hierarchy. The hierarchy table is large (tens of
+    millions of rows), so it is scanned, kept to the rows of `concept_ids` first, and only then joined to the
+    concepts, with the streaming engine.
+
+    Examples:
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     pl.DataFrame({
+        ...         "concept_id": [1, 2, 3, 4], "vocabulary_id": ["SNOMED"] * 4,
+        ...         "concept_code": ["c1", "c2", "c3", "c4"], "invalid_reason": [None, None, None, "D"],
+        ...     }).write_parquet(Path(d, "concept.parquet"))
+        ...     pl.DataFrame({
+        ...         "ancestor_concept_id": [3, 2, 3, 4, 2, 3], "descendant_concept_id": [3, 1, 1, 1, 2, 2],
+        ...         "min_levels_of_separation": [0, 1, 2, 1, 0, 1],
+        ...     }).write_parquet(Path(d, CONCEPT_ANCESTOR_FILE))
+        ...     concept_ancestor_codes(Path(d), pl.Series([1, 2, 3, None])).sort("concept_id").rows()
+        [(1, ['SNOMED//c2', 'SNOMED//c3']), (2, ['SNOMED//c3'])]
+    """
+    fp = pre_MEDS_dir / CONCEPT_ANCESTOR_FILE
+    if not fp.is_file():
+        logger.info(
+            f"No {CONCEPT_ANCESTOR_FILE} in {pre_MEDS_dir} (the input has no concept_ancestor table): the codes "
+            "get no ancestors."
+        )
+        return None
+    ids = concept_ids.drop_nulls().unique().cast(pl.Int64).implode()
+    concept = pl.scan_parquet(pre_MEDS_dir / "concept.parquet")
+    if "invalid_reason" in concept.collect_schema():
+        concept = concept.filter(
+            pl.col("invalid_reason").is_null() | (pl.col("invalid_reason") == "")
+        )
+    ancestor_keys = concept.select(
+        ancestor_concept_id=pl.col("concept_id").cast(pl.Int64),
+        ancestor_code=pl.concat_str("vocabulary_id", "concept_code", separator="//"),
+    )
+    hierarchy = pl.scan_parquet(fp)
+    if "min_levels_of_separation" in hierarchy.collect_schema():
+        hierarchy = hierarchy.filter(pl.col("min_levels_of_separation") > 0)
+    ancestors = (
+        hierarchy.select(
+            concept_id=pl.col("descendant_concept_id").cast(pl.Int64),
+            ancestor_concept_id=pl.col("ancestor_concept_id").cast(pl.Int64),
+        )
+        .filter(
+            pl.col("concept_id").is_in(ids)
+            & (pl.col("ancestor_concept_id") != pl.col("concept_id"))
+        )
+        .join(ancestor_keys, on="ancestor_concept_id")
+        .group_by("concept_id")
+        .agg(ancestor_codes=pl.col("ancestor_code").drop_nulls().unique().sort())
+        .collect(engine="streaming")
+    )
+    logger.info(
+        f"Gave {ancestors.height:,} concepts their ancestors from the source's concept_ancestor table "
+        f"({ancestors['ancestor_codes'].list.len().sum():,} ancestor codes)."
+    )
+    return ancestors
 
 
 def _concept_metadata(codes_source: Path) -> pl.DataFrame:

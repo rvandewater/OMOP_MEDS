@@ -13,6 +13,7 @@ from meds import CodeMetadataSchema
 
 from OMOP_MEDS import EVENT_CFG
 from OMOP_MEDS.pre_meds_utils import (
+    CONCEPT_ANCESTOR_FILE,
     CONCEPT_ATTRIBUTES,
     extract_codes_metadata,
     join_concept,
@@ -214,6 +215,53 @@ def test_a_standard_code_is_not_its_own_parent(tmp_path):
         "Standard thirty",
         None,
     )
+
+
+@pytest.mark.parametrize("code_ancestors", [True, False])
+def test_codes_get_their_concept_ancestor_ancestors(tmp_path, code_ancestors):
+    """Concept 40's ancestors 20 and 30 (999 is not in the concept table) join its "Maps to" parents; the
+    non-standard concept 10 is in no hierarchy. Off, or without the table (the test above), parents are as
+    before."""
+    pre_MEDS_dir, MEDS_cohort_dir = _write_dataset(tmp_path)
+    pl.DataFrame(
+        {
+            "ancestor_concept_id": [40, 20, 30, 999, 30],
+            "descendant_concept_id": [40, 40, 40, 40, 20],
+            "min_levels_of_separation": [0, 1, 2, 1, 1],
+        }
+    ).write_parquet(pre_MEDS_dir / CONCEPT_ANCESTOR_FILE)
+
+    rows = _rows(
+        pl.read_parquet(
+            finish_codes_metadata(
+                MEDS_cohort_dir, pre_MEDS_dir, EVENT_CFG, code_ancestors=code_ancestors
+            )
+        )
+    )
+
+    parents = {
+        code: rows[code]["parent_codes"]
+        for code in (
+            "VOC//D40//start",
+            "DRUG_ERA//VOC//D40//start",
+            "DRUG_ERA//VOC//20//start",
+            "VOC//20",
+        )
+    }
+    if code_ancestors:
+        assert parents == {
+            "VOC//D40//start": ["STD//S30", "VOC//D20"],
+            "DRUG_ERA//VOC//D40//start": ["STD//S30", "VOC//D20", "VOC//D40"],
+            "DRUG_ERA//VOC//20//start": ["STD//S30"],
+            "VOC//20": ["STD//S30"],
+        }
+    else:
+        assert parents == {
+            "VOC//D40//start": None,
+            "DRUG_ERA//VOC//D40//start": ["VOC//D40"],
+            "DRUG_ERA//VOC//20//start": None,
+            "VOC//20": ["STD//S30"],
+        }
 
 
 @pytest.mark.parametrize(

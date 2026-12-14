@@ -7,7 +7,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from meds import CodeMetadataSchema
-from helpers import DEMO_RESOURCES_DIR
+from helpers import DEMO_RESOURCES_DIR, stage_local_demo_omop
 from omop_run import run_omop
 
 from OMOP_MEDS import __version__
@@ -139,6 +139,8 @@ def test_local_e2e_demo_resources(local_demo_cohort: Path):
     assert settings["join_on_visit"] is False
     assert (settings["limit_subjects"], settings["limit_subjects_seed"]) == (0, 0)
     assert settings["athena_fallback"] is False
+    # The demo has no concept_ancestor table.
+    assert settings["code_ancestors"] is False
     assert settings["meds_transforms_version"]
     assert not any(k.startswith("pre_meds_") for k in settings)
     # Every option is recorded, so a build can be traced to its settings; only batching and paths are not
@@ -262,6 +264,36 @@ def test_local_e2e_demo_codes_metadata_is_valid_and_described(local_demo_cohort:
     assert observation["domain_id"].is_not_null().sum() > 0
     assert observation["concept_class_id"].is_not_null().sum() > 0
     assert codes_table.schema.field("domain_id").type == pa.string()
+
+
+def test_local_e2e_demo_codes_get_their_concept_ancestor_ancestors(
+    tmp_path: Path, local_demo_cohort: Path
+):
+    """A synthetic `concept_ancestor` (CSV) beside the demo: chart code 223781 gets its two ancestors (and not
+    itself, level 0) as parent codes; every other code and the events are as without the table."""
+    raw = stage_local_demo_omop(tmp_path / "raw")
+    pl.DataFrame(
+        {
+            "ancestor_concept_id": [2000030016, 2000030030, 2000030056],
+            "descendant_concept_id": [2000030016] * 3,
+            "min_levels_of_separation": [0, 1, 2],
+            "max_levels_of_separation": [0, 1, 2],
+        }
+    ).write_csv(raw / "concept_ancestor.csv")
+    out = tmp_path / "out"
+    run_omop(out, raw, "skip_stages=[sumeds_enrich]")
+
+    codes = pl.read_parquet(out / "metadata" / "codes.parquet")
+    plain = pl.read_parquet(local_demo_cohort / "metadata" / "codes.parquet")
+    chart = "mimiciv_meas_chart//223781"
+    assert codes.filter(pl.col("code") == chart)["parent_codes"].to_list() == [
+        ["mimiciv_meas_chart//223794", "mimiciv_meas_chart//223848"]
+    ]
+    assert codes.filter(pl.col("code") != chart).equals(
+        plain.filter(pl.col("code") != chart)
+    )
+    dataset = json.loads((out / "metadata" / "dataset.json").read_text())
+    assert dataset["omop_meds"]["code_ancestors"] is True
 
 
 def test_local_e2e_demo_passes_the_postcheck(

@@ -35,12 +35,13 @@ for:
 ## Vocabulary tables
 
 The [standardized vocabularies](https://ohdsi.github.io/TheBookOfOhdsi/StandardizedVocabularies.html) turn the
-`*_concept_id` of each row into a code. The ETL reads two of their tables:
+`*_concept_id` of each row into a code. The ETL reads three of their tables:
 
-| Table                                                                                             | Needed?      | Without it                                                                                       |
-| ------------------------------------------------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------ |
-| [`concept`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept)                           | **required** | the run stops with `No concept table found in the input directory.`                              |
-| [`concept_relationship`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept_relationship) | recommended  | codes get no "Maps to" parent codes in `codes.parquet`, with a warning; the events are unchanged |
+| Table                                                                                             | Needed?      | Without it                                                                                                                   |
+| ------------------------------------------------------------------------------------------------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| [`concept`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept)                           | **required** | the run stops with `No concept table found in the input directory.`                                                          |
+| [`concept_relationship`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept_relationship) | recommended  | codes get no "Maps to" parent codes in `codes.parquet`, with a warning; the events are unchanged                             |
+| [`concept_ancestor`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept_ancestor)         | optional     | codes get no [ancestors](../reference/codes.md#code-metadata) in `codes.parquet`, with an info log; the events are unchanged |
 
 A concept missing from `concept` gives a fallback code (`OMOP_<table>//<column>:<concept_id>`, see
 [How codes are built](../reference/codes.md)), so a partial vocabulary loses names, not events. Missing vocabulary

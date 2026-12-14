@@ -2431,6 +2431,67 @@ def determine_concept_id(
 # ── Public entry point ─────────────────────────────────────────────────────────
 
 
+#: The pre-MEDS copy of the input's `concept_ancestor`, from which `omop_codes_metadata` gives codes their
+#: ancestors (`OMOP_MEDS.utils.concept_ancestor_codes`), and its columns.
+CONCEPT_ANCESTOR_FILE = "concept_ancestor.parquet"
+CONCEPT_ANCESTOR_COLUMNS = (
+    "ancestor_concept_id",
+    "descendant_concept_id",
+    "min_levels_of_separation",
+)
+
+
+def write_concept_ancestor(
+    MEDS_input_dir: Path,
+    OMOP_input_dir: Path,
+    schema_loader: OMOPSchemaBase,
+    do_overwrite: bool = False,
+) -> bool:
+    """Write the input's `concept_ancestor` table, if it has one, to `CONCEPT_ANCESTOR_FILE` in the pre-MEDS
+    dir, with only `CONCEPT_ANCESTOR_COLUMNS` (as Int64); returns whether the pre-MEDS dir has the file.
+
+    The table is the vocabulary's whole hierarchy (tens of millions of rows), so it is streamed from the input
+    (any format `load_raw_file` reads) to Parquet, never collected; `omop_codes_metadata` keeps only the rows of
+    the concepts in the data. It is not converted to events (it stays in `tables_to_ignore`). Without it, the
+    codes get no ancestors, which is logged; a file of an earlier run is reused unless `do_overwrite`.
+
+    Examples:
+        >>> import tempfile
+        >>> from omop_schema.utils import get_schema_loader
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     raw, pre = Path(d, "raw"), Path(d, "pre")
+        ...     _ = raw.mkdir(), pre.mkdir()
+        ...     loader = get_schema_loader(5.3)
+        ...     without = write_concept_ancestor(pre, raw, loader)
+        ...     _ = Path(raw, "concept_ancestor.csv").write_text(
+        ...         "ancestor_concept_id,descendant_concept_id,min_levels_of_separation,max_levels_of_separation\\n"
+        ...         "1,2,1,1\\n1,1,0,0\\n"
+        ...     )
+        ...     written = write_concept_ancestor(pre, raw, loader)
+        ...     df = pl.read_parquet(pre / CONCEPT_ANCESTOR_FILE)
+        >>> without, written, df.columns, df.height
+        (False, True, ['ancestor_concept_id', 'descendant_concept_id', 'min_levels_of_separation'], 2)
+    """
+    out_fp = MEDS_input_dir / CONCEPT_ANCESTOR_FILE
+    if out_fp.is_file() and do_overwrite:
+        out_fp.unlink()
+    if out_fp.is_file():
+        logger.info(f"Reusing the concept hierarchy at {out_fp.resolve()}")
+        return True
+    in_fp = get_table_path(OMOP_input_dir, "concept_ancestor")
+    df = load_raw_file(in_fp, schema_loader) if in_fp else None
+    if df is None:
+        logger.info(
+            "No concept_ancestor table in the input: the codes in codes.parquet get no ancestors."
+        )
+        return False
+    logger.info(f"Writing the concept hierarchy of {in_fp.resolve()} to {out_fp}")
+    sink_parquet_atomic(
+        df.select(pl.col(c).cast(pl.Int64) for c in CONCEPT_ANCESTOR_COLUMNS), out_fp
+    )
+    return True
+
+
 def set_up_metadata(
     MEDS_input_dir: Path,
     do_overwrite: bool,
@@ -2555,6 +2616,8 @@ def set_up_metadata(
             )
         sink_parquet_atomic(concept_relationship_df, concept_relationship_out_fp)
         concept_relationship_df = pl.scan_parquet(concept_relationship_out_fp)
+
+    write_concept_ancestor(MEDS_input_dir, OMOP_input_dir, schema_loader, do_overwrite)
 
     if codes_out_fp.is_file() and do_overwrite:
         logger.info(
