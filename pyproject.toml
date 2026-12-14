@@ -30,7 +30,9 @@ classifiers = [
 # rows: more than 20 minutes on 1.41, under a second on 2.1). MEDS-Transforms caps Polars below 3.
 dependencies = [
   "MEDS-extract[download]>=0.9.2,<0.10",
-  "sumeds>=0.6.11,<0.7",
+  # TODO(before merge): replace with "sumeds>=0.6.12,<0.7" once suMEDS 0.6.12 is released. Pinned to the commit of
+  # rvandewater/suMEDS#36, which reads the pre-MEDS Parquet vocabulary (`athena_csv`) that the spec passes.
+  "sumeds @ git+https://github.com/rvandewater/suMEDS@dbb5d70c7d10c777e7f6c7f350915fd7a0fe5f95",
   "hydra-core", "loguru", "polars>=2.1", "omop_schema>=0.2.0", "meds~=0.4.1",
   "tqdm"
 ]

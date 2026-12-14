@@ -28,9 +28,11 @@ comparable to one built by another: rebuild both arms of a comparison with the s
     ([#135](https://github.com/rvandewater/OMOP_MEDS/pull/135)): the cut-off is `dataset_version` when it is a date
     (`YYYY-MM-DD`), else `cdm_source`'s release date, and events are counted after that date, per table and month, not
     after its year.
-- **Code ancestors from the source's `concept_ancestor`**: when the input has the table, `codes.parquet` lists every
-    code's ancestors in `parent_codes`, after its "Maps to" parents, so the file is larger; set the
-    `omop_codes_metadata` option [`code_ancestors`](options.md#omop_codes_metadata) to `false` for the old parents.
+- **Code ancestors from the source's own vocabulary**: the spec's `sumeds_enrich` stage now reads the source's
+    `concept` and `concept_ancestor` (`athena_csv`, the pre-MEDS folder), so `codes.parquet` lists every code's
+    ancestors in `parent_codes` and is larger. An instance without `concept_ancestor` gets none (listed in
+    `missing_vocabulary_tables`); enrich such a build later with an Athena download
+    (see [Code metadata](../convert/code-metadata.md#concepts-missing-from-the-instance)).
 - **Kept source values under `metadata/`**: with `source_value_fallback`, a build writes the source values it kept to
     `metadata/omop_meds/source_values.parquet`, which [`reference_dataset`](../convert/index.md#rebuild-with-the-settings-of-a-build) reads.
 

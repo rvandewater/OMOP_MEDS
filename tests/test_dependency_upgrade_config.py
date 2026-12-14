@@ -88,8 +88,8 @@ def test_enrichment_uses_the_omop_rules_and_can_be_skipped():
         if isinstance(s, dict) and "sumeds_enrich" in s
     ]
     assert enrich["sumeds_enrich"]["rules"] == "OMOP"
-    # Athena is not passed on (see the README): suMEDS matches code strings, and OMOP codes may end in a concept_id.
-    assert "athena_csv" not in enrich["sumeds_enrich"]
+    # The source's own vocabulary, the pre-MEDS concept and concept_ancestor, gives the codes their ancestors.
+    assert str(enrich["sumeds_enrich"]["athena_csv"]).endswith("/omop_pre_meds")
 
     skipped = _stage_names(_pipeline_cfg(skip_stages=["sumeds_enrich"])["stages"])
     assert "sumeds_enrich" not in skipped

@@ -1184,7 +1184,7 @@ requires-dist = [
     { name = "pytest-xdist", marker = "extra == 'tests'" },
     { name = "requests", marker = "extra == 'tests'" },
     { name = "ruff", marker = "extra == 'docs'" },
-    { name = "sumeds", specifier = ">=0.6.11,<0.7" },
+    { name = "sumeds", git = "https://github.com/rvandewater/suMEDS?rev=dbb5d70c7d10c777e7f6c7f350915fd7a0fe5f95" },
     { name = "tqdm" },
 ]
 provides-extras = ["dev", "tests", "local-parallelism", "slurm-parallelism", "large-data", "redivis", "docs"]
@@ -2009,17 +2009,13 @@ wheels = [
 [[package]]
 name = "sumeds"
 version = "0.6.11"
-source = { registry = "https://pypi.org/simple" }
+source = { git = "https://github.com/rvandewater/suMEDS?rev=dbb5d70c7d10c777e7f6c7f350915fd7a0fe5f95#dbb5d70c7d10c777e7f6c7f350915fd7a0fe5f95" }
 dependencies = [
     { name = "meds" },
     { name = "polars" },
     { name = "pyarrow" },
     { name = "pyyaml" },
     { name = "tqdm" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/dd/a2/cdc870e312de8573ace5c95cce91040c3780cbd0b28cff08ce235dd4a4c9/sumeds-0.6.11.tar.gz", hash = "sha256:1dd745697bde1d85b43d1a2277ad6bf85f9ebfb916df923952f403254ee9d574", size = 98638, upload-time = "2026-11-21T00:14:33.307Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/a1/72/0bd61cfd04378fb51e3a85b146dcfe5118aa35a2d031d7e598955eca2eb5/sumeds-0.6.11-py3-none-any.whl", hash = "sha256:3cb49c111c6617b1b3267132089009cf54b79a84de79a62f02900db6b820ad42", size = 108354, upload-time = "2026-11-21T00:14:32.025Z" },
 ]
 
 [[package]]

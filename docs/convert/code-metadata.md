@@ -1,14 +1,12 @@
 # Athena fallback and suMEDS enrichment
 
 `metadata/codes.parquet` describes every code from the source's own vocabulary tables (see
-[How codes are built](../reference/codes.md#code-metadata)), including, when the input has a `concept_ancestor`
-table, every code's ancestors in that hierarchy as parent codes (option `code_ancestors`, on by default). Two
-optional steps fill what those tables lack:
+[How codes are built](../reference/codes.md#code-metadata)). Two optional steps fill what those tables lack:
 
-| Step                                    | Fills                                                                                                  | Needs                           | On by default |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------- | ------------- |
-| [Athena fallback](#athena-fallback)     | descriptions, "Maps to" parents and domain, class and standard flag of concepts missing from `concept` | a local Athena download         | no            |
-| [suMEDS enrichment](#sumeds-enrichment) | official titles and vocabulary ancestors (ICD, LOINC)                                                  | internet once, or a cached pack | yes           |
+| Step                                    | Fills                                                                                                                             | Needs                                                            | On by default |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- | ------------- |
+| [Athena fallback](#athena-fallback)     | descriptions, "Maps to" parents and domain, class and standard flag of concepts missing from `concept`                            | a local Athena download                                          | no            |
+| [suMEDS enrichment](#sumeds-enrichment) | every code's ancestors from the source's own `concept_ancestor`; official titles and vocabulary ancestors (ICD, LOINC) from packs | the source's `concept_ancestor`; internet once, or a cached pack | yes           |
 
 ## Athena fallback
 
@@ -34,7 +32,7 @@ Whether the fallback was used (never its path) is recorded in `dataset.json` as 
 
 ## suMEDS enrichment
 
-Vocabulary ancestors come from [suMEDS](https://github.com/rvandewater/SumMEDS) rather than from this ETL. The last
+Ancestors come from [suMEDS](https://github.com/rvandewater/SumMEDS) rather than from this ETL. The last
 stage of the `OMOP` spec, suMEDS's `sumeds_enrich`, enriches `metadata/codes.parquet` in place with the rules this
 package ships, [`src/OMOP_MEDS/sumeds_rules.yaml`](https://github.com/rvandewater/OMOP_MEDS/blob/main/src/OMOP_MEDS/sumeds_rules.yaml).
 They are registered in suMEDS's `sumeds.rules` entry-point group as `OMOP`, so `--rules OMOP` works for any suMEDS
@@ -42,8 +40,40 @@ command. The file holds no rules: OMOP codes already are `vocabulary_id//concept
 one. suMEDS replaces `codes.parquet` only once the enriched table is complete, and it stays valid MEDS code
 metadata.
 
-The vocabulary data comes from suMEDS's ontology packs (versioned, pinned release: ICD-10-CM, ICD-10-PCS, ICD-9-CM,
-ICD-9 procedures, LOINC), fetched from GitHub on first use and cached; no Athena download is needed.
+### Ancestors from the source's own vocabulary
+
+The spec gives suMEDS the source's own vocabulary as its Athena source (`athena_csv: ${output_dir}/omop_pre_meds`):
+the `concept` and `concept_ancestor` tables `omop_pre_meds` copies from the input, of the vocabulary version the data
+was mapped with. Every code whose concept is in the hierarchy gets the `vocabulary_id//concept_code` of all its
+ancestors in [`concept_ancestor`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept_ancestor) (valid
+concepts, `min_levels_of_separation` > 0) in `parent_codes`, after its "Maps to" parents: SNOMED conditions,
+RxNorm drugs (with their ATC classes), LOINC measurements, ... A code built from a concept with a prefix or a
+`//start`/`//end` suffix (e.g. `DRUG_ERA//RxNorm//1125315//start`) gets its concept's ancestors through its
+"Maps to" parent. A non-standard code (e.g. ICD10CM), in no hierarchy itself, gets the ancestors of the concept it
+maps to. Two concepts that are each other's ancestor are left out of the hierarchy.
+
+The hierarchy can have tens of millions of rows: `omop_pre_meds` streams it to the pre-MEDS folder (three columns),
+and suMEDS reads only the rows of the concepts of the data's codes. `parent_codes` holds every ancestor, so
+`codes.parquet` is larger than without them. An instance without `concept_ancestor` gets no ancestors (it is
+listed in `dataset.json` as `missing_vocabulary_tables`). To leave them out:
+`"overrides=['++stage_cfg.athena_csv=null']"`.
+
+### Concepts missing from the instance
+
+suMEDS only fills and appends, so a build can be enriched later from a full
+[OHDSI Athena](https://athena.ohdsi.org) download (`CONCEPT.csv`, `CONCEPT_ANCESTOR.csv`), e.g. for concepts or a
+hierarchy the instance does not ship:
+
+```bash
+suMEDS-enrich $MEDS_DIR --athena-csv /path/to/athena
+```
+
+Use the Athena release the data was mapped with (`vocabulary_version` in `dataset.json`).
+
+### Ontology packs
+
+suMEDS's ontology packs (versioned, pinned release: ICD-10-CM, ICD-10-PCS, ICD-9-CM, ICD-9 procedures, LOINC) are
+fetched from GitHub on first use and cached.
 
 suMEDS validates every code that ends in a `concept_code` of a pack vocabulary. It adds the official title where
 the code has none, and the code's vocabulary ancestors to `parent_codes`, after the "Maps to" parents from the ETL.
@@ -64,10 +94,9 @@ parents of LOINC codes:
 meds-extract-run spec=OMOP ... "overrides=['++stage_cfg.loinc_hierarchy=true']"
 ```
 
-??? info "suMEDS's own Athena option, and codes before 0.7.0"
+??? info "Codes before 0.7.0"
 
-    suMEDS's own Athena option (`athena_csv`) would add Athena's `CONCEPT_ANCESTOR` ancestors for every vocabulary,
-    but the spec does not set it. suMEDS matches code strings, which finds the right concept since 0.7.0, as every
+    suMEDS matches code strings, which finds the right concept since 0.7.0, as every
     code built from a concept ends in its `concept_code`. Up to 0.6, drug exposures, eras, specimens, device
     exposure starts and observation periods ended in the `concept_id`, which matched a different concept: in
     Synthea27Nj, `RxNorm//1154062//start` (concept 1154062, a fentanyl patch) matched RxNorm code 1154062 (an
@@ -76,7 +105,7 @@ meds-extract-run spec=OMOP ... "overrides=['++stage_cfg.loinc_hierarchy=true']"
 ### Was a build enriched?
 
 Enrichment never fails the run: if it fails, for example on a hospital server without internet access,
-`metadata/codes.parquet` stays as the ETL wrote it and the failure is recorded. Whether a build was enriched is
+`metadata/codes.parquet` stays as the ETL wrote it, without the ancestors, and the failure is recorded. Whether a build was enriched is
 recorded in `metadata/dataset.json`:
 
 ```bash
@@ -93,11 +122,18 @@ enrichment (the stage is done); to enrich a build afterwards, with the rules and
 suMEDS-enrich $MEDS_DIR
 ```
 
+The run's Athena source, the source's own vocabulary, was in the pre-MEDS folder, which is deleted after the run
+(its path is not recorded), so suMEDS asks for it: pass `--athena-csv` with a folder holding the source's `concept`
+and `concept_ancestor` as Parquet (the input itself if it is Parquet, or the `omop_pre_meds` folder of a run with
+`"overrides=['cleanup_intermediates=false']"`), or an Athena download.
+
 ### Turn it off, or make it strict
 
 - **Without enrichment:** add `'skip_stages=[sumeds_enrich]'`. `suMEDS-enrich $MEDS_DIR --rules OMOP` enriches such
     a build later.
 - **Fail instead:** `"overrides=['++stage_cfg.strict=true']"` makes a failed enrichment fail the run.
+- **Only the source's own vocabulary, without packs:** `"overrides=['++stage_cfg.packs=false']"` needs no
+    internet.
 
 The options of the `sumeds_enrich` stage (`strict`, `offline`, `ontology_source`, `loinc_hierarchy`, ...) are those
 of `suMEDS-enrich`, spelled with underscores; set them for one run with

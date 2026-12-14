@@ -71,19 +71,20 @@ Batching options, for very large tables (see [Large datasets](../convert/large-d
 
 Defaults are [`CODES_METADATA_DEFAULTS`](../api/OMOP_MEDS/stages.md#OMOP_MEDS.stages.CODES_METADATA_DEFAULTS) in `src/OMOP_MEDS/stages.py`.
 
-| Option                          | Default | Meaning                                                                                                                                                                                                                                                                                                                                                                     |
-| ------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `athena_csv_dir`                | `null`  | a local OHDSI Athena download (the directory with `CONCEPT.csv` and `CONCEPT_RELATIONSHIP.csv`), to fill descriptions and parents of concepts missing from the source's own concept table. See [Athena fallback](../convert/code-metadata.md#athena-fallback)                                                                                                               |
-| `code_ancestors`                | `true`  | add the codes of all ancestors of each code's concept in the source's own [`concept_ancestor`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept_ancestor) table (SNOMED, RxNorm, LOINC, ...) to its `parent_codes`, after the "Maps to" parents; skipped, with an info log, when the input has no `concept_ancestor`. See [Code metadata](codes.md#code-metadata) |
-| `visit_specialty_on_all_events` | `false` | also give every event with a `visit_occurrence_id` its visit's specialty in the `visit_specialty` column. New in 0.7.0. See [Provider specialty](../convert/visits.md#provider-specialty)                                                                                                                                                                                   |
-| `visit_columns_on_all_events`   | `[]`    | columns of the visit start event (e.g. a site's `dept_specialty`) to give every event of the visit too, like `visit_specialty_on_all_events`; columns no event has are skipped, with a warning. See [Visits](../convert/visits.md#provider-specialty)                                                                                                                       |
+| Option                          | Default | Meaning                                                                                                                                                                                                                                                       |
+| ------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `athena_csv_dir`                | `null`  | a local OHDSI Athena download (the directory with `CONCEPT.csv` and `CONCEPT_RELATIONSHIP.csv`), to fill descriptions and parents of concepts missing from the source's own concept table. See [Athena fallback](../convert/code-metadata.md#athena-fallback) |
+| `visit_specialty_on_all_events` | `false` | also give every event with a `visit_occurrence_id` its visit's specialty in the `visit_specialty` column. New in 0.7.0. See [Provider specialty](../convert/visits.md#provider-specialty)                                                                     |
+| `visit_columns_on_all_events`   | `[]`    | columns of the visit start event (e.g. a site's `dept_specialty`) to give every event of the visit too, like `visit_specialty_on_all_events`; columns no event has are skipped, with a warning. See [Visits](../convert/visits.md#provider-specialty)         |
 
 ## `sumeds_enrich`
 
 The stage comes from [suMEDS](https://github.com/rvandewater/SumMEDS). Its options (`rules`, `strict`, `offline`,
 `ontology_source`, `loinc_hierarchy`, ...) are those of `suMEDS-enrich`, spelled with underscores; see the
 [suMEDS documentation](https://github.com/rvandewater/SumMEDS/blob/main/docs/usage.md#enrich-inside-a-meds-extract-etl)
-and [suMEDS enrichment](../convert/code-metadata.md#sumeds-enrichment). The spec sets `rules: OMOP`.
+and [suMEDS enrichment](../convert/code-metadata.md#sumeds-enrichment). The spec sets `rules: OMOP` and
+`athena_csv: ${output_dir}/omop_pre_meds`, the source's own vocabulary (`concept`, `concept_ancestor`), from which
+every code gets its ancestors; `"overrides=['++stage_cfg.athena_csv=null']"` leaves it out.
 
 ## MEDS-Extract and runner options
 

@@ -2431,13 +2431,23 @@ def determine_concept_id(
 # ── Public entry point ─────────────────────────────────────────────────────────
 
 
-#: The pre-MEDS copy of the input's `concept_ancestor`, from which `omop_codes_metadata` gives codes their
-#: ancestors (`OMOP_MEDS.utils.concept_ancestor_codes`), and its columns.
+#: The pre-MEDS copy of the input's `concept_ancestor`, and its columns. With the pre-MEDS `concept.parquet` it is
+#: the vocabulary from which the spec's `sumeds_enrich` stage adds every code's ancestors (its `athena_csv` option).
 CONCEPT_ANCESTOR_FILE = "concept_ancestor.parquet"
 CONCEPT_ANCESTOR_COLUMNS = (
     "ancestor_concept_id",
     "descendant_concept_id",
     "min_levels_of_separation",
+)
+#: The `concept` columns suMEDS reads from an OMOP vocabulary; the pre-MEDS `concept.parquet` always has them.
+SUMEDS_CONCEPT_COLUMNS = (
+    "concept_id",
+    "concept_name",
+    "domain_id",
+    "vocabulary_id",
+    "concept_code",
+    "standard_concept",
+    "invalid_reason",
 )
 
 
@@ -2447,13 +2457,15 @@ def write_concept_ancestor(
     schema_loader: OMOPSchemaBase,
     do_overwrite: bool = False,
 ) -> bool:
-    """Write the input's `concept_ancestor` table, if it has one, to `CONCEPT_ANCESTOR_FILE` in the pre-MEDS
-    dir, with only `CONCEPT_ANCESTOR_COLUMNS` (as Int64); returns whether the pre-MEDS dir has the file.
+    """Write the input's `concept_ancestor` table to `CONCEPT_ANCESTOR_FILE` in the pre-MEDS dir, with only
+    `CONCEPT_ANCESTOR_COLUMNS` (as Int64), or the file without rows when the input has no such table; returns
+    whether the input has it.
 
     The table is the vocabulary's whole hierarchy (tens of millions of rows), so it is streamed from the input
-    (any format `load_raw_file` reads) to Parquet, never collected; `omop_codes_metadata` keeps only the rows of
-    the concepts in the data. It is not converted to events (it stays in `tables_to_ignore`). Without it, the
-    codes get no ancestors, which is logged; a file of an earlier run is reused unless `do_overwrite`.
+    (any format `load_raw_file` reads) to Parquet, never collected; suMEDS keeps only the rows of the concepts of
+    the data's codes. It is not converted to events (it stays in `tables_to_ignore`). Without it, the codes get
+    no ancestors, which is logged: the empty file keeps suMEDS from failing. A file of an earlier run is reused
+    unless `do_overwrite`.
 
     Examples:
         >>> import tempfile
@@ -2463,33 +2475,39 @@ def write_concept_ancestor(
         ...     _ = raw.mkdir(), pre.mkdir()
         ...     loader = get_schema_loader(5.3)
         ...     without = write_concept_ancestor(pre, raw, loader)
+        ...     empty = pl.read_parquet(pre / CONCEPT_ANCESTOR_FILE)
         ...     _ = Path(raw, "concept_ancestor.csv").write_text(
         ...         "ancestor_concept_id,descendant_concept_id,min_levels_of_separation,max_levels_of_separation\\n"
         ...         "1,2,1,1\\n1,1,0,0\\n"
         ...     )
-        ...     written = write_concept_ancestor(pre, raw, loader)
+        ...     written = write_concept_ancestor(pre, raw, loader, do_overwrite=True)
         ...     df = pl.read_parquet(pre / CONCEPT_ANCESTOR_FILE)
-        >>> without, written, df.columns, df.height
-        (False, True, ['ancestor_concept_id', 'descendant_concept_id', 'min_levels_of_separation'], 2)
+        >>> without, empty.height, empty.columns == df.columns, written, df.height
+        (False, 0, True, True, 2)
+        >>> df.columns
+        ['ancestor_concept_id', 'descendant_concept_id', 'min_levels_of_separation']
     """
     out_fp = MEDS_input_dir / CONCEPT_ANCESTOR_FILE
     if out_fp.is_file() and do_overwrite:
         out_fp.unlink()
+    in_fp = get_table_path(OMOP_input_dir, "concept_ancestor")
     if out_fp.is_file():
         logger.info(f"Reusing the concept hierarchy at {out_fp.resolve()}")
-        return True
-    in_fp = get_table_path(OMOP_input_dir, "concept_ancestor")
+        return in_fp is not None
     df = load_raw_file(in_fp, schema_loader) if in_fp else None
     if df is None:
         logger.info(
             "No concept_ancestor table in the input: the codes in codes.parquet get no ancestors."
         )
-        return False
-    logger.info(f"Writing the concept hierarchy of {in_fp.resolve()} to {out_fp}")
-    sink_parquet_atomic(
-        df.select(pl.col(c).cast(pl.Int64) for c in CONCEPT_ANCESTOR_COLUMNS), out_fp
+    else:
+        logger.info(f"Writing the concept hierarchy of {in_fp.resolve()} to {out_fp}")
+    hierarchy = (
+        pl.LazyFrame(schema=dict.fromkeys(CONCEPT_ANCESTOR_COLUMNS, pl.Int64))
+        if df is None
+        else df.select(pl.col(c).cast(pl.Int64) for c in CONCEPT_ANCESTOR_COLUMNS)
     )
-    return True
+    sink_parquet_atomic(hierarchy, out_fp)
+    return df is not None
 
 
 def set_up_metadata(
@@ -2527,6 +2545,13 @@ def set_up_metadata(
             raise FileNotFoundError("No concept table found in the input directory.")
         concept_df = load_raw_file(concept_path, schema_loader, selector)
         concept_df = concept_df.with_columns(pl.col("concept_id").cast(pl.Int64))
+        # suMEDS reads the pre-MEDS vocabulary (`sumeds_enrich`'s athena_csv) and needs all of these columns.
+        present = set(concept_df.collect_schema().names())
+        concept_df = concept_df.with_columns(
+            pl.lit(None, pl.String).alias(c)
+            for c in SUMEDS_CONCEPT_COLUMNS
+            if c not in present
+        )
         sink_parquet_atomic(concept_df, concept_out_fp)
         concept_df = pl.scan_parquet(concept_out_fp)
 

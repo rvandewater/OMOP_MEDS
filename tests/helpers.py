@@ -281,3 +281,156 @@ def assert_same_pre_meds(pre_meds_dir: Path, reference_dir: Path) -> None:
             .sort(common, nulls_last=True)
             .equals(ref.select(common).sort(common, nulls_last=True))
         ), name
+
+
+#: Synthetic concepts for a vocabulary hierarchy over the demo (`stage_demo_with_hierarchy`), with their ancestors:
+#: a SNOMED condition with a parent, a grandparent and an invalid parent; a non-standard ICD10CM code that maps to
+#: it; an RxNorm drug under two ATC classes; and two concepts that are each other's ancestor (a cycle).
+HIERARCHY_CONCEPTS = pl.DataFrame(
+    {
+        "concept_id": [f"21000000{i:02d}" for i in (1, 2, 3, 4, 5, 10, 11, 12, 20, 21)],
+        "concept_name": [
+            "Heart failure",
+            "Left heart failure",
+            "Heart disease",
+            "Retired heart failure",
+            "Left ventricular failure (ICD)",
+            "Drug A",
+            "ATC level 4",
+            "ATC level 3",
+            "Cycle A",
+            "Cycle B",
+        ],
+        "domain_id": ["Condition"] * 5 + ["Drug"] * 3 + ["Condition"] * 2,
+        "vocabulary_id": ["SNOMED"] * 4
+        + ["ICD10CM", "RxNorm", "ATC", "ATC", "SNOMED", "SNOMED"],
+        "concept_class_id": ["Clinical Finding"] * 4
+        + [
+            "4-char billing code",
+            "Ingredient",
+            "ATC 4th",
+            "ATC 3rd",
+            "Clinical Finding",
+            "Clinical Finding",
+        ],
+        "standard_concept": ["S", "S", "S", None, None, "S", "C", "C", "S", "S"],
+        "concept_code": [
+            "S1",
+            "S2",
+            "S3",
+            "S4",
+            "I50.1",
+            "R10",
+            "A11",
+            "A12",
+            "X20",
+            "X21",
+        ],
+        "valid_start_DATE": ["1970-01-01"] * 10,
+        "valid_end_DATE": ["2099-12-31"] * 10,
+        "invalid_reason": [None, None, None, "D", None, None, None, None, None, None],
+    }
+)
+#: (ancestor, descendant, min_levels_of_separation), by concept_code.
+HIERARCHY = [
+    ("S1", "S1", 0),
+    ("S2", "S2", 0),
+    ("S1", "S2", 1),
+    ("S3", "S1", 1),
+    ("S3", "S2", 2),
+    ("S4", "S2", 1),
+    ("A11", "R10", 1),
+    ("A12", "R10", 2),
+    ("A12", "A11", 1),
+    ("X20", "X21", 1),
+    ("X21", "X20", 1),
+]
+
+
+def stage_demo_with_hierarchy(raw: Path) -> Path:
+    """The demo resources (`stage_local_demo_omop`) with `HIERARCHY_CONCEPTS` and a `concept_ancestor` of
+    `HIERARCHY`, and events of them for one demo person: conditions of SNOMED S2, ICD10CM I50.1 (which "Maps to"
+    S2, not to itself) and X21, a drug exposure and a drug era of RxNorm R10."""
+    stage_local_demo_omop(raw)
+    concept = pl.read_csv(raw / "concept.csv", infer_schema=False)
+    pl.concat([concept, HIERARCHY_CONCEPTS.select(concept.columns)]).write_csv(
+        raw / "concept.csv"
+    )
+    ids = dict(
+        zip(
+            HIERARCHY_CONCEPTS["concept_code"],
+            HIERARCHY_CONCEPTS["concept_id"].cast(pl.Int64),
+        )
+    )
+    relationship = pl.read_csv(raw / "concept_relationship.csv", infer_schema=False)
+    maps_to = [(ids[c], ids["S2" if c == "I50.1" else c]) for c in ids]
+    pl.concat(
+        [
+            relationship,
+            pl.DataFrame(
+                {
+                    "concept_id_1": [str(a) for a, _ in maps_to],
+                    "concept_id_2": [str(b) for _, b in maps_to],
+                }
+            )
+            .with_columns(
+                relationship_id=pl.lit("Maps to"),
+                valid_start_date=pl.lit("1970-01-01"),
+                valid_end_date=pl.lit("2099-12-31"),
+                invalid_reason=pl.lit(None, pl.Utf8),
+            )
+            .select(relationship.columns),
+        ]
+    ).write_csv(raw / "concept_relationship.csv")
+    pl.DataFrame(
+        {
+            "ancestor_concept_id": [ids[a] for a, _, _ in HIERARCHY],
+            "descendant_concept_id": [ids[d] for _, d, _ in HIERARCHY],
+            "min_levels_of_separation": [n for _, _, n in HIERARCHY],
+            "max_levels_of_separation": [n for _, _, n in HIERARCHY],
+        }
+    ).write_csv(raw / "concept_ancestor.csv")
+    person = pl.read_csv(raw / "person.csv", infer_schema=False)["person_id"][0]
+    conditions = ["S2", "I50.1", "X21"]
+    write_export(
+        pl.DataFrame(
+            {
+                "condition_occurrence_id": [str(i + 1) for i in range(3)],
+                "person_id": [person] * 3,
+                "condition_concept_id": [str(ids[c]) for c in conditions],
+                "condition_start_date": ["2150-01-01"] * 3,
+                "condition_end_date": ["2150-01-05"] * 3,
+                "condition_type_concept_id": ["32817"] * 3,
+            }
+        ),
+        CDM["5.3"]["condition_occurrence"],
+        raw / "condition_occurrence.csv",
+    )
+    write_export(
+        pl.DataFrame(
+            {
+                "drug_exposure_id": ["1"],
+                "person_id": [person],
+                "drug_concept_id": [str(ids["R10"])],
+                "drug_exposure_start_date": ["2150-01-01"],
+                "drug_exposure_end_date": ["2150-01-03"],
+                "drug_type_concept_id": ["32817"],
+            }
+        ),
+        CDM["5.3"]["drug_exposure"],
+        raw / "drug_exposure.csv",
+    )
+    write_export(
+        pl.DataFrame(
+            {
+                "drug_era_id": ["1"],
+                "person_id": [person],
+                "drug_concept_id": [str(ids["R10"])],
+                "drug_era_start_date": ["2150-01-01"],
+                "drug_era_end_date": ["2150-01-03"],
+            }
+        ),
+        CDM["5.3"]["drug_era"],
+        raw / "drug_era.csv",
+    )
+    return raw

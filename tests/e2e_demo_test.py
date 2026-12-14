@@ -7,7 +7,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from meds import CodeMetadataSchema
-from helpers import DEMO_RESOURCES_DIR, stage_local_demo_omop
+from helpers import DEMO_RESOURCES_DIR, stage_demo_with_hierarchy
 from omop_run import run_omop
 
 from OMOP_MEDS import __version__
@@ -139,8 +139,6 @@ def test_local_e2e_demo_resources(local_demo_cohort: Path):
     assert settings["join_on_visit"] is False
     assert (settings["limit_subjects"], settings["limit_subjects_seed"]) == (0, 0)
     assert settings["athena_fallback"] is False
-    # The demo has no concept_ancestor table.
-    assert settings["code_ancestors"] is False
     assert settings["meds_transforms_version"]
     assert not any(k.startswith("pre_meds_") for k in settings)
     # Every option is recorded, so a build can be traced to its settings; only batching and paths are not
@@ -164,9 +162,10 @@ def test_local_e2e_demo_resources(local_demo_cohort: Path):
         "n_subjects_per_shard": 10_000,
         "external_splits": False,
     }
+    # The demo has no concept_ancestor: its codes get no ancestors.
+    assert settings["missing_vocabulary_tables"] == ["concept_ancestor"]
     for absent in (
         "tables_present_not_converted",
-        "missing_vocabulary_tables",
         "tables_to_ignore_added",
         "tables_to_ignore_removed",
         "custom_config",
@@ -266,34 +265,46 @@ def test_local_e2e_demo_codes_metadata_is_valid_and_described(local_demo_cohort:
     assert codes_table.schema.field("domain_id").type == pa.string()
 
 
-def test_local_e2e_demo_codes_get_their_concept_ancestor_ancestors(
+#: The parent codes of the codes of `helpers.stage_demo_with_hierarchy`'s concepts, from their "Maps to" targets
+#: (`omop_codes_metadata`) and their ancestors in the source's `concept_ancestor` (suMEDS, from the pre-MEDS
+#: vocabulary): proper ancestors only, valid ones only (not the retired S4); a prefixed code (DRUG_ERA//) keeps
+#: its concept's code and gets its ancestors. Two differ from giving each code only its own concept's ancestors:
+#: the non-standard ICD10CM code, in no hierarchy itself, also gets the ancestors of the concept it maps to (S2),
+#: and the pair that is each other's ancestor (X20, X21) is dropped as no hierarchy.
+HIERARCHY_PARENTS = {
+    "SNOMED//S2": ["SNOMED//S1", "SNOMED//S3"],
+    "ICD10CM//I50.1": ["SNOMED//S1", "SNOMED//S2", "SNOMED//S3"],
+    "SNOMED//X21": None,
+    "RxNorm//R10": ["ATC//A11", "ATC//A12"],
+    "DRUG_ERA//RxNorm//R10": ["ATC//A11", "ATC//A12", "RxNorm//R10"],
+}
+
+
+def test_local_e2e_demo_codes_get_their_ancestors_from_the_source_vocabulary(
     tmp_path: Path, local_demo_cohort: Path
 ):
-    """A synthetic `concept_ancestor` (CSV) beside the demo: chart code 223781 gets its two ancestors (and not
-    itself, level 0) as parent codes; every other code and the events are as without the table."""
-    raw = stage_local_demo_omop(tmp_path / "raw")
-    pl.DataFrame(
-        {
-            "ancestor_concept_id": [2000030016, 2000030030, 2000030056],
-            "descendant_concept_id": [2000030016] * 3,
-            "min_levels_of_separation": [0, 1, 2],
-            "max_levels_of_separation": [0, 1, 2],
-        }
-    ).write_csv(raw / "concept_ancestor.csv")
+    """The demo with a synthetic vocabulary hierarchy, converted by the spec with its suMEDS enrichment (offline,
+    without packs): each code, at its start and end, gets the parents of `HIERARCHY_PARENTS`; the demo's own codes
+    keep theirs, and dataset.json records the enrichment without a path."""
+    raw = stage_demo_with_hierarchy(tmp_path / "raw")
     out = tmp_path / "out"
-    run_omop(out, raw, "skip_stages=[sumeds_enrich]")
+    run_omop(out, raw, "overrides=['++stage_cfg.packs=false']")
 
     codes = pl.read_parquet(out / "metadata" / "codes.parquet")
-    plain = pl.read_parquet(local_demo_cohort / "metadata" / "codes.parquet")
-    chart = "mimiciv_meas_chart//223781"
-    assert codes.filter(pl.col("code") == chart)["parent_codes"].to_list() == [
-        ["mimiciv_meas_chart//223794", "mimiciv_meas_chart//223848"]
-    ]
-    assert codes.filter(pl.col("code") != chart).equals(
-        plain.filter(pl.col("code") != chart)
+    parents = dict(codes.select("code", pl.col("parent_codes").list.sort()).rows())
+    for base, expected in HIERARCHY_PARENTS.items():
+        for suffix in ("//start", "//end"):
+            assert parents[base + suffix] == expected, base + suffix
+    plain = dict(
+        pl.read_parquet(local_demo_cohort / "metadata" / "codes.parquet")
+        .select("code", pl.col("parent_codes").list.sort())
+        .rows()
     )
+    assert {c: parents[c] for c in plain} == plain
     dataset = json.loads((out / "metadata" / "dataset.json").read_text())
-    assert dataset["omop_meds"]["code_ancestors"] is True
+    assert dataset["sumeds_enrichment"]["enriched"] is True
+    assert dataset["sumeds_enrichment"]["athena"] is True
+    assert str(tmp_path) not in json.dumps(dataset)
 
 
 def test_local_e2e_demo_passes_the_postcheck(
