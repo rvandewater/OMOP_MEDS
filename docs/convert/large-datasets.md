@@ -53,9 +53,11 @@ caution.
     row budget.
 - `auto` uses `by_rows` when `pre_meds_batch_input_rows` is above 0, else `by_shards` when
     `pre_meds_batch_size_shards` is above 1, else `per_shard`. With the defaults it is `by_rows`.
-- Batching needs a **directory of Parquet shards**: row counts come from the Parquet footers. Single files are
-    read as one table. In a directory with both formats, CSV shards take precedence and are read as one table.
-    Convert large CSV tables to Parquet shards first (see [Input files](input-formats.md)).
+- Batching needs **Parquet** input: row counts come from the Parquet footers. A directory of shards is batched by
+    grouping its shards; a single Parquet file (as a Redivis download writes each table) is read in consecutive row
+    ranges of `pre_meds_batch_input_rows` rows (or of `pre_meds_batching_row_threshold` rows when no row budget is
+    set). In a directory with both formats, CSV shards take precedence and are read as one table. Convert large
+    CSV tables to Parquet first (see [Input files](input-formats.md)).
 - Shards are never split, so very large shards still form one batch: re-shard them if one does not fit in memory.
 
 ```bash

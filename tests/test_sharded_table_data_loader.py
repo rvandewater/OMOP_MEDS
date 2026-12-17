@@ -165,3 +165,59 @@ def test_shard_row_counts_are_read_once_per_loader(tmp_path: Path, monkeypatch):
 
     assert [b.select(pl.len()).collect().item() for b in batches] == [7, 7]
     assert sorted(reads) == sorted(table_dir.glob("*.parquet"))
+
+
+def _write_single_file(base_dir: Path, table_name: str, n_rows: int, row_group_size: int) -> Path:
+    fp = base_dir / f"{table_name}.parquet"
+    pl.DataFrame({"person_id": list(range(n_rows)), "value": list(range(n_rows))}).write_parquet(
+        fp, row_group_size=row_group_size
+    )
+    return fp
+
+
+def test_single_parquet_file_is_batched_in_row_ranges(tmp_path: Path):
+    # A Redivis download writes each table as one file, which file grouping cannot split (MEDS-DEV #503).
+    fp = _write_single_file(tmp_path, "measurement", 1_050, row_group_size=100)
+    loader = _build_loader(
+        chunked_tables=["measurement"], batching_row_threshold=500, batch_input_rows=400
+    )
+
+    assert loader.should_batch("measurement", fp)
+    assert loader.estimate_batches(fp) == 3
+    batches = [lf.collect() for lf in loader.iter_table_batches("measurement", fp)]
+    assert [b.height for b in batches] == [400, 400, 250]
+    # The ranges are consecutive and together are the unbatched read, row for row.
+    assert pl.concat(batches).equals(loader.load_table(fp).collect())
+
+
+def test_single_parquet_file_below_threshold_is_read_whole(tmp_path: Path):
+    fp = _write_single_file(tmp_path, "measurement", 300, row_group_size=100)
+    loader = _build_loader(
+        chunked_tables=["measurement"], batching_row_threshold=500, batch_input_rows=100
+    )
+
+    assert not loader.should_batch("measurement", fp)
+    batches = list(loader.iter_table_batches("measurement", fp))
+    assert len(batches) == 1 and batches[0].collect().height == 300
+
+
+def test_single_parquet_file_uses_threshold_without_row_budget(tmp_path: Path):
+    fp = _write_single_file(tmp_path, "measurement", 1_000, row_group_size=100)
+    loader = _build_loader(
+        chunked_tables=["measurement"], batching_row_threshold=300, batch_mode="per_shard"
+    )
+
+    assert [b.collect().height for b in loader.iter_table_batches("measurement", fp)] == [
+        300,
+        300,
+        300,
+        100,
+    ]
+
+
+def test_single_parquet_file_not_batched_for_non_chunked_table(tmp_path: Path):
+    fp = _write_single_file(tmp_path, "measurement", 1_000, row_group_size=100)
+    loader = _build_loader(chunked_tables=[], batching_row_threshold=100, batch_input_rows=100)
+
+    assert not loader.should_batch("measurement", fp)
+    assert len(list(loader.iter_table_batches("measurement", fp))) == 1

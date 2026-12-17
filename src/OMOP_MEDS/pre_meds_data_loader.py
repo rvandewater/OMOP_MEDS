@@ -55,6 +55,10 @@ def _parquet_shards(directory: Path) -> list[Path]:
     return sorted(shards)
 
 
+def _is_parquet_file(fp: Path) -> bool:
+    return fp.is_file() and fp.suffix.lower() == ".parquet"
+
+
 def load_raw_file(
     fp: Path, schema_loader: OMOPSchemaBase, selector: SelectorType = cs.all()
 ) -> pl.LazyFrame | None:
@@ -92,8 +96,9 @@ class ShardedTableDataLoader:
     """Load OMOP tables with optional shard-wise batching for selected tables.
 
     For non-selected tables this class defers to ``load_raw_file`` to preserve
-    existing behavior. For selected parquet directory tables, it can yield data
-    in bounded batches to lower peak memory.
+    existing behavior. For selected Parquet tables, it can yield data in bounded
+    batches to lower peak memory: a directory in groups of its shards, a single
+    Parquet file (as Redivis downloads write each table) in consecutive row ranges.
     """
 
     def __init__(
@@ -142,7 +147,9 @@ class ShardedTableDataLoader:
 
     def should_batch(self, table_name: str, fp: Path) -> bool:
         """Return whether batching should be used for this table/path."""
-        if table_name not in self.chunked_tables or not fp.is_dir():
+        if table_name not in self.chunked_tables or not (
+            fp.is_dir() or _is_parquet_file(fp)
+        ):
             return False
 
         estimated_rows = self.estimate_rows(fp)
@@ -162,6 +169,16 @@ class ShardedTableDataLoader:
             lf = self.load_table(fp)
             if lf is not None:
                 yield lf
+            return
+
+        if _is_parquet_file(fp):
+            # One file cannot be grouped into smaller sets of files, so it is read in row ranges. They are
+            # slices of the same scan as the unbatched read (`load_raw_file`), so each row is read and parsed
+            # as it would be in one batch, and polars pushes each slice down to the row groups that hold it.
+            lf = self.load_table(fp)
+            if lf is not None:
+                for offset, length in self._file_slices(fp):
+                    yield lf.slice(offset, length)
             return
 
         parquet_files = self._list_parquet_files(fp)
@@ -186,8 +203,37 @@ class ShardedTableDataLoader:
     def estimate_batches(self, fp: Path) -> int | None:
         """The number of batches `iter_table_batches` reads `fp` in (Parquet metadata only), or None without
         Parquet files."""
+        if _is_parquet_file(fp):
+            return len(self._file_slices(fp))
         parquet_files = self._list_parquet_files(fp)
         return len(self._build_batches(parquet_files)) if parquet_files else None
+
+    def _slice_rows(self) -> int:
+        """The rows of one range of a single-file table: the row budget, else the batching threshold."""
+        for rows in (self.batch_input_rows, self.batching_row_threshold):
+            if rows > 0:
+                return rows
+        return 0
+
+    def _file_slices(self, fp: Path) -> list[tuple[int, int | None]]:
+        """The (offset, length) row ranges a single Parquet file is read in. One range, ``(0, None)``, covers it
+        all when it fits the budget, when no budget is set, or when its footer cannot be read (reading it then
+        fails loudly, as unbatched).
+
+        Examples:
+            >>> import tempfile
+            >>> with tempfile.TemporaryDirectory() as d:
+            ...     fp = Path(d) / "measurement.parquet"
+            ...     pl.DataFrame({"person_id": range(10)}).write_parquet(fp)
+            ...     loader = ShardedTableDataLoader(None, chunked_tables=["measurement"], batch_input_rows=4)
+            ...     loader._file_slices(fp)
+            [(0, 4), (4, 4), (8, 2)]
+        """
+        (rows,) = self._shard_rows([fp])
+        step = self._slice_rows()
+        if not rows or step <= 0 or rows <= step:
+            return [(0, None)]
+        return [(offset, min(step, rows - offset)) for offset in range(0, rows, step)]
 
     def _list_parquet_files(self, fp: Path) -> list[Path]:
         if fp.is_file() and fp.suffix.lower() == ".parquet":
