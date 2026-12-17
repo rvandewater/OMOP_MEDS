@@ -53,12 +53,12 @@ caution.
     row budget.
 - `auto` uses `by_rows` when `pre_meds_batch_input_rows` is above 0, else `by_shards` when
     `pre_meds_batch_size_shards` is above 1, else `per_shard`. With the defaults it is `by_rows`.
-- Batching needs **Parquet** input: row counts come from the Parquet footers. A directory of shards is batched by
-    grouping its shards; a single Parquet file (as a Redivis download writes each table) is read in consecutive row
-    ranges of `pre_meds_batch_input_rows` rows (or of `pre_meds_batching_row_threshold` rows when no row budget is
-    set). In a directory with both formats, CSV shards take precedence and are read as one table. Convert large
-    CSV tables to Parquet first (see [Input files](input-formats.md)).
-- Shards are never split, so very large shards still form one batch: re-shard them if one does not fit in memory.
+- Batching needs **Parquet** input: row counts come from the Parquet footers. In a directory with both formats, CSV
+    shards take precedence and are read as one table. Convert large CSV tables to Parquet first (see
+    [Input files](input-formats.md)).
+- A file with more rows than `pre_meds_batch_input_rows`, a single-file table (as a Redivis download writes each
+    table) or a large shard, is read in consecutive row ranges of that many rows, each a batch. Without a row budget, a
+    single-file table uses `pre_meds_batching_row_threshold` rows per range and shards are not split.
 
 ```bash
 meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMOP_DIR \
@@ -66,6 +66,15 @@ meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMO
 ```
 
 Batching does not change the output, so the batching options are not recorded in `dataset.json`.
+
+Each row range decodes its file's Parquet footer again. A file written in many small row groups has a large footer
+(INSPECT's `measurement.parquet`: 140,000 row groups, a 375 MB footer), which costs several times its size in memory
+per range, whatever the batch size, and time on every pass over the table; pre-MEDS warns when a footer is above 64
+MB. Rewrite such a file once with larger row groups (this reads its footer once) and put it in place of the old one:
+
+```bash
+python -c "import polars as pl; pl.scan_parquet('measurement.parquet').sink_parquet('measurement_new.parquet', row_group_size=1_000_000)"
+```
 
 ## Subjects per shard
 

@@ -1,7 +1,7 @@
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Iterable, Iterator, NamedTuple
 import polars as pl
 from omop_schema.scan import scan_table
 from omop_schema.schema.base import OMOPSchemaBase
@@ -15,6 +15,38 @@ logger = logging.getLogger(__name__)
 # server, so the footers of thousands of shards read one after another add those waits up; pyarrow releases the
 # GIL while it reads, so threads overlap them.
 FOOTER_READ_THREADS = 32
+# A file read in row ranges decodes its Parquet footer again for every range. A footer this large (a file written in
+# many small row groups) costs several times its size in memory per range, whatever the batch size: warn about it.
+LARGE_FOOTER_BYTES = 64 * 2**20
+
+
+class RowRange(NamedTuple):
+    """Rows ``offset`` to ``offset + length`` of one Parquet file: a batch of a file too large for one."""
+
+    path: Path
+    offset: int
+    length: int
+
+
+def footer_bytes(path: Path) -> int | None:
+    """The size of a Parquet file's footer, from its last 8 bytes (without decoding it), or None when the file is
+    not Parquet.
+
+    Examples:
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     fp = Path(d) / "measurement.parquet"
+        ...     pl.DataFrame({"person_id": [1, 2]}).write_parquet(fp)
+        ...     0 < footer_bytes(fp) < 10_000
+        True
+    """
+    try:
+        with path.open("rb") as f:
+            f.seek(-8, 2)
+            tail = f.read(8)
+    except OSError:
+        return None
+    return int.from_bytes(tail[:4], "little") if tail[4:] == b"PAR1" else None
 
 
 def _parquet_rows(path: Path) -> int | None:
@@ -97,8 +129,9 @@ class ShardedTableDataLoader:
 
     For non-selected tables this class defers to ``load_raw_file`` to preserve
     existing behavior. For selected Parquet tables, it can yield data in bounded
-    batches to lower peak memory: a directory in groups of its shards, a single
-    Parquet file (as Redivis downloads write each table) in consecutive row ranges.
+    batches to lower peak memory: a directory in groups of its shards, and a file
+    too large for one batch (a single-file table, as Redivis downloads write each
+    table, or an oversized shard) in consecutive row ranges.
     """
 
     def __init__(
@@ -136,6 +169,8 @@ class ShardedTableDataLoader:
         # Footer row counts by shard, read once: deciding whether to batch, estimating and building the batches
         # all need them.
         self._rows: dict[Path, int | None] = {}
+        # Files whose row ranges were logged: a table is read in several passes.
+        self._reported: set[Path] = set()
 
     def _shard_rows(self, paths: list[Path]) -> list[int | None]:
         self._rows |= parquet_rows(p for p in paths if p not in self._rows)
@@ -163,22 +198,15 @@ class ShardedTableDataLoader:
     def iter_table_batches(self, table_name: str, fp: Path) -> Iterator[pl.LazyFrame]:
         """Yield one or more LazyFrame batches for a table.
 
-        If batching is not enabled (or not applicable), yields exactly one frame.
+        If batching is not enabled (or not applicable), yields exactly one frame. A file with more rows than a
+        batch (see `_build_batches`) is read in consecutive row ranges: slices of its scan, which polars pushes
+        down to the row groups that hold them. A single-file table's ranges slice the unbatched read
+        (`load_raw_file`), so each row is read and parsed as it would be in one batch.
         """
         if not self.should_batch(table_name, fp):
             lf = self.load_table(fp)
             if lf is not None:
                 yield lf
-            return
-
-        if _is_parquet_file(fp):
-            # One file cannot be grouped into smaller sets of files, so it is read in row ranges. They are
-            # slices of the same scan as the unbatched read (`load_raw_file`), so each row is read and parsed
-            # as it would be in one batch, and polars pushes each slice down to the row groups that hold it.
-            lf = self.load_table(fp)
-            if lf is not None:
-                for offset, length in self._file_slices(fp):
-                    yield lf.slice(offset, length)
             return
 
         parquet_files = self._list_parquet_files(fp)
@@ -188,8 +216,48 @@ class ShardedTableDataLoader:
                 yield lf
             return
 
-        for batch_files in self._build_batches(parquet_files):
-            yield self._scan_parquet_batch(batch_files, table_name)
+        single_file = _is_parquet_file(fp)
+        batches = self._build_batches(parquet_files, single_file=single_file)
+        self._report_ranges(table_name, batches)
+        whole_file = self.load_table(fp) if single_file else None
+        for batch in batches:
+            if isinstance(batch, RowRange):
+                scan = (
+                    whole_file
+                    if whole_file is not None
+                    else self._scan_parquet_batch([batch.path], table_name)
+                )
+                yield scan.slice(batch.offset, batch.length)
+            elif whole_file is not None:
+                yield whole_file
+            else:
+                yield self._scan_parquet_batch(batch, table_name)
+
+    def _report_ranges(
+        self, table_name: str, batches: list[list[Path] | RowRange]
+    ) -> None:
+        """Log, once per file, each file read in row ranges, and warn when its footer is large."""
+        ranges: dict[Path, list[RowRange]] = {}
+        for batch in batches:
+            if isinstance(batch, RowRange):
+                ranges.setdefault(batch.path, []).append(batch)
+        for path, parts in ranges.items():
+            if path in self._reported:
+                continue
+            self._reported.add(path)
+            rows = parts[-1].offset + parts[-1].length
+            logger.info(
+                f"{table_name}: {path.name} ({rows:,} rows) is read in {len(parts)} ranges of up to "
+                f"{parts[0].length:,} rows"
+            )
+            footer = footer_bytes(path)
+            if footer is not None and footer > LARGE_FOOTER_BYTES:
+                logger.warning(
+                    f"{table_name}: {path.name} has a {footer / 2**20:,.0f} MB Parquet footer (many small row "
+                    f"groups), which each of its {len(parts)} ranges decodes again, at several times that size in "
+                    "memory whatever the batch size. Rewrite it once with larger row groups to lower the peak "
+                    "(https://rvandewater.github.io/OMOP_MEDS/convert/large-datasets/)."
+                )
 
     def estimate_rows(self, fp: Path) -> int | None:
         """Estimate total row count using parquet metadata only."""
@@ -203,40 +271,25 @@ class ShardedTableDataLoader:
     def estimate_batches(self, fp: Path) -> int | None:
         """The number of batches `iter_table_batches` reads `fp` in (Parquet metadata only), or None without
         Parquet files."""
-        if _is_parquet_file(fp):
-            return len(self._file_slices(fp))
         parquet_files = self._list_parquet_files(fp)
-        return len(self._build_batches(parquet_files)) if parquet_files else None
+        if not parquet_files:
+            return None
+        return len(self._build_batches(parquet_files, single_file=_is_parquet_file(fp)))
 
-    def _slice_rows(self) -> int:
-        """The rows of one range of a single-file table: the row budget, else the batching threshold."""
-        for rows in (self.batch_input_rows, self.batching_row_threshold):
-            if rows > 0:
-                return rows
-        return 0
-
-    def _file_slices(self, fp: Path) -> list[tuple[int, int | None]]:
-        """The (offset, length) row ranges a single Parquet file is read in. One range, ``(0, None)``, covers it
-        all when it fits the budget, when no budget is set, or when its footer cannot be read (reading it then
-        fails loudly, as unbatched).
-
-        Examples:
-            >>> import tempfile
-            >>> with tempfile.TemporaryDirectory() as d:
-            ...     fp = Path(d) / "measurement.parquet"
-            ...     pl.DataFrame({"person_id": range(10)}).write_parquet(fp)
-            ...     loader = ShardedTableDataLoader(None, chunked_tables=["measurement"], batch_input_rows=4)
-            ...     loader._file_slices(fp)
-            [(0, 4), (4, 4), (8, 2)]
+    def _range_rows(self, single_file: bool) -> int:
+        """The most rows read from one file at a time (0: no limit): the row budget; without one, a single-file
+        table, which cannot be batched otherwise, uses the batching threshold, while shards keep the batch mode.
         """
-        (rows,) = self._shard_rows([fp])
-        step = self._slice_rows()
-        if not rows or step <= 0 or rows <= step:
-            return [(0, None)]
-        return [(offset, min(step, rows - offset)) for offset in range(0, rows, step)]
+        if self.batch_input_rows > 0:
+            return self.batch_input_rows
+        return (
+            self.batching_row_threshold
+            if single_file and self.batching_row_threshold > 0
+            else 0
+        )
 
     def _list_parquet_files(self, fp: Path) -> list[Path]:
-        if fp.is_file() and fp.suffix.lower() == ".parquet":
+        if _is_parquet_file(fp):
             return [fp]
         if fp.is_dir():
             return _parquet_shards(fp)
@@ -251,7 +304,42 @@ class ShardedTableDataLoader:
             return "per_shard"
         return self.batch_mode
 
-    def _build_batches(self, parquet_files: list[Path]) -> list[list[Path]]:
+    def _build_batches(
+        self, parquet_files: list[Path], single_file: bool = False
+    ) -> list[list[Path] | RowRange]:
+        """The batches of a table's Parquet files, in file order; `single_file` when the table is one file.
+
+        A file with more rows than `_range_rows` (a single-file table, as a Redivis download writes each table, or
+        a shard above the row budget) is read in consecutive `RowRange`s of that many rows, each a batch of its
+        own. The other files are grouped by the batch mode. A file whose footer cannot be read is never split.
+
+        Examples:
+            >>> import tempfile
+            >>> with tempfile.TemporaryDirectory() as d:
+            ...     fp = Path(d) / "measurement.parquet"
+            ...     pl.DataFrame({"person_id": range(10)}).write_parquet(fp)
+            ...     loader = ShardedTableDataLoader(None, chunked_tables=["measurement"], batch_input_rows=4)
+            ...     [batch[1:] for batch in loader._build_batches([fp], single_file=True)]
+            [(0, 4), (4, 4), (8, 2)]
+        """
+        step = self._range_rows(single_file)
+        batches: list[list[Path] | RowRange] = []
+        whole: list[Path] = []
+        for path, rows in zip(parquet_files, self._shard_rows(parquet_files)):
+            if step > 0 and rows is not None and rows > step:
+                batches.extend(self._group(whole))
+                whole = []
+                batches.extend(
+                    RowRange(path, offset, min(step, rows - offset))
+                    for offset in range(0, rows, step)
+                )
+            else:
+                whole.append(path)
+        batches.extend(self._group(whole))
+        return batches
+
+    def _group(self, parquet_files: list[Path]) -> list[list[Path]]:
+        """Group whole files into batches by the batch mode."""
         mode = self._effective_batch_mode()
 
         if mode == "per_shard":

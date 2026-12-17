@@ -28,6 +28,9 @@ comparable to one built by another: rebuild both arms of a comparison with the s
     ([#135](https://github.com/rvandewater/OMOP_MEDS/pull/135)): the cut-off is `dataset_version` when it is a date
     (`YYYY-MM-DD`), else `cdm_source`'s release date, and events are counted after that date, per table and month, not
     after its year.
+- **Large Parquet files are read in row ranges** ([#150](https://github.com/rvandewater/OMOP_MEDS/pull/150)): a
+    batched table's file with more rows than `pre_meds_batch_input_rows`, a single-file table or a shard, is now read
+    in ranges of that many rows instead of whole; its pre-MEDS output becomes a directory of parts.
 - **Kept source values under `metadata/`**: with `source_value_fallback`, a build writes the source values it kept to
     `metadata/omop_meds/source_values.parquet`, which [`reference_dataset`](../convert/index.md#rebuild-with-the-settings-of-a-build) reads.
 
