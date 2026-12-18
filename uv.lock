@@ -784,6 +784,18 @@ wheels = [
 ]
 
 [[package]]
+name = "meds-data-quality"
+version = "0.1.0"
+source = { git = "https://github.com/rvandewater/MEDS_data_quality?rev=a9923e94a58b9ee25f395c893976ed55a89f9483#a9923e94a58b9ee25f395c893976ed55a89f9483" }
+dependencies = [
+    { name = "meds" },
+    { name = "meds-transforms" },
+    { name = "polars" },
+    { name = "pyarrow" },
+    { name = "sumeds" },
+]
+
+[[package]]
 name = "meds-extract"
 version = "0.9.2"
 source = { registry = "https://pypi.org/simple" }
@@ -1119,6 +1131,7 @@ dependencies = [
     { name = "hydra-core" },
     { name = "loguru" },
     { name = "meds" },
+    { name = "meds-data-quality" },
     { name = "meds-extract", extra = ["download"] },
     { name = "omop-schema" },
     { name = "polars" },
@@ -1168,6 +1181,7 @@ requires-dist = [
     { name = "loguru" },
     { name = "mdformat-admon", marker = "extra == 'dev'" },
     { name = "meds", specifier = "~=0.4.1" },
+    { name = "meds-data-quality", git = "https://github.com/rvandewater/MEDS_data_quality?rev=a9923e94a58b9ee25f395c893976ed55a89f9483" },
     { name = "meds-extract", extras = ["download"], specifier = ">=0.9.2,<0.10" },
     { name = "meds-extract", extras = ["redivis"], marker = "extra == 'redivis'" },
     { name = "mkdocs", marker = "extra == 'docs'", specifier = ">=1.6,<2" },
