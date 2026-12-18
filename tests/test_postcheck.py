@@ -18,6 +18,7 @@ from OMOP_MEDS.postcheck import (
     VISIT_ID,
     failures,
     main,
+    plan_workers,
     postcheck,
     read_events,
 )
@@ -379,6 +380,53 @@ def test_small_counts_are_suppressed(tmp_path: Path):
     assert rep["profile"]["tables"]["measurement"]["events"] == "<11"
 
 
+def test_after_release_counts_events_after_the_export_date(tmp_path: Path):
+    """A date in dataset_version (the export date) is the cut-off before cdm_source's, often stale, release date;
+    events count from the day after it, per table and month."""
+
+    def hb(time):
+        return ev(2, time, "LOINC//718-7", "measurement", numeric_value=13.0)
+
+    events = [
+        *clean_events(),
+        hb(d(2021, 9, 1)),  # after source_release_date (2021-06-30), before the export
+        hb(d(2021, 12, 31, 23)),  # on the export date
+        *[hb(d(2022, 1, 2, h)) for h in range(12)],
+        hb(d(2022, 2, 1)),
+    ]
+    root = write_dataset(tmp_path, events)
+    fp = root / "metadata" / "dataset.json"
+
+    def after_release(dataset_version, exact=False):
+        fp.write_text(
+            json.dumps(
+                {**json.loads(fp.read_text()), "dataset_version": dataset_version}
+            )
+        )
+        rep = postcheck(root, exact=exact)
+        return next(c for c in rep["checks"] if c["id"] == "after_release")
+
+    check = after_release("2021-12-31")
+    assert (check["status"], check["release"], check["release_source"]) == (
+        "warn",
+        "2021-12-31",
+        "dataset_version",
+    )
+    assert check["other_release_dates"] == {"source_release_date": "2021-06-30"}
+    assert check["events_after_release_by_table"] == {"measurement": 13}
+    # A month with fewer than 11 events is not shown, unless exact.
+    assert check["events_after_release_by_month"] == {"2022-01": 12}
+    exact = after_release("2021-12-31", exact=True)
+    assert exact["events_after_release_by_month"] == {"2022-01": 12, "2022-02": 1}
+    # A dataset_version that is not a date: cdm_source's release date, compared by date, not year.
+    check = after_release("1.0", exact=True)
+    assert (check["release"], check["release_source"]) == (
+        "2021-06-30",
+        "source_release_date",
+    )
+    assert check["events_after_release_by_table"] == {"measurement": 15}
+
+
 def test_partials_merge_to_the_report_of_one_run(tmp_path: Path, capsys):
     root = write_dataset(tmp_path / "meds", clean_events())
     parts = []
@@ -415,6 +463,64 @@ def test_partials_merge_to_the_report_of_one_run(tmp_path: Path, capsys):
     # A partial holds no subject IDs: counts and a checksum per split.
     partial = json.loads(parts[0].read_text())
     assert set(partial) == {"format", "shards", "counts", "mins", "maxs"}
+
+
+def test_parallel_and_serial_runs_give_the_same_report(tmp_path: Path, local_demo_run):
+    """Workers (`--workers 2`, the largest shards first) report what one process (`--workers 1`) does."""
+    reports = {}
+    for workers in (1, 2):
+        out = tmp_path / f"workers_{workers}.json"
+        main(
+            [
+                "--meds-dir",
+                str(local_demo_run.out),
+                "--exact",
+                "--workers",
+                str(workers),
+                "--json",
+                str(out),
+            ]
+        )
+        reports[workers] = json.loads(out.read_text())
+    assert reports[1]["shards"] > 1
+    assert reports[2] == reports[1]
+
+
+def test_the_worker_count_fits_the_cpus_and_the_memory_budget():
+    GiB, MiB = 2**30, 2**20
+    shards = [70 * MiB] * 1000
+    # CPU-bound: 8 CPUs, 200 GiB (130 GiB budget) and ~1.2 GiB per worker for a 70 MiB shard.
+    assert plan_workers(8, 200 * GiB, shards) == 8
+    # Memory-bound: a 4 GiB job has a 2.6 GiB budget, 2 workers; less what the parent holds, 1.
+    assert plan_workers(8, 4 * GiB, shards) == 2
+    assert plan_workers(8, 4 * GiB, shards, parent_bytes=1 * GiB) == 1
+    # A measured peak lowers it, never below 1; `max_workers` (--workers, the current count) caps it.
+    assert plan_workers(8, 200 * GiB, shards, max_workers=8, peak_bytes=40 * GiB) == 3
+    assert plan_workers(8, 200 * GiB, shards, peak_bytes=400 * GiB) == 1
+    assert plan_workers(8, 200 * GiB, shards, max_workers=4) == 4
+    # No more workers than shards.
+    assert plan_workers(8, 200 * GiB, shards[:3]) == 3
+
+
+def test_codes_metadata_without_description_is_reported_and_without_code_fails_first(
+    tmp_path: Path, monkeypatch
+):
+    root = write_dataset(tmp_path, clean_events())
+    codes = root / "metadata" / "codes.parquet"
+    pl.read_parquet(codes).select("code").write_parquet(codes)
+    check = next(c for c in postcheck(root)["checks"] if c["id"] == "codes_metadata")
+    assert check["status"] == "warn"
+    assert check["without_description"] == "missing in metadata"
+    assert check["missing"] == 0
+    # Without `code`, the report could not be made: it fails before checking a shard.
+    pl.DataFrame({"name": ["x"]}).write_parquet(codes)
+
+    def no_shard(*args, **kwargs):
+        raise AssertionError("a shard was checked")
+
+    monkeypatch.setattr(postcheck_module, "check_shard", no_shard)
+    with pytest.raises(ValueError, match="has no column code"):
+        main(["--meds-dir", str(root)])
 
 
 def test_strict_exits_nonzero_on_a_failure(tmp_path: Path):

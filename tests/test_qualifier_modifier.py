@@ -4,7 +4,13 @@ from pathlib import Path
 
 import polars as pl
 import pytest
-from helpers import CDM, stage_demo_as, write_export
+from helpers import (
+    CDM,
+    assert_same_pre_meds,
+    run_pre_meds_stage,
+    stage_demo_as,
+    write_export,
+)
 from omop_run import run_omop
 
 from OMOP_MEDS.omop_versions import SUPPORTED_OMOP_VERSIONS
@@ -97,7 +103,12 @@ def _stage(version: str, raw: Path) -> None:
     )
 
 
-@pytest.fixture(scope="module", params=SUPPORTED_OMOP_VERSIONS)
+#: The versions run through the whole ETL: 5.3, which has no procedure end, and 5.4. CDM 5.5 has the same
+#: columns as 5.4 here: it gives 5.4's pre-MEDS tables, so its events (`test_5_5_gives_the_pre_meds_tables_of_5_4`).
+FULL_RUN_VERSIONS = ["5.3", "5.4"]
+
+
+@pytest.fixture(scope="module", params=FULL_RUN_VERSIONS)
 def events(request, tmp_path_factory) -> tuple[str, pl.DataFrame]:
     version = request.param
     tmp = tmp_path_factory.mktemp(f"qualifier_modifier_{version}")
@@ -138,3 +149,19 @@ def test_procedure_modifier_on_start_and_end(events):
     assert events.schema["modifier"] == pl.String
     others = events.filter(pl.col("table_name") != "procedure_occurrence")
     assert others["modifier"].null_count() == others.height
+
+
+def test_5_5_gives_the_pre_meds_tables_of_5_4(tmp_path: Path):
+    assert set(SUPPORTED_OMOP_VERSIONS) == {*FULL_RUN_VERSIONS, "5.5"}
+    pre_meds = {}
+    for version in ("5.4", "5.5"):
+        _stage(version, tmp_path / f"raw_{version}")
+        pre_meds[version] = run_pre_meds_stage(
+            tmp_path / f"raw_{version}",
+            tmp_path / f"pre_meds_{version}",
+            omop_version=version,
+        )
+    procedures = pl.read_parquet(pre_meds["5.5"] / "procedure_occurrence.parquet")
+    assert procedures.height == len(PROCEDURES)
+    assert procedures["procedure_end_datetime"].null_count() == 0
+    assert_same_pre_meds(pre_meds["5.5"], pre_meds["5.4"])

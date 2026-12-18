@@ -1,4 +1,5 @@
 import logging
+import shutil
 import os
 from collections.abc import Mapping
 from pathlib import Path
@@ -64,14 +65,18 @@ def finish_codes_metadata(
 
     logger.info(f"Writing code metadata from {codes_source} to {codes_dest}")
     data = pl.scan_parquet(MEDS_cohort_dir / "data/**/*.parquet")
+    # Counted per (code, table) with the streaming engine, then per code: the in-memory engine would load the
+    # code of every event (billions in a large dataset) before grouping; the pairs are few (codes x tables).
     collected = (
         data.select("code", event_table(data.collect_schema()))
+        .group_by("code", "table_name")
+        .agg(pl.len().alias("occurrence_count"))
+        .collect(engine="streaming")
         .group_by("code")
         .agg(
-            pl.len().alias("occurrence_count"),
+            pl.col("occurrence_count").sum(),
             pl.col("table_name").drop_nulls().unique().sort().alias("tables"),
         )
-        .collect()
         .with_columns(
             pl.when(pl.col("tables").list.len() > 0).then(pl.col("tables")),
             pl.col("code").str.replace(r"(//start|//end)$", "").alias("base_code"),
@@ -141,14 +146,16 @@ def event_table(schema: pl.Schema | Mapping[str, Any]) -> pl.Expr:
     return pl.lit(None, pl.String).alias("table_name")
 
 
-def fill_visit_specialty(cohort_dir: Path) -> int:
-    """Give every event of a visit the visit's provider specialty in `visit_specialty`; returns how many events
-    got one.
+def fill_visit_columns(cohort_dir: Path, columns: list[str]) -> dict[str, int]:
+    """Give every event of a visit the visit's values of `columns` (e.g. `visit_specialty`); returns, per column,
+    how many events got one.
 
-    The specialty is taken from the visit's start event, the one `visit_occurrence` event that carries it. A visit
-    belongs to one subject, so each data shard holds all of its visits' events and is filled on its own, in place
-    (written to a temporary file, then swapped in), keeping its row order. Events that already have a specialty
-    (visit_detail start events, with their segment's) and events without a `visit_occurrence_id` are unchanged.
+    Each value is taken from the visit's start event, the `visit_occurrence` event that carries it. A visit belongs
+    to one subject, so each data shard holds all of its visits' events and is filled on its own, in one join and
+    one rewrite in place (written to a temporary file, then swapped in), keeping its row order. Events that already
+    have a value (e.g. visit_detail start events, with their segment's specialty) and events without a
+    `visit_occurrence_id` are unchanged. Columns in no shard are skipped with a warning. `omop_codes_metadata`
+    does this and `drop_empty_columns` in one parallel pass (`OMOP_MEDS.data_shards.finish_data_shards`).
 
     Examples:
         >>> import tempfile
@@ -162,42 +169,22 @@ def fill_visit_specialty(cohort_dir: Path) -> int:
         ...         "code": ["Visit//IP//start", "LOINC//1", "VISIT_DETAIL//Visit//IP//start", "LOINC//2", "X"],
         ...         "visit_occurrence_id": [7, 7, 7, 8, None],
         ...         "visit_specialty": ["Medicare Specialty//11", None, "NUCC//X", None, None],
+        ...         "dept_specialty": ["Cardiology", None, None, None, None],
         ...         "source_block": ["visit_occurrence/visit", "measurement/measurement", "visit_detail/visit_detail",
         ...                          "measurement/measurement", "person/gender"],
         ...     }).write_parquet(fp)
-        ...     n = fill_visit_specialty(Path(d))
+        ...     n = fill_visit_columns(Path(d), ["visit_specialty", "dept_specialty", "absent"])
         ...     out = pl.read_parquet(fp)
-        >>> n, out["visit_specialty"].to_list()
-        (1, ['Medicare Specialty//11', 'Medicare Specialty//11', 'NUCC//X', None, None])
+        >>> n
+        {'visit_specialty': 1, 'dept_specialty': 2}
+        >>> out["visit_specialty"].to_list()
+        ['Medicare Specialty//11', 'Medicare Specialty//11', 'NUCC//X', None, None]
+        >>> out["dept_specialty"].to_list()
+        ['Cardiology', 'Cardiology', 'Cardiology', None, None]
     """
-    filled = 0
-    for fp in sorted((cohort_dir / "data").rglob("*.parquet")):
-        df = pl.scan_parquet(fp)
-        schema = df.collect_schema()
-        if not {"visit_specialty", "visit_occurrence_id"} <= set(schema.names()):
-            continue
-        visits = (
-            df.filter(
-                (event_table(schema) == "visit_occurrence")
-                & pl.col("visit_specialty").is_not_null()
-            )
-            .group_by("visit_occurrence_id")
-            .agg(pl.col("visit_specialty").min().alias("_visit_specialty"))
-        )
-        out = df.join(
-            visits, on="visit_occurrence_id", how="left", maintain_order="left"
-        ).with_columns(
-            pl.coalesce("visit_specialty", "_visit_specialty").alias("visit_specialty"),
-            (
-                pl.col("visit_specialty").is_null()
-                & pl.col("_visit_specialty").is_not_null()
-            ).alias("_filled"),
-        )
-        filled += out.select(pl.col("_filled").sum()).collect().item()
-        tmp_fp = fp.with_name(f".{fp.name}.tmp")
-        out.drop("_visit_specialty", "_filled").sink_parquet(tmp_fp)
-        os.replace(tmp_fp, fp)
-    return filled
+    from .data_shards import finish_data_shards
+
+    return finish_data_shards(cohort_dir, columns, [], max_workers=1)[0]
 
 
 def drop_empty_columns(cohort_dir: Path, columns: list[str]) -> list[str]:
@@ -207,7 +194,7 @@ def drop_empty_columns(cohort_dir: Path, columns: list[str]) -> list[str]:
     spec names them on every run, so MEDS-Extract writes them, all null, when their option is off. A column that
     has a value somewhere (e.g. a site's spec fills it another way) is kept, with a warning. Each shard is
     rewritten without them in place (to a temporary file, then swapped in), keeping its row order; only the
-    columns' null flags are read to decide.
+    columns' null counts in the Parquet footers are read to decide (a column only where they are missing).
 
     Examples:
         >>> import tempfile
@@ -222,42 +209,132 @@ def drop_empty_columns(cohort_dir: Path, columns: list[str]) -> list[str]:
         >>> left_out, columns
         (['provider_specialty'], ['subject_id', 'code', 'record_type'])
     """
-    shards = sorted((cohort_dir / "data").rglob("*.parquet"))
-    present = [
-        c for c in columns if any(c in pl.read_parquet_schema(fp) for fp in shards)
-    ]
-    if not present:
-        return []
-    filled = (
-        pl.concat(
-            [
-                pl.scan_parquet(fp).select(
-                    pl.col(c).is_not_null().any()
-                    if c in pl.read_parquet_schema(fp)
-                    else pl.lit(False).alias(c)
-                    for c in present
-                )
-                for fp in shards
-            ]
-        )
-        .select(pl.all().any())
-        .collect()
-        .row(0, named=True)
+    from .data_shards import finish_data_shards
+
+    return finish_data_shards(cohort_dir, [], columns, max_workers=1)[1]
+
+
+#: The folder, next to `data/`, that `note_text_output` writes the note text to, one file per data shard.
+NOTES_DIR = "notes"
+NOTE_TEXT_COLUMNS = ["subject_id", "time", "link_id", "code", "note_title", "note_text"]
+
+
+def write_note_texts(cohort_dir: Path, pre_MEDS_dir: Path) -> dict[str, int]:
+    """Write the text of every note event of `data/<split>/<shard>.parquet` to `notes/<split>/<shard>.parquet`
+    (`NOTE_TEXT_COLUMNS`), so a subject's notes are in the split and shard of their events; returns the number of
+    rows written (`note_texts_written`) and of those without text (`notes_without_text`).
+
+    A note event is an event of the `note` table (`event_table`); its `time` is the event's leakage-safe time and
+    `link_id` its `note_id`, by which `note_title` and `note_text` are joined from the pre-MEDS note table. The
+    pre-MEDS table is read once, streaming, and split by the shard of its subject into a staging folder; each
+    shard then joins only its own notes. Each data shard gets a file, empty without note events. A `notes/` of an
+    earlier run is replaced. No text is logged.
+
+    Examples:
+        >>> import tempfile
+        >>> from datetime import datetime
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     for split, subject in (("train", 1), ("held_out", 2)):
+        ...         fp = Path(d, "data", split, "0.parquet")
+        ...         fp.parent.mkdir(parents=True)
+        ...         pl.DataFrame({
+        ...             "subject_id": [subject, subject], "time": [datetime(2020, 1, 1), datetime(2020, 1, 2)],
+        ...             "code": ["NOTE//X", "LOINC//1"], "link_id": [10 * subject, None],
+        ...             "source_block": ["note/note", "measurement/measurement"],
+        ...         }).write_parquet(fp)
+        ...     pre = Path(d, "omop_pre_meds")
+        ...     pre.mkdir()
+        ...     pl.DataFrame({"note_id": [10, 20], "person_id": [1, 2], "note_title": ["T1", "T2"],
+        ...                   "note_text": ["text one", None]}).write_parquet(pre / "note.parquet")
+        ...     counts = write_note_texts(Path(d), pre)
+        ...     train = pl.read_parquet(Path(d, "notes", "train", "0.parquet"))
+        ...     held_out = pl.read_parquet(Path(d, "notes", "held_out", "0.parquet"))
+        ...     staging_left = Path(d, "notes", ".staging").exists()
+        >>> counts, staging_left
+        ({'note_texts_written': 2, 'notes_without_text': 1}, False)
+        >>> train.columns
+        ['subject_id', 'time', 'link_id', 'code', 'note_title', 'note_text']
+        >>> train.select("subject_id", "link_id", "note_title").rows(), held_out["subject_id"].to_list()
+        ([(1, 10, 'T1')], [2])
+    """
+    note_fp = pre_MEDS_dir / "note.parquet"
+    note_fps = (
+        [note_fp]
+        if note_fp.is_file()
+        else sorted((pre_MEDS_dir / "note").glob("*.parquet"))
     )
-    kept = [c for c in present if filled[c]]
-    if kept:
-        logger.warning(
-            f"Keeping {kept} although their option is off: some events have a value in them (a site spec?)."
+    if not note_fps:
+        raise FileNotFoundError(
+            f"note_text_output: no pre-MEDS note table in {pre_MEDS_dir} to read the note text from (was it "
+            "removed by cleanup_intermediates? rerun the whole ETL)."
         )
-    drop = [c for c in present if not filled[c]]
-    if drop:
-        for fp in shards:
-            here = [c for c in drop if c in pl.read_parquet_schema(fp)]
-            if here:
-                tmp_fp = fp.with_name(f".{fp.name}.tmp")
-                pl.scan_parquet(fp).drop(here).sink_parquet(tmp_fp)
-                os.replace(tmp_fp, fp)
-    return drop
+    notes = pl.scan_parquet(note_fps)
+    if "note_text" not in notes.collect_schema():
+        raise ValueError(
+            f"note_text_output: the pre-MEDS note table in {pre_MEDS_dir} has no note_text column (a site "
+            "pre-MEDS config without note_text in the note block's output_data_cols)."
+        )
+    shards = sorted((cohort_dir / "data").rglob("*.parquet"))
+    out_dir = cohort_dir / NOTES_DIR
+    shutil.rmtree(out_dir, ignore_errors=True)
+    staging = out_dir / ".staging"
+
+    def note_events(fp: Path) -> pl.LazyFrame:
+        df = pl.scan_parquet(fp)
+        return df.filter(event_table(df.collect_schema()) == "note").select(
+            "subject_id", "time", "link_id", "code"
+        )
+
+    # The shard of each subject with notes: small next to the notes, so the text is read only once.
+    subject_shards = pl.concat(
+        [
+            note_events(fp)
+            .select(pl.col("subject_id").cast(pl.Int64))
+            .unique()
+            .with_columns(shard=pl.lit(i, pl.Int64))
+            for i, fp in enumerate(shards)
+        ]
+    ).collect()
+    text_schema = {"note_id": pl.Int64, "note_title": pl.String, "note_text": pl.String}
+    notes.select(
+        pl.col("person_id").cast(pl.Int64).alias("subject_id"),
+        *(pl.col(c).cast(t) for c, t in text_schema.items()),
+    ).join(subject_shards.lazy(), on="subject_id").drop("subject_id").sink_parquet(
+        pl.PartitionBy(staging, key="shard", include_key=False), mkdir=True
+    )
+    counts = {"note_texts_written": 0, "notes_without_text": 0}
+    for i, fp in enumerate(shards):
+        part = staging / f"shard={i}"
+        texts = (
+            pl.scan_parquet(part / "*.parquet")
+            if part.is_dir()
+            else pl.LazyFrame(schema=text_schema)
+        )
+        events = note_events(fp)
+        link_type = events.collect_schema()["link_id"]
+        out = events.join(
+            texts.unique("note_id").with_columns(pl.col("note_id").cast(link_type)),
+            left_on="link_id",
+            right_on="note_id",
+            how="left",
+            maintain_order="left",
+        ).select(NOTE_TEXT_COLUMNS)
+        out_fp = out_dir / fp.relative_to(cohort_dir / "data")
+        out_fp.parent.mkdir(parents=True, exist_ok=True)
+        out.sink_parquet(out_fp)
+        n, without = (
+            pl.scan_parquet(out_fp)
+            .select(
+                pl.len(),
+                (pl.col("note_text").is_null() | (pl.col("note_text") == "")).sum(),
+            )
+            .collect()
+            .row(0)
+        )
+        counts["note_texts_written"] += n
+        counts["notes_without_text"] += without
+    shutil.rmtree(staging, ignore_errors=True)
+    return counts
 
 
 def code_concept_links(pre_MEDS_dir: Path, event_cfg) -> pl.DataFrame:

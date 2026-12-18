@@ -30,7 +30,7 @@ beyond what the OMOP_MEDS version implies:
     and the site config's path (`pre_meds_*`): `omop_version` (resolved), `prefer_source`,
     `midnight_is_unknown_time`, `visit_specialty`, `provider_specialty`, `record_type`, `billing_leak_guard`,
     `source_value_fallback`, `source_value_min_count`, `source_value_vocabularies`, `join_on_visit`,
-    `limit_subjects`, `payer_plan_period`, `note_nlp` and `episode`, with `tables_to_ignore` as its difference from
+    `limit_subjects`, `limit_subjects_seed`, `payer_plan_period`, `note_nlp` and `episode`, with `tables_to_ignore` as its difference from
     the default (`tables_to_ignore_added`, `tables_to_ignore_removed`);
 - the input's tables by name: `tables_converted` (those with a pre-MEDS config that the spec reads),
     `tables_present_not_converted` (those the spec does not read), `missing_vocabulary_tables`
@@ -48,8 +48,21 @@ beyond what the OMOP_MEDS version implies:
     500 characters, as the table can hold anything; concept IDs are left out;
 - `known_at_visit_end`: with `billing_leak_guard` on, the rules it applied (see
     [Billing and discharge times](record-type.md#billing-and-discharge-times-billing_leak_guard));
+- `datetime_cols`: per table, the [`start_datetime_cols` and `end_datetime_cols`](../reference/options.md#start-and-end-datetime-columns)
+    a site pre-MEDS config set (only the tables and keys that are set);
+- `placeholder_values`, `placeholder_ids` and `placeholder_cols` (per table): the
+    [placeholders](../reference/options.md#placeholder-values-and-ids) a site pre-MEDS config set (only if set);
 - `midnight_decisions`: with `midnight_is_unknown_time: auto`, the decision for each `<x>_datetime` column and type
-    concept (see [Date-only and midnight times](times.md#midnight-times-midnight_is_unknown_time));
+    concept (see [Date-only and midnight times](times.md#midnight-times-midnight_is_unknown_time)); the decision
+    with `type_concept_id` null is the column's, for every type concept without one of its own;
+- `source_values_file`: with `source_value_fallback` (and `source_value_min_count` above 1), the file under
+    `metadata/` that lists the source values the build kept, per table (`omop_meds/source_values.parquet`, columns
+    `table` and `source_value`, no counts). They are the texts of the build's `OMOP_<table>_SOURCE//<text>` codes,
+    each with at least `source_value_min_count` rows over the whole table, so protect the file like `codes.parquet`;
+    with `limit_subjects` it may list values the sampled persons do not have;
+- `reference`: with [`reference_dataset`](index.md#rebuild-with-the-settings-of-a-build), the build it took its
+    settings from: the sha256 of its `dataset.json`, its `dataset_name`, `dataset_version` and
+    `omop_meds_version`;
 - `splits`: the split fractions, `seed`, `n_subjects_per_shard` and `external_splits` (whether external splits were
     given);
 - `tables_passed_through`: the tables the spec reads that have no pre-MEDS config, written as read (such as
@@ -63,7 +76,8 @@ beyond what the OMOP_MEDS version implies:
     checkout or VCS, whose edits cannot be verified;
 - `omop_meds_version`, `meds_extract_version` and `meds_transforms_version`, and the
     [`omop_codes_metadata` options](../reference/options.md#omop_codes_metadata): `athena_fallback` (whether
-    `athena_csv_dir` was set) and `visit_specialty_on_all_events`.
+    `athena_csv_dir` was set), `visit_specialty_on_all_events` and `visit_columns_on_all_events` (the columns every
+    event of a visit got from its start event).
 
 Paths and row counts are not recorded, nor are empty values other than options (e.g. no `tables_to_ignore_added`
 when the default list is used, no `cdm_metadata` without a `metadata` table). suMEDS adds a `sumeds_enrichment` block (see
@@ -105,6 +119,7 @@ when the default list is used, no `cdm_metadata` without a `metadata` table). su
         "source_value_vocabularies": {},
         "join_on_visit": false,
         "limit_subjects": 0,
+        "limit_subjects_seed": 0,
         "payer_plan_period": false,
         "note_nlp": false,
         "episode": false,
@@ -150,6 +165,7 @@ when the default list is used, no `cdm_metadata` without a `metadata` table). su
         "meds_transforms_version": "0.7.3",
         "athena_fallback": false,
         "visit_specialty_on_all_events": false,
+        "visit_columns_on_all_events": [],
         "columns_left_out": [
           "episode_object",
           "provider_specialty",
@@ -165,6 +181,10 @@ A build is reproducible from the same input, the versions in `dataset.json` and 
 versions when you install (`pip install OMOP_MEDS==<omop_meds_version>`, which pins compatible MEDS-Extract and
 suMEDS ranges), and pass the same options. `custom_config: true` tells you the build used a modified spec or
 pre-MEDS config; keep that config with the dataset, as `config_sha256` identifies it but cannot restore it.
+
+The settings a build derives from its data, its `midnight_is_unknown_time: auto` decisions and the source values it
+kept, depend on the whole input: to convert a subset or more data with them, build
+[with the reference's settings](index.md#rebuild-with-the-settings-of-a-build) (`reference_dataset`).
 
 !!! warning "What is not detected"
 

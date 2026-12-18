@@ -13,7 +13,9 @@ events, coded by the visit concept (standard `visit_concept_id`, else `visit_sou
 A start with an unknown time is placed at the start of its date, so the admission stays before that day's events
 (see [Date-only and midnight times](times.md#unknown-times)). An end before the start is an unknown end time, at the
 end of its date, or at the start when its date is before the start's (see
-[Ends before their starts](times.md#ends-before-their-starts)); the same holds for `visit_detail`.
+[Ends before their starts](times.md#ends-before-their-starts)); the same holds for `visit_detail`. A site whose real
+visit times are in other columns (check-in, check-out) can have them used instead, before these rules apply (see
+[Start and end datetime columns](../reference/options.md#start-and-end-datetime-columns)).
 
 Every event of a table with a `visit_occurrence_id` (conditions, drugs, procedures, devices, measurements,
 observations, notes, visit details) carries it in the MEDS `visit_occurrence_id` column, so events can be grouped by
@@ -106,6 +108,13 @@ A visit without a provider, or whose provider has no specialty, has neither: the
 duplicated provider row cannot multiply visits (the lookup keeps one row per provider), and a missing `provider`
 table gives a warning and no specialty. Turn it off with `"overrides=['++stage_cfg.visit_specialty=false']"`.
 
+A specialty text such as `UNKNOWN` or `''`, or a dummy provider (often ID 0) that visits without a provider point
+to, would still become a specialty, and so a category that selecting events by specialty matches. A site pre-MEDS
+config can declare these as [`placeholder_values` and `placeholder_ids`](../reference/options.md#placeholder-values-and-ids)
+(none by default): a visit whose provider's specialty is a placeholder, or whose provider is a placeholder ID, then
+has no specialty event or column, as a visit without one. The same settings null placeholder care site names and
+leave out a dummy care site.
+
 The events of conditions, drugs, procedures, measurements, observations, devices and notes name their own provider
 too, often another one than the visit's. With `provider_specialty` (off by default), they carry its specialty, coded
 the same way, in a `provider_specialty` [extension column](../getting-started/output.md); there is no event of it. The
@@ -120,6 +129,15 @@ To give **every event of a visit** its specialty, not only the start event, add
 fills `visit_specialty` from its visits' start events (a segment's start event keeps its own); events without a
 `visit_occurrence_id` stay null. The setting is recorded in `metadata/dataset.json`
 (`omop_meds.visit_specialty_on_all_events`).
+
+Other columns of the visit start event can be spread the same way with `visit_columns_on_all_events`, a list of
+event columns (empty by default), e.g. a site's department of the visit, to select events by it:
+`"overrides=['++stage_cfg.visit_columns_on_all_events=[visit_specialty,dept_specialty]']"`. Each column is filled
+in the same pass from the visit's `visit_occurrence` start event, and events that have their own value keep it. Your
+spec must put the column on the visit start event (the `visit` event of the `visit_occurrence` block; see
+[extension columns from other tables](../tutorials/custom-config.md#extension-columns-from-other-tables-spec-joins)).
+A listed column that no event has is skipped with a warning. `visit_specialty_on_all_events: true` adds
+`visit_specialty` to the list, and the columns filled are recorded as `omop_meds.visit_columns_on_all_events`.
 
 !!! warning "Which provider a visit names"
 

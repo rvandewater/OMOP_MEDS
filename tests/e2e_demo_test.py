@@ -7,7 +7,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from meds import CodeMetadataSchema
-from helpers import DEMO_RESOURCES_DIR, stage_local_demo_omop
+from helpers import DEMO_RESOURCES_DIR
 from omop_run import run_omop
 
 from OMOP_MEDS import __version__
@@ -110,17 +110,12 @@ def assert_demo_cohort(
 
 
 @pytest.fixture(scope="module")
-def local_demo_cohort(tmp_path_factory) -> Path:
-    """Run the ETL once over the checked-in demo resources and return the MEDS cohort directory.
+def local_demo_cohort(local_demo_run) -> Path:
+    """The MEDS cohort of the ETL over the checked-in demo resources (`conftest.local_demo_run`, shared).
 
     The plain ETL output: tests/test_run_with_enrichment.py runs the suMEDS stage, offline.
     """
-    raw_input_dir = stage_local_demo_omop(
-        tmp_path_factory.mktemp("local_demo_input") / "raw_input"
-    )
-    cohort = tmp_path_factory.mktemp("local_demo_output") / "MEDS_cohort"
-    run_omop(cohort, raw_input_dir, "skip_stages=[sumeds_enrich]")
-    return cohort
+    return local_demo_run.out
 
 
 @pytest.fixture(scope="module")
@@ -142,17 +137,19 @@ def test_local_e2e_demo_resources(local_demo_cohort: Path):
     assert settings["omop_version"] == "5.3"
     assert settings["prefer_source"] is False
     assert settings["join_on_visit"] is False
+    assert (settings["limit_subjects"], settings["limit_subjects_seed"]) == (0, 0)
     assert settings["athena_fallback"] is False
     assert settings["meds_transforms_version"]
     assert not any(k.startswith("pre_meds_") for k in settings)
     # Every option is recorded, so a build can be traced to its settings; only batching and paths are not
-    # (`pre_meds_*`, `athena_csv_dir`, recorded as `athena_fallback`), and `tables_to_ignore` only as its
+    # (`pre_meds_*`, `athena_csv_dir`, recorded as `athena_fallback`, `reference_dataset`, as `reference` only with
+    # one), and `tables_to_ignore` only as its
     # difference from the default. A new option that is not recorded fails here.
     options = {
         k
         for k in PRE_MEDS_DEFAULTS.keys() | CODES_METADATA_DEFAULTS.keys()
         if not k.startswith("pre_meds_")
-        and k not in ("tables_to_ignore", "athena_csv_dir")
+        and k not in ("tables_to_ignore", "athena_csv_dir", "reference_dataset")
     }
     assert not options - settings.keys(), (
         f"options not in dataset.json: {options - settings.keys()}"

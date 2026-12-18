@@ -92,6 +92,12 @@ release and library versions of the build. See [Provenance and versioning](../co
 python -c "import json, sys; print(json.dumps(json.load(open(sys.argv[1])), indent=2))" demo_meds/metadata/dataset.json
 ```
 
+## `notes/`: the note text (opt-in)
+
+Only with [`note_text_output`](../convert/notes.md#note-text-note_text_output): `notes/<split>/<shard>.parquet`
+holds the text of the note events of `data/<split>/<shard>.parquet`. It is identifying text: protect it like the
+OMOP export.
+
 ## `metadata/subject_splits.parquet`
 
 `subject_id` and `split` (`train`, `tuning` or `held_out`; 80/10/10 by default). See

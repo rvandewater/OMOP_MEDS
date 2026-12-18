@@ -181,7 +181,9 @@ rows, so its joined columns are empty. `dataset.json` lists these tables in `tab
 - A key that repeats in the joined table, such as a care site listed twice, logs
     `The join key ['care_site_id'] of care_site is not unique (...)`. Rows that repeat exactly change nothing (identical
     events are extracted once), but rows with different values give one event per value.
-- The new columns are extension columns of the MEDS data, on the events that name them.
+- The new columns are extension columns of the MEDS data, on the events that name them. To have a visit start
+    event's column on every event of the visit, list it in
+    [`visit_columns_on_all_events`](../convert/visits.md#provider-specialty).
 
 A CSV table outside the CDM, and a CSV table's extension columns, arrive as text: cast them in the spec, with
 `::"<format>"` for dates and `::int` or `::float` (`::int64`, `::float64` for 64 bits) for numbers. Parquet columns
@@ -254,9 +256,10 @@ your site, write a **site pre-MEDS config** and point the `pre_meds_config` opti
 
 - **A table block replaces that table's whole block.** Copy the packaged block and edit it; a key you leave out is
     gone, not inherited. Every table the file does not name keeps its packaged block.
-- **A shared setting replaces that setting of `common.yaml`**: `known_at_visit_end`. The other
-    shared settings (`subject_id`, `admission_id`, `raw_data_extensions`) cannot be changed. Columns are kept per
-    table, so a top-level `output_data_cols` fails the run; the former `metadata_cols_to_drop` and `nlp_features` are ignored
+- **A shared setting replaces that setting of `common.yaml`**: `known_at_visit_end`, or sets `placeholder_values`
+    or `placeholder_ids` ([below](#worked-example-placeholders-are-no-value)). The other shared settings
+    (`subject_id`, `admission_id`, `raw_data_extensions`) cannot be changed. Columns are kept per table, so a
+    top-level `output_data_cols` fails the run; the former `metadata_cols_to_drop` and `nlp_features` are ignored
     with a warning.
 - **Anything else fails the run**, naming the file and the key: a table the packaged config lacks (such as
     `episode`, or a misspelled `measurements`), a block key not in [the table block keys](../reference/options.md#pre-meds-table-configs),
@@ -317,10 +320,101 @@ For one run, pass `"overrides=['++stage_cfg.pre_meds_config=/path/to/my_site/sit
 (the packaged ones with your file layered over them); the file's path is not recorded. Keep the file in version
 control with your spec.
 
+### Worked example: visit times from check-in and check-out columns
+
+If your `visit_start_datetime` and `visit_end_datetime` are mostly midnights but your export has the real times in
+extension columns, list them on the `visit_occurrence` block (the packaged block, plus two keys), in order of
+preference:
+
+```yaml title="site_pre_meds.yaml"
+visit_occurrence:
+  # reference_cols, output_data_cols, ... as packaged
+  start_datetime_cols: [xtn_check_in_datetime, xtn_inpatient_admission_datetime]
+  end_datetime_cols: [xtn_check_out_datetime, xtn_discharge_datetime]
+```
+
+Each visit starts at its first non-empty listed start, else its CDM start, and likewise for its end (see
+[the keys](../reference/options.md#start-and-end-datetime-columns)). Do this here rather than with a
+`time: $xtn_check_in_datetime ?? $visit_start_datetime ?? ...` chain in the spec: the spec reads the visits after
+`omop_pre_meds` corrected [ends before their starts](../convert/times.md#ends-before-their-starts) and moved billing
+rows to their visit's end, both from the CDM times. A check-out before its check-in would then still end the visit
+before it starts, and billing rows would move to the CDM end rather than the discharge.
+
+### Worked example: visit milestones as events of their own
+
+To keep the CDM visit end but add a site's milestones as events at their own times, list them on the
+`visit_occurrence` block and add an event per milestone to your spec:
+
+```yaml title="site_pre_meds.yaml"
+visit_occurrence:
+  # reference_cols, output_data_cols, ... as packaged
+  start_datetime_cols: [xtn_check_in_datetime]
+  milestone_datetime_cols: [xtn_check_out_datetime, xtn_roomed_datetime]
+```
+
+```yaml title="spec"
+visit_occurrence:
+  # visit, visit_end, ... as shipped
+  visit_check_out:
+    code: VISIT_CHECK_OUT
+    time: $xtn_check_out_datetime
+    visit_occurrence_id: $visit_occurrence_id
+  visit_roomed:
+    code: VISIT_ROOMED
+    time: $xtn_roomed_datetime
+    visit_occurrence_id: $visit_occurrence_id
+```
+
+A visit without the time gets no such event. A milestone before its visit's start (after `start_datetime_cols`)
+is nulled first, as [the key](../reference/options.md#milestone-datetime-columns) describes: a spec cannot compare
+two columns, and such an event would reveal the stay's outcome or length at admission.
+
+### Worked example: placeholders are no value
+
+If your export fills missing texts with placeholders and points visits without a provider or care site at dummy
+rows with ID 0, declare them, so that they give no specialty, care site or department rather than a category of
+their own:
+
+```yaml title="site_pre_meds.yaml"
+placeholder_values: ['', UNKNOWN, No matching concept]
+placeholder_ids: [0]
+visit_occurrence:
+  # reference_cols, output_data_cols, ... as packaged
+  placeholder_cols: [xtn_hospital_service]
+```
+
+Values are compared trimmed and case-sensitively; see [the settings](../reference/options.md#placeholder-values-and-ids)
+for where they apply. The log counts the nulled values per table and column.
+
 A change that is useful beyond your site belongs in the packaged configs: edit
 `src/OMOP_MEDS/configs/pre_MEDS/omop_<version>.yaml` in a fork, in every version whose CDM has the table, run
 `pytest tests/test_omop_versions.py` (it checks every configured column against the CDM, and that tables the CDM left
 unchanged between versions are configured alike), and open a pull request.
+
+#### Where each visit time came from
+
+With either key set, the pre-MEDS visits also get `visit_start_datetime_source` and `visit_end_datetime_source`:
+the listed column that gave the time, the CDM column (`visit_start_datetime`), or `date` (no time), and for the end
+`end_of_date` or `moved_to_start` when the [end-before-start correction](../convert/times.md#ends-before-their-starts)
+changed it. The visit start event has the same code whichever column timed it, so put the source on the events of
+your spec, as an extra column like `visit_specialty`:
+
+```yaml title="my_spec.yaml" hl_lines="5 9"
+visit_occurrence:
+  visit:
+    # code, time, visit_occurrence_id, ... as shipped
+    visit_specialty: $visit_specialty
+    time_source: $visit_start_datetime_source
+  visit_end:
+    # code, time, visit_occurrence_id, ... as shipped
+    record_type: $record_type
+    time_source: $visit_end_datetime_source
+```
+
+The packaged spec does not read these columns, as they exist only with the keys. Every event then has a
+`time_source` column, empty but on the visit starts and ends; `dataset.json` records the lists you set
+(`datetime_cols`), and the [post-check](../convert/postcheck.md) reports the shares of visit starts and ends by
+source (`visit_time_sources`; it reads the column named `time_source`).
 
 ## A private, versioned site config
 

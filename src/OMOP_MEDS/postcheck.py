@@ -6,11 +6,13 @@ before it starts, context is never timed before its anchor, billed rows are not 
 `billing_leak_guard` was on, nothing but demographics is untimed, splits do not share subjects, shards are sorted.
 It also reports where events come from, what values and units they carry, and which columns are empty.
 
-It reads one shard at a time with lazy Polars queries, so memory follows the largest shard, not the dataset. On a
-cluster, each array task checks some shards and writes its partial counts (`--part i/n --partial-out`), and
-`OMOP_MEDS-postcheck merge` combines them; the result is the same as one run over every shard.
+Each shard is read with lazy Polars queries, so memory follows the largest shard, not the dataset. The command
+checks several shards at once, in worker processes, as many as the job's CPUs and memory allow (`run_checks`,
+`--workers`); `--workers 1` checks one at a time. On a cluster, each array task can also check some shards and write
+its partial counts (`--part i/n --partial-out`), and `OMOP_MEDS-postcheck merge` combines them; the result is the
+same as one run over every shard.
 
-The report holds aggregates only: counts (1 to 10 shown as `"<11"`), shares, years, table, column and code names.
+The report holds aggregates only: counts (1 to 10 shown as `"<11"`), shares, years and months, table, column and code names.
 Never a subject ID, an exact time or a text value. Partial files hold counts too, and a checksum of the subject IDs
 per split instead of the IDs.
 """
@@ -20,11 +22,16 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import multiprocessing
+import os
+import re
 import sys
-from collections import defaultdict
+from collections import defaultdict, deque
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime, timedelta
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +42,13 @@ from .omop_versions import get_schema_loader
 from .pre_meds import find_omop_root, unprefixed_view
 from .pre_meds_data_loader import load_raw_file
 from .pre_meds_utils import get_table_path, join_concept_lookups
+from .resources import (
+    MEMORY_SHARE,
+    plan_workers,
+    worker_memory_estimate,
+)
+from .resources import current_rss as _current_rss
+from .resources import peak_rss as _peak_rss
 from .utils import event_table
 
 logger = logging.getLogger(__name__)
@@ -67,8 +81,16 @@ TIMING_CLASSES = (
 )
 #: Era tables whose events carry a count (`dose_era` carries its constant dose).
 ERA_TABLES = ("condition_era", "drug_era")
+#: The event column a site spec puts the source of its custom visit times in (`<x>_start_datetime_source`, ...).
+TIME_SOURCE = "time_source"
 #: Event-per-subject buckets: [2**k, 2**(k+1)).
 SEP = "\t"
+#: A worker process is replaced after this many shards, so that memory its allocator keeps goes back to the system;
+#: its peak RSS (`getrusage`) covers all its shards, so the measured peak only errs high.
+SHARDS_PER_WORKER_PROCESS = 4
+#: With `--workers 0` (automatic), datasets smaller than this are checked in one process: starting workers would take
+#: longer than the check.
+PARALLEL_MIN_BYTES = 64 * 2**20
 
 
 def _key(*parts: Any) -> str:
@@ -498,8 +520,48 @@ def era_counts(events: pl.LazyFrame) -> pl.DataFrame:
     )
 
 
-def check_shard(fp: Path, meds_dir: Path, splits: pl.LazyFrame | None) -> Partial:
-    """The partial counts of one shard. Every check is within a subject, and a subject is in one shard."""
+def read_dataset_json(meds_dir: Path) -> dict[str, Any]:
+    """`metadata/dataset.json`, or `{}` without one."""
+    fp = meds_dir / "metadata" / "dataset.json"
+    return json.loads(fp.read_text()) if fp.is_file() else {}
+
+
+def release_dates(dataset: Mapping[str, Any]) -> dict[str, date]:
+    """The data cut-offs `dataset.json` records, the one `after_release` uses first: `dataset_version` when it is
+    a date (`YYYY-MM-DD`, e.g. the export date a site names its build by), then the input's `cdm_source`
+    `source_release_date` and `cdm_release_date` (the `omop_meds` block). A value that is not a date is left out:
+    `cdm_source` is often not updated for a new export, so its dates can be years older than the data.
+
+    Examples:
+        >>> release_dates({"dataset_version": "2026-06-03", "omop_meds": {"source_release_date": "2023-06-08"}})
+        {'dataset_version': datetime.date(2026, 6, 3), 'source_release_date': datetime.date(2023, 6, 8)}
+        >>> release_dates({"dataset_version": "2023-06-08:0.8.0", "omop_meds": {"cdm_release_date": "2023-06-08"}})
+        {'cdm_release_date': datetime.date(2023, 6, 8)}
+    """
+    settings = dataset.get("omop_meds", {})
+    candidates = {
+        "dataset_version": dataset.get("dataset_version"),
+        "source_release_date": settings.get("source_release_date"),
+        "cdm_release_date": settings.get("cdm_release_date"),
+    }
+    out = {}
+    for source, value in candidates.items():
+        if value is None:
+            continue
+        text = str(value) if source == "dataset_version" else str(value)[:10]
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            try:
+                out[source] = date.fromisoformat(text)
+            except ValueError:
+                pass
+    return out
+
+
+def check_shard(
+    fp: Path, meds_dir: Path, splits: pl.LazyFrame | None, release: date | None = None
+) -> Partial:
+    """The partial counts of one shard. Every check is within a subject, and a subject is in one shard. With
+    `release`, the events after that date are counted per table and month (`after_release`)."""
     p = Partial()
     rel = fp.relative_to(meds_dir / "data")
     split = rel.parts[0] if len(rel.parts) > 1 else ""
@@ -562,6 +624,16 @@ def check_shard(fp: Path, meds_dir: Path, splits: pl.LazyFrame | None) -> Partia
             .agg(n=pl.len())
         ),
     )
+    if release is not None:
+        after = datetime(release.year, release.month, release.day) + timedelta(days=1)
+        p.add_rows(
+            "after_release",
+            _collect(
+                lf.filter(pl.col("time") >= after)
+                .group_by("table_name", month=pl.col("time").dt.strftime("%Y-%m"))
+                .agg(n=pl.len())
+            ),
+        )
     p.add_rows(
         "midnights",
         _collect(
@@ -595,6 +667,17 @@ def check_shard(fp: Path, meds_dir: Path, splits: pl.LazyFrame | None) -> Partia
             lf.group_by("table_name", _col(schema, "record_type")).agg(n=pl.len())
         ),
     )
+    if TIME_SOURCE in schema:
+        p.add_rows(
+            "time_sources",
+            _collect(
+                lf.filter(pl.col("table_name").is_in(VISIT_TABLES))
+                .with_columns(_suffix())
+                .filter(pl.col("suffix") != "-")
+                .group_by("table_name", "suffix", pl.col(TIME_SOURCE).cast(pl.String))
+                .agg(n=pl.len())
+            ),
+        )
     per_subject = _collect(
         lf.group_by("subject_id")
         .agg(n=pl.len())
@@ -680,14 +763,211 @@ def _read_splits(meds_dir: Path) -> pl.LazyFrame | None:
     return pl.scan_parquet(fp).select("subject_id", "split")
 
 
+def _release(meds_dir: Path) -> date | None:
+    return next(iter(release_dates(read_dataset_json(meds_dir)).values()), None)
+
+
 def check_shards(meds_dir: Path, files: Sequence[Path]) -> Partial:
-    """The merged partial counts of `files`."""
+    """The merged partial counts of `files`, checked one after the other in this process."""
     splits = _read_splits(meds_dir)
+    release = _release(meds_dir)
     total = Partial()
     for i, fp in enumerate(files, 1):
         logger.info(f"postcheck: shard {i}/{len(files)}: {fp.relative_to(meds_dir)}")
-        total.merge(check_shard(fp, meds_dir, splits))
+        total.merge(check_shard(fp, meds_dir, splits, release))
     return total
+
+
+def validate_metadata(meds_dir: Path) -> None:
+    """Fail before any shard is checked when the report could not be made from `metadata/`: `dataset.json` that is
+    not a JSON object, `subject_splits.parquet` without `subject_id` and `split`, `codes.parquet` without `code`.
+    Each file is optional; `codes.parquet` without `description` is reported, not an error."""
+    meta = meds_dir / "metadata"
+    fp = meta / "dataset.json"
+    if fp.is_file():
+        try:
+            dataset = json.loads(fp.read_text())
+        except json.JSONDecodeError as e:
+            raise ValueError(f"{fp} is not valid JSON: {e}") from e
+        if not isinstance(dataset, dict):
+            raise ValueError(f"{fp} is not a JSON object")
+    for name, required in (
+        ("subject_splits.parquet", ("subject_id", "split")),
+        ("codes.parquet", ("code",)),
+    ):
+        fp = meta / name
+        if not fp.is_file():
+            continue
+        try:
+            columns = set(pl.read_parquet_schema(fp))
+        except Exception as e:  # noqa: BLE001 - re-raised with the file named
+            raise ValueError(f"{fp} cannot be read as Parquet: {e}") from e
+        if missing := [c for c in required if c not in columns]:
+            raise ValueError(
+                f"{fp} has no column {', '.join(missing)}: it has {sorted(columns)}"
+            )
+        if name == "codes.parquet" and "description" not in columns:
+            logger.warning(
+                f"postcheck: {fp} has no description column: codes_metadata reports it, and no code is named "
+                "in a shareable report"
+            )
+
+
+def _check_shard_task(
+    fp: str, meds_dir: str, release: str | None
+) -> tuple[dict[str, Any], int]:
+    """A worker's task: the partial counts of one shard, as JSON-ready data (a `Partial` holds lambdas, which do not
+    pickle), and the worker's peak RSS."""
+    root = Path(meds_dir)
+    p = check_shard(
+        Path(fp),
+        root,
+        _read_splits(root),
+        None if release is None else date.fromisoformat(release),
+    )
+    return p.to_json(), _peak_rss()
+
+
+def _gib(n: float) -> str:
+    return f"{n / 2**30:.1f} GiB"
+
+
+def check_shards_parallel(
+    meds_dir: Path,
+    files: Sequence[Path],
+    workers: int,
+    cpus: int,
+    memory_bytes: int,
+) -> Partial:
+    """The merged partial counts of `files`, checked by `workers` processes at once, the largest shards first so
+    that the peak shows early. Each worker uses `cpus // workers` Polars threads. When a worker's measured peak RSS
+    times the workers would exceed the memory budget (`plan_workers`), fewer shards are checked at once from then on;
+    when a worker is killed (e.g. by the kernel's out-of-memory killer), the shards not done are checked again with
+    half as many. The counts are those of `check_shards`."""
+    release = _release(meds_dir)
+    release_arg = None if release is None else release.isoformat()
+    sizes = [fp.stat().st_size for fp in files]
+    queue = deque(sorted(range(len(files)), key=lambda i: -sizes[i]))
+    total = Partial()
+    done, peak, limit = 0, 0, workers
+    threads = max(1, cpus // workers)
+    previous = os.environ.get("POLARS_MAX_THREADS")
+    # Workers are spawned (not forked, which is unsafe with Polars' threads) and read their thread count when they
+    # import Polars; they are started throughout the run (`SHARDS_PER_WORKER_PROCESS`), so it stays set until the end.
+    os.environ["POLARS_MAX_THREADS"] = str(threads)
+    try:
+        while queue:
+            pending: dict[Any, int] = {}
+            executor = ProcessPoolExecutor(
+                max_workers=limit,
+                mp_context=multiprocessing.get_context("spawn"),
+                max_tasks_per_child=SHARDS_PER_WORKER_PROCESS,
+            )
+            # Fewer workers from now on: the running shards finish, then a smaller pool replaces this one, so that
+            # no idle worker keeps the memory of its last shard.
+            shrink = False
+            try:
+                while (queue and not shrink) or pending:
+                    while queue and not shrink and len(pending) < limit:
+                        # Taken off the queue once submitted: submitting to a broken pool raises.
+                        task = executor.submit(
+                            _check_shard_task,
+                            str(files[queue[0]]),
+                            str(meds_dir),
+                            release_arg,
+                        )
+                        pending[task] = queue.popleft()
+                    finished, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for task in finished:
+                        # Popped once done: a shard whose worker was killed is checked again.
+                        partial, task_peak = task.result()
+                        i = pending.pop(task)
+                        total.merge(Partial.from_json(partial))
+                        done += 1
+                        logger.info(
+                            f"postcheck: shard {done}/{len(files)} ({limit} workers): "
+                            f"{files[i].relative_to(meds_dir)}"
+                        )
+                        if task_peak > peak and queue:
+                            peak = task_peak
+                            fitting = plan_workers(
+                                cpus,
+                                memory_bytes,
+                                sizes,
+                                max_workers=limit,
+                                peak_bytes=peak,
+                                parent_bytes=_current_rss(),
+                            )
+                            if fitting < limit:
+                                logger.warning(
+                                    f"postcheck: a worker peaked at {_gib(peak)}: {fitting} workers from now on "
+                                    f"(budget {_gib(MEMORY_SHARE * memory_bytes)})"
+                                )
+                                limit, shrink = fitting, True
+            except BrokenProcessPool:
+                queue.extendleft(sorted(pending.values(), key=lambda i: sizes[i]))
+                if limit == 1:
+                    logger.error(
+                        "postcheck: the one worker was killed (out of memory?); give the job more memory"
+                    )
+                    raise
+                limit = max(1, limit // 2)
+                logger.warning(
+                    f"postcheck: a worker was killed (out of memory?): checking the {len(queue)} shards not done "
+                    f"again with {limit} workers"
+                )
+            finally:
+                executor.shutdown(wait=True, cancel_futures=True)
+    finally:
+        if previous is None:
+            os.environ.pop("POLARS_MAX_THREADS", None)
+        else:
+            os.environ["POLARS_MAX_THREADS"] = previous
+    # The shards in the order of a serial run.
+    order = {str(fp.relative_to(meds_dir / "data")): k for k, fp in enumerate(files)}
+    total.shards.sort(key=lambda s: order.get(s, len(order)))
+    return total
+
+
+def run_checks(
+    meds_dir: Path,
+    files: Sequence[Path],
+    workers: int = 0,
+    memory_gb: float | None = None,
+) -> Partial:
+    """Check `files`: with `workers` 1 one after the other in this process (`check_shards`); otherwise in parallel
+    (`check_shards_parallel`) with as many workers as the CPUs and memory allow (`plan_workers`, at most `workers`
+    when given). CPUs and memory are those of the job (`precheck.allocation`: LSF, SLURM, cgroups), else the
+    machine's; `memory_gb` overrides the memory."""
+    if workers == 1 or len(files) <= 1:
+        return check_shards(meds_dir, files)
+    from .precheck import allocation
+
+    hw = allocation(memory_gb=memory_gb)
+    sizes = [fp.stat().st_size for fp in files]
+    n = plan_workers(
+        hw["cpus"],
+        hw["ram_bytes"],
+        sizes,
+        max_workers=workers,
+        parent_bytes=_current_rss(),
+    )
+    if workers == 0 and sum(sizes) < PARALLEL_MIN_BYTES:
+        n = 1
+    if hw["in_job"] and hw["ram_source"] == "physical memory":
+        logger.warning(
+            "postcheck: running in a job whose memory limit is not visible (no cgroup limit or SLURM variable): "
+            "the budget is taken from the machine's memory; pass the job's memory with --memory-gb"
+        )
+    logger.info(
+        f"postcheck: {hw['cpus']} CPUs ({hw['cpu_source']}), {_gib(hw['ram_bytes'])} ({hw['ram_source']}); "
+        f"{n} workers x {max(1, hw['cpus'] // n)} Polars threads, budget {_gib(MEMORY_SHARE * hw['ram_bytes'])}, "
+        f"~{_gib(worker_memory_estimate(max(sizes)))} per worker for the largest shard ({max(sizes) / 2**20:.0f} MiB)"
+        + (f" (--workers {workers})" if workers else "")
+    )
+    if n == 1:
+        return check_shards(meds_dir, files)
+    return check_shards_parallel(meds_dir, files, n, hw["cpus"], hw["ram_bytes"])
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -736,19 +1016,22 @@ def report(
     """The checks (`pass`, `warn`, `fail`, `info`, `skipped`) and the profile, from the merged counts: shareable, or
     with `exact` everything (see `Disclosure`)."""
     c = p.counts
-    dataset_fp = meds_dir / "metadata" / "dataset.json"
-    dataset = json.loads(dataset_fp.read_text()) if dataset_fp.is_file() else {}
+    dataset = read_dataset_json(meds_dir)
     settings = dataset.get("omop_meds", {})
     codes_fp = meds_dir / "metadata" / "codes.parquet"
-    meta = (
-        pl.read_parquet(codes_fp, columns=["code", "description"])
-        if codes_fp.is_file()
-        else None
-    )
+    meta = None
+    if codes_fp.is_file():
+        # `description` is optional in MEDS: without it no code counts as described (none is named in a shareable
+        # report), and the codes_metadata check says the column is missing.
+        columns = [
+            c for c in ("code", "description") if c in pl.read_parquet_schema(codes_fp)
+        ]
+        meta = pl.read_parquet(codes_fp, columns=columns)
+    has_description = meta is not None and "description" in meta.columns
     described = (
-        set()
-        if meta is None
-        else set(meta.filter(pl.col("description").is_not_null())["code"])
+        set(meta.filter(pl.col("description").is_not_null())["code"])
+        if has_description
+        else set()
     )
     d = Disclosure(exact, min_cell, described)
     min_cell = d.min_cell
@@ -1081,29 +1364,43 @@ def report(
             },
         )
     )
-    release = settings.get("source_release_date") or settings.get("cdm_release_date")
-    late = {}
-    if release:
-        cut = datetime.fromisoformat(str(release)[:10]).year
-        for k, v in c["years"].items():
-            t, year = _unkey(k)
-            if year is not None and int(year) > cut:
-                late[t] = late.get(t, 0) + v
+    releases = release_dates(dataset)
+    release_source, release = next(iter(releases.items()), (None, None))
+    late: dict[str, int] = defaultdict(int)
+    late_months: dict[str, int] = defaultdict(int)
+    for k, v in c["after_release"].items():
+        t, month = _unkey(k)
+        late[t] += v
+        late_months[month] += v
     checks.append(
         _check(
             "after_release",
-            "No events after the source's release year",
+            "No events after the source's release date",
             "warn" if late else ("pass" if release else "skipped"),
-            "Events after the data cut-off are future-dated or shifted wrongly.",
-            release=release,
-            events_after_release_year={t: S(v) for t, v in late.items()},
+            "Events after the data cut-off are future-dated or shifted wrongly. The cut-off is dataset_version "
+            "when it is a date (YYYY-MM-DD, e.g. the export date), else cdm_source's source_release_date, else its "
+            "cdm_release_date (release_source says which); cdm_source is often not updated for a new export. "
+            "Counts are of events after the release date, per table and per month (months with fewer than "
+            f"{min_cell} events are not shown).",
+            release=None if release is None else release.isoformat(),
+            release_source=release_source,
+            other_release_dates={
+                s: r.isoformat() for s, r in releases.items() if r != release
+            },
+            events_after_release=S(sum(late.values())),
+            events_after_release_by_table={t: S(v) for t, v in sorted(late.items())},
+            events_after_release_by_month={
+                m: S(v)
+                for m, v in sorted(late_months.items())
+                if d.exact or v >= min_cell
+            },
         )
     )
 
     # Timing of events with a visit, per table and record type: informative, the basis of the guard check.
     rt_timing: dict[str, dict[str, Any]] = {}
     for (t, rtype, _), cls in sorted(
-        timing.items(), key=lambda kv: -sum(kv[1].values())
+        timing.items(), key=lambda kv: (-sum(kv[1].values()), _key(*kv[0]))
     ):
         key = f"{t} / {d.label(rtype)}"
         acc = rt_timing.setdefault(key, dict.fromkeys(TIMING_CLASSES, 0))
@@ -1151,23 +1448,54 @@ def report(
         )
     )
 
+    # Where custom visit times come from, when the site spec records it.
+    sources: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(int))
+    for k, v in c["time_sources"].items():
+        t, side, source = _unkey(k)
+        sources[f"{t}//{side}"][d.label(source) or "<none>"] += v
+    checks.append(
+        _check(
+            "visit_time_sources",
+            "Where visit start and end times come from",
+            "info" if sources else "skipped",
+            f"Shares of visit (and segment) //start and //end events by their {TIME_SOURCE} column, which a site "
+            "spec fills from the <x>_start_datetime_source and <x>_end_datetime_source columns that custom visit "
+            "times (start_datetime_cols, end_datetime_cols) add: a listed column, the CDM column, date (no time), "
+            "end_of_date (an end time before the start, treated as unknown) or moved_to_start (an end date before "
+            "the start date). Skipped without that column.",
+            **{
+                k: {"events": S(sum(by.values())), **d.counted(by, sum(by.values()))}
+                for k, by in sorted(sources.items())
+            },
+        )
+    )
+
     # Codes covered by codes.parquet.
     codes_in_data = {_unkey(k)[1] for k in c["codes"]}
     if meta is not None:
         missing = codes_in_data - set(meta["code"])
-        undescribed = codes_in_data & set(
-            meta.filter(pl.col("description").is_null())["code"]
-        )
+        if has_description:
+            undescribed = codes_in_data & set(
+                meta.filter(pl.col("description").is_null())["code"]
+            )
+            descriptions = {
+                "without_description": len(undescribed),
+                "share_without_description": d.share(
+                    len(undescribed), len(codes_in_data)
+                ),
+            }
+        else:
+            descriptions = {"without_description": "missing in metadata"}
         checks.append(
             _check(
                 "codes_metadata",
                 "Every code is in codes.parquet",
-                "warn" if missing else "pass",
-                "Codes missing from metadata/codes.parquet have no description or parents.",
+                "warn" if missing or not has_description else "pass",
+                "Codes missing from metadata/codes.parquet have no description or parents. Warns as well when "
+                "codes.parquet has no description column.",
                 codes=len(codes_in_data),
                 missing=len(missing),
-                without_description=len(undescribed),
-                share_without_description=d.share(len(undescribed), len(codes_in_data)),
+                **descriptions,
             )
         )
 
@@ -1216,6 +1544,12 @@ def report(
     }
 
 
+def _by_count(item: tuple[str | None, float]) -> tuple[float, str]:
+    """Most frequent first, ties by name: shard counts come in no fixed order (Polars' `group_by`), and the
+    report must not depend on it."""
+    return -item[1], item[0] or ""
+
+
 def _profile(
     c, table_rows, split_rows, p, n_events, d: Disclosure, top_codes
 ) -> dict[str, Any]:
@@ -1225,7 +1559,9 @@ def _profile(
         t, y = _unkey(k)
         years[t][y] = v
     tables = {}
-    for t, r in sorted(table_rows.items(), key=lambda kv: -kv[1].get("n", 0)):
+    for t, r in sorted(
+        table_rows.items(), key=lambda kv: (-kv[1].get("n", 0), kv[0] or "")
+    ):
         n = r.get("n", 0)
         numeric = r.get("numeric", 0)
         mean = r.get("num_sum", 0) / numeric if numeric else None
@@ -1313,7 +1649,7 @@ def _profile(
                         "top": {
                             code: S(v)
                             for code, v in sorted(
-                                (x for x in cs if d.listable(x[0])), key=lambda x: -x[1]
+                                (x for x in cs if d.listable(x[0])), key=_by_count
                             )[:top_codes]
                             if v >= min_cell
                         }
@@ -1335,7 +1671,7 @@ def _profile(
                 code: (
                     {
                         (u or "<none>"): S(v)
-                        for u, v in sorted(us.items(), key=lambda x: -x[1])
+                        for u, v in sorted(us.items(), key=_by_count)
                     }
                     if d.exact
                     else {
@@ -1348,7 +1684,7 @@ def _profile(
                 )
                 for code, us in sorted(
                     ((k, u) for k, u in multi.items() if d.listable(k)),
-                    key=lambda kv: -sum(kv[1].values()),
+                    key=lambda kv: (-sum(kv[1].values()), kv[0] or ""),
                 )[: top_codes or 0]
                 if sum(us.values()) >= min_cell
             },
@@ -1356,7 +1692,7 @@ def _profile(
         "record_types": {
             t: {
                 rt: {"events": S(v), "share": d.share(v, sum(rs.values()))}
-                for rt, v in sorted(rs.items(), key=lambda x: -x[1])
+                for rt, v in sorted(rs.items(), key=_by_count)
             }
             for t, rs in record_types.items()
         },
@@ -1369,13 +1705,23 @@ def postcheck(
     min_cell: int = MIN_CELL,
     top_codes: int = 20,
     exact: bool = False,
+    workers: int = 1,
+    memory_gb: float | None = None,
 ) -> dict[str, Any]:
-    """Check every shard of `meds_dir` and report: shareable, or with `exact` everything (see `Disclosure`)."""
+    """Check every shard of `meds_dir` and report: shareable, or with `exact` everything (see `Disclosure`).
+    `workers` and `memory_gb` as in `run_checks` (one process by default here; the command's default is 0, as
+    many workers as fit)."""
+    validate_metadata(meds_dir)
     files = shard_files(meds_dir)
     if not files:
         raise FileNotFoundError(f"no data/**/*.parquet under {meds_dir}")
     return report(
-        check_shards(meds_dir, files), meds_dir, omop_dir, min_cell, top_codes, exact
+        run_checks(meds_dir, files, workers, memory_gb),
+        meds_dir,
+        omop_dir,
+        min_cell,
+        top_codes,
+        exact,
     )
 
 
@@ -1460,12 +1806,27 @@ def main(argv: list[str] | None = None) -> None:
         type=Path,
         help="write the partial counts here instead of a report",
     )
+    run.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help="shards checked at once, each by its own process (default 0: as many as the job's CPUs and memory "
+        "allow; 1: one at a time in this process)",
+    )
+    run.add_argument(
+        "--memory-gb",
+        type=float,
+        help="the job's memory in GiB, when the post-check cannot see it (default: SLURM's variables, the cgroup's "
+        "limit, else the machine's memory); the workers use at most "
+        f"{MEMORY_SHARE:.0%} of it",
+    )
     merge.add_argument("partials", nargs="+", type=Path)
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv and argv[0] not in ("run", "merge", "-h", "--help"):
         argv = ["run", *argv]
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    validate_metadata(args.meds_dir)
     if args.command == "merge":
         total = Partial()
         for fp in args.partials:
@@ -1482,7 +1843,9 @@ def main(argv: list[str] | None = None) -> None:
         if args.part:
             i, n = args.part
             files = files[i::n]
-        total = check_shards(args.meds_dir, files)
+        if args.workers < 0:
+            parser.error("--workers is 0 (automatic) or more")
+        total = run_checks(args.meds_dir, files, args.workers, args.memory_gb)
         if args.partial_out:
             args.partial_out.write_text(json.dumps(total.to_json()))
             print(f"wrote partial counts of {len(files)} shards to {args.partial_out}")

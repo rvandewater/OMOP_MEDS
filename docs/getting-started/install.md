@@ -15,7 +15,8 @@ from the activated environment this package is installed in (or with `uv run`).
 Python `>=3.11.4,<3.14`, the range MEDS-Extract 0.9 supports: its Hydra command line fails on Python 3.14
 ([MEDS_extract#248](https://github.com/mmcdermott/MEDS_extract/issues/248)), and its archive extraction on
 3.11.0–3.11.3 ([MEDS_extract#217](https://github.com/mmcdermott/MEDS_extract/issues/217)). The MEDS conversion runs
-on MEDS-Extract 0.9.2 and MEDS-Transforms 0.7.3, with suMEDS 0.6.11.
+on MEDS-Extract 0.9.2 and MEDS-Transforms 0.7.3, with suMEDS 0.6.11 and `omop_schema` 0.2.0 or later, which reads
+the Parquet footers of sharded tables in parallel (fast on shared filesystems such as GPFS).
 
 ## Optional extras
 

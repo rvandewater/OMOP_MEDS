@@ -36,6 +36,8 @@ etl:
 
 # `dataset_key=demo` downloads the public MIMIC-IV OMOP demo, PhysioNet's project zip (~11 MB); the pre-stage
 # reads its 1_omop_data_csv folder. There is no `dataset` bucket: point input_dir at your own OMOP data.
+# PhysioNet can be unreachable from a host for minutes at a time: 8 attempts back off for about three minutes in all
+# (MEDS-Extract's default of 5 gives up after about one).
 sources:
   dataset_version:
     dataset: unknown
@@ -47,6 +49,7 @@ sources:
           rel_path: mimic-iv-demo-omop-0.9.zip
           unarchive: zip
           cleanup_archive: true
+      max_attempts: 8
 
 # Every value below is a dftly expression, over the pre-MEDS tables `omop_pre_meds` writes.
 #

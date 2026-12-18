@@ -7,6 +7,7 @@ schemas, and which versions have one, come from `omop_schema`.
 """
 
 import logging
+from collections.abc import Iterable
 from pathlib import Path
 
 from omegaconf import DictConfig, OmegaConf
@@ -24,6 +25,9 @@ __all__ = [
     "TABLE_BLOCK_KEYS",
     "EXTENSION_COLUMNS",
     "configured_columns",
+    "datetime_cols",
+    "milestone_datetime_cols",
+    "placeholder_settings",
     "get_schema_loader",
     "load_pre_meds_config",
     "load_pre_meds_tables",
@@ -32,6 +36,14 @@ __all__ = [
 ]
 
 SUPPORTED_OMOP_VERSIONS = SUPPORTED_VERSIONS
+#: The table block keys that list the columns a table's start and end datetimes are taken from, by side.
+DATETIME_COLS_KEYS = {"start": "start_datetime_cols", "end": "end_datetime_cols"}
+#: The table block key that lists `*_datetime` columns a site spec times events of their own by, cleaned so that none
+#: precedes the row's start (`milestone_datetime_cols`).
+MILESTONE_DATETIME_COLS_KEY = "milestone_datetime_cols"
+#: The table block key that lists columns (e.g. site extensions) whose placeholder values (`placeholder_values`)
+#: are nulled; listed columns are kept.
+PLACEHOLDER_COLS_KEY = "placeholder_cols"
 TABLE_BLOCK_KEYS = frozenset(
     {
         "reference_cols",
@@ -43,11 +55,20 @@ TABLE_BLOCK_KEYS = frozenset(
         "source_value_cols",
         # `{older CDM name: CDM 5.4 name}`: input columns renamed before the block's columns are read.
         "column_renames",
+        # Ordered `*_datetime` columns (e.g. site extensions) the table's start (end) time is taken from before the
+        # CDM column (`datetime_cols`).
+        *DATETIME_COLS_KEYS.values(),
+        MILESTONE_DATETIME_COLS_KEY,
+        PLACEHOLDER_COLS_KEY,
     }
 )
 #: The `common.yaml` settings a site config may replace: those read on every run. The others (`subject_id`,
 #: `admission_id`, `raw_data_extensions`) are read once, on import, so a site could not change them.
-SITE_COMMON_KEYS = frozenset({"known_at_visit_end"})
+#: `placeholder_values` (texts that mean "no value") and `placeholder_ids` (provider and care site IDs that mean
+#: "no row") are unset in `common.yaml`: nothing is a placeholder unless a site config says so.
+SITE_COMMON_KEYS = frozenset(
+    {"known_at_visit_end", "placeholder_values", "placeholder_ids"}
+)
 #: Former shared settings a site config may still set, ignored with a warning saying why.
 DEPRECATED_COMMON_KEYS = {
     "metadata_cols_to_drop": "it never dropped a column (#87). The `output_data_cols` of each table block decide "
@@ -94,7 +115,112 @@ def configured_columns(block) -> dict[str, list[str]]:
         "datetime_resolver": [
             resolver[k] for k in RESOLVER_COLUMN_KEYS if resolver.get(k)
         ],
+        **{
+            key: list(block.get(key) or [])
+            for key in (
+                *DATETIME_COLS_KEYS.values(),
+                MILESTONE_DATETIME_COLS_KEY,
+                PLACEHOLDER_COLS_KEY,
+            )
+        },
     }
+
+
+def datetime_cols(
+    table: str, block, cdm_columns: Iterable[str]
+) -> dict[str, list[str]]:
+    """The datetimes a table block's `start_datetime_cols` and `end_datetime_cols` replace: `{CDM column: the listed
+    columns}`, for the table's one `*_start_datetime` (`*_end_datetime`) CDM column among `cdm_columns`.
+
+    Raises:
+        ValueError: If a listed column's name does not end in `_datetime` (so the midnight rules, which judge every
+            `*_datetime` column, would not apply to it), or the table has no single CDM column of that side.
+
+    Examples:
+        >>> cdm = ["visit_start_date", "visit_start_datetime", "visit_end_date", "visit_end_datetime"]
+        >>> datetime_cols("visit_occurrence", {"start_datetime_cols": ["xtn_check_in_datetime"]}, cdm)
+        {'visit_start_datetime': ['xtn_check_in_datetime']}
+        >>> datetime_cols("specimen", {"end_datetime_cols": ["xtn_end_datetime"]}, ["specimen_datetime"])
+        Traceback (most recent call last):
+            ...
+        ValueError: `end_datetime_cols` of specimen: the table has no CDM column *_end_datetime to replace.
+    """
+    out = {}
+    for side, key in DATETIME_COLS_KEYS.items():
+        if listed := _listed_datetime_cols(table, block, key):
+            out[_cdm_datetime(table, key, side, cdm_columns, "replace")] = listed
+    return out
+
+
+def milestone_datetime_cols(
+    table: str, block, cdm_columns: Iterable[str]
+) -> tuple[str, list[str]] | None:
+    """The table's one `*_start_datetime` CDM column among `cdm_columns` and the columns of its block's
+    `milestone_datetime_cols`, which `OMOP_MEDS.pre_meds_utils.null_milestones_before_start` keeps from preceding
+    it; None if the block lists none.
+
+    Raises:
+        ValueError: As `datetime_cols`: a listed column not named `*_datetime`, or a table without a single CDM
+            start datetime to compare with.
+
+    Examples:
+        >>> cdm = ["visit_start_date", "visit_start_datetime", "visit_end_date", "visit_end_datetime"]
+        >>> milestone_datetime_cols("visit_occurrence", {"milestone_datetime_cols": ["xtn_roomed_datetime"]}, cdm)
+        ('visit_start_datetime', ['xtn_roomed_datetime'])
+    """
+    key = MILESTONE_DATETIME_COLS_KEY
+    if listed := _listed_datetime_cols(table, block, key):
+        return _cdm_datetime(table, key, "start", cdm_columns, "compare with"), listed
+    return None
+
+
+def placeholder_settings(common) -> tuple[list[str], list[int]]:
+    """The shared settings `placeholder_values` (texts that mean "no value", trimmed) and `placeholder_ids` (IDs
+    that mean "no row") of a pre-MEDS config's `common` settings; both empty unless a site config sets them.
+
+    Raises:
+        ValueError: If either is not a list, or an ID is not an integer.
+
+    Examples:
+        >>> placeholder_settings({"placeholder_values": [" UNKNOWN", ""], "placeholder_ids": [0]})
+        (['UNKNOWN', ''], [0])
+        >>> placeholder_settings({})
+        ([], [])
+    """
+    values, ids = (
+        common.get(k) or [] for k in ("placeholder_values", "placeholder_ids")
+    )
+    for key, listed in (("placeholder_values", values), ("placeholder_ids", ids)):
+        if isinstance(listed, str) or not isinstance(listed, Iterable):
+            raise ValueError(f"`{key}` must be a list; got {listed!r}.")
+    try:
+        ids = [int(i) for i in ids]
+    except (TypeError, ValueError) as e:
+        raise ValueError(
+            f"`placeholder_ids` must be integer IDs; got {list(ids)!r}."
+        ) from e
+    return [str(v).strip() for v in values], ids
+
+
+def _listed_datetime_cols(table: str, block, key: str) -> list[str]:
+    listed = [str(c) for c in block.get(key) or []]
+    if bad := [c for c in listed if not c.endswith("_datetime")]:
+        raise ValueError(
+            f"`{key}` of {table}: {bad} must be named `*_datetime`, so that the midnight rules "
+            "(`midnight_is_unknown_time`) apply to them as to every datetime column."
+        )
+    return listed
+
+
+def _cdm_datetime(
+    table: str, key: str, side: str, cdm_columns: Iterable[str], what: str
+) -> str:
+    targets = [c for c in cdm_columns if c.endswith(f"_{side}_datetime")]
+    if len(targets) != 1:
+        raise ValueError(
+            f"`{key}` of {table}: the table has no CDM column *_{side}_datetime to {what}."
+        )
+    return targets[0]
 
 
 def normalize_omop_version(version: str | float) -> str:

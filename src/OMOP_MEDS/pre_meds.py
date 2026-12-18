@@ -1,9 +1,11 @@
 """Performs pre-MEDS data wrangling for OMOP datasets."""
 
+import json
 import os
 import shutil
 from collections.abc import Callable, Collection, Iterable, Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
+from typing import Any
 from pathlib import Path
 
 # A POLARS_MAX_THREADS the user set (e.g. as `omop-meds-precheck` recommends) is kept.
@@ -28,7 +30,13 @@ from . import dataset_info, premeds_cfg
 from .omop_versions import (
     EXTENSION_COLUMNS,
     SUPPORTED_OMOP_VERSIONS,
+    DATETIME_COLS_KEYS,
+    MILESTONE_DATETIME_COLS_KEY,
+    PLACEHOLDER_COLS_KEY,
     configured_columns,
+    datetime_cols,
+    milestone_datetime_cols,
+    placeholder_settings,
     get_schema_loader,
     load_pre_meds_config,
     load_pre_meds_tables,
@@ -36,6 +44,7 @@ from .omop_versions import (
     pre_meds_config_path,
 )
 from .pre_meds_utils import (
+    ADMISSION_ID,
     SUBJECT_ID,
     get_table_path,
     join_concept,
@@ -46,12 +55,24 @@ from .pre_meds_utils import (
     END_BEFORE_START_TABLES,
     correct_end_before_start,
     count_end_before_start,
+    count_milestones_before_start,
+    null_milestones_before_start,
+    take_datetime_cols,
+    datetime_sources,
     provider_specialty_lookup,
     SPECIALTY_COLUMNS,
+    null_placeholders,
+    count_placeholders,
+    is_placeholder_id,
     VISIT_TABLES,
     add_record_type,
     move_to_visit_end,
     visit_ends,
+    open_visits,
+    open_visit_placement,
+    last_event_times,
+    billing_copy_keys,
+    drop_billing_copies_from_files,
     SOURCE_VALUE,
     frequent_source_values,
     source_value_lookup,
@@ -67,7 +88,8 @@ from .unknown_times import (
     profile_midnights,
     write_decisions,
 )
-from .pre_meds_data_loader import ShardedTableDataLoader
+from .pre_meds_data_loader import ShardedTableDataLoader, rewrite_large_footers
+from .query_time import MANIFEST_FILE, QueryTimes, resolve_query_times
 from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
@@ -96,6 +118,36 @@ PROCEDURE_END_COLUMNS = {
 OPTIONAL_TABLES = ("payer_plan_period", "note_nlp", "episode")
 #: The directory, in the pre-MEDS output, of the source values `source_value_fallback` may use, one file per table.
 SOURCE_VALUES_DIR = ".source_values"
+#: The note's text: the bulk of a note table and its most identifying column. No event of the packaged spec reads
+#: it, so the pre-MEDS note table keeps it only when something does (`keeps_note_text`).
+NOTE_TEXT = "note_text"
+
+
+#: The visits without an end, the rows of them `open_visit_known_at_end` and `open_visit_stale_days` placed or left
+#: out per table, and the query times used (`OPEN_VISITS_FILE` in the pre-MEDS dir), recorded in
+#: `metadata/dataset.json` as `omop_meds.open_visits`.
+OPEN_VISITS_FILE = "open_visits.json"
+OPEN_VISIT_MODES = ("keep", "query_time", "drop")
+
+
+def keeps_note_text(cfg: Mapping) -> bool:
+    """Whether the pre-MEDS note table keeps `note_text`: with `note_text_output` on (the post-stage writes it to
+    `notes/`), or when the spec's note block reads it (`required_tables`, the columns per table of the spec, as the
+    `omop_pre_meds` stage passes them).
+
+    Examples:
+        >>> keeps_note_text({"required_tables": {"note": ["note_id", "note_title"]}})
+        False
+        >>> keeps_note_text({"required_tables": {"note": ["note_id", "note_text"]}})
+        True
+        >>> keeps_note_text({"note_text_output": True})
+        True
+    """
+    required = cfg.get("required_tables") or {}
+    spec_reads = isinstance(required, Mapping) and NOTE_TEXT in (
+        required.get("note") or []
+    )
+    return bool(cfg.get("note_text_output", False)) or spec_reads
 
 
 def optional_tables_off(options: Mapping, omop_version: str) -> set[str]:
@@ -407,6 +459,20 @@ def write_frequent_source_values(
     )
 
 
+def write_reference_source_values(
+    source_values: pl.DataFrame, fp: Path, table: str
+) -> None:
+    """Write to `fp` the source values of `table` a reference build kept (`OMOP_MEDS.reference`), in place of
+    `write_frequent_source_values`. Only their count is logged, never a value."""
+    values = source_values.filter(pl.col("table") == table).select(SOURCE_VALUE)
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    values.write_parquet(fp)
+    logger.info(
+        f"{table}: rows without a concept are coded by one of the {values.height:,} source values the reference "
+        "kept; others stay UNK."
+    )
+
+
 def source_value_vocabularies(
     option: Mapping | None, preprocessors: Mapping, omop_version: str
 ) -> dict[str, list[str]]:
@@ -479,8 +545,23 @@ def main(cfg: DictConfig) -> None:
     `cfg` holds the options of the `omop_pre_meds` stage (`OMOP_MEDS.stages.pre_meds_config`). The OMOP tables
     may also be in the one directory below `raw_input_dir` with a person table, and carry the MIMIC-IV OMOP
     demo's `2b_` prefix. Every table in `cfg.required_tables` is written, empty if the input has no rows for
-    it, so that a MESSY spec listing it finds it.
+    it, so that a MESSY spec listing it finds it. With `cfg.reference_dataset`, the reference build's options,
+    `midnight_is_unknown_time: auto` decisions and kept source values are applied (`OMOP_MEDS.reference`).
     """
+    reference = None
+    if cfg.get("reference_dataset"):
+        from .reference import load_reference, reference_options
+        from .stages import PRE_MEDS_DEFAULTS
+
+        reference = load_reference(cfg.reference_dataset)
+        logger.info(
+            f"Building with the settings of the reference build {reference.dataset.get('dataset_name')} "
+            f"{reference.dataset.get('dataset_version')}."
+        )
+        options = {k: cfg[k] for k in PRE_MEDS_DEFAULTS if k in cfg}
+        cfg = OmegaConf.merge(
+            cfg, reference_options(options, reference, PRE_MEDS_DEFAULTS)
+        )
 
     omop_version = normalize_omop_version(
         cfg.get("omop_version") or dataset_info.omop_version
@@ -496,6 +577,24 @@ def main(cfg: DictConfig) -> None:
         logger.info(f"Layered the site pre-MEDS config {site_config} over them.")
     functions = {}
     schema_loader = get_schema_loader(omop_version)
+    keep_note_text = keeps_note_text(cfg)
+    if not keep_note_text:
+        logger.info(
+            f"{NOTE_TEXT} not kept in pre-MEDS (no note text output, spec doesn't read it)."
+        )
+    elif cfg.get("note_text_output", False):
+        logger.warning(
+            "note_text_output=true: the note text is kept in the pre-MEDS note table and written to notes/ in the "
+            "output: identifying text, to protect like the OMOP export."
+        )
+    # Texts that mean "no value" and provider/care site IDs that mean "no row" (a site's dummy rows): nulled, so
+    # that they give no event or category. Unset (nothing nulled) unless a site config sets them.
+    placeholder_values, placeholder_ids = placeholder_settings(common)
+    if placeholder_values or placeholder_ids:
+        logger.info(
+            f"Placeholders (site config): values {placeholder_values} (trimmed, case-sensitive) and IDs "
+            f"{placeholder_ids} mean no value; see the counts nulled per table below."
+        )
 
     if cfg.prefer_source:
         logger.warning(
@@ -525,6 +624,23 @@ def main(cfg: DictConfig) -> None:
             "source_value_fallback=true: rows without any concept are coded by their source value, "
             f"OMOP_<table>_SOURCE//<text>, if at least {source_value_min_count} such rows of their table have it."
         )
+    # With a reference, the source values it kept, instead of those frequent enough in this input.
+    reference_source_values = None
+    if reference is not None and source_value_fallback and source_value_min_count > 1:
+        reference_source_values = reference.source_values()
+        if reference_source_values is None:
+            message = (
+                "reference_dataset: the reference recorded no kept source values (omop_meds.source_values_file, "
+                "written from the release after 0.7.1)"
+            )
+            if cfg.get("reference_strict", False):
+                raise ValueError(f"{message} (reference_strict=true).")
+            logger.warning(f"{message}: they are counted on this input instead.")
+        else:
+            logger.info(
+                f"source_value_fallback: coding by the {reference_source_values.height:,} source values the "
+                "reference kept, not by their counts in this input."
+            )
     # Per table, the rules of `auto` mode; None nulls every midnight (True), and False keeps them all.
     midnight_rules: dict[str, dict] | None = None
     # Each event's provenance, its `*_type_concept_id`, as the `record_type` column (on by default).
@@ -533,8 +649,18 @@ def main(cfg: DictConfig) -> None:
     MEDS_input_dir.mkdir(parents=True, exist_ok=True)
     migrate_legacy_batched_outputs(MEDS_input_dir)
     limit = cfg["limit_subjects"]
+    limit_seed = cfg.get("limit_subjects_seed", 0)
     if limit > 0:
-        logger.info(f"Limiting to {limit} subjects for debugging purposes.")
+        if limit_seed is None:
+            logger.info(
+                f"Limiting to the first {limit} persons of the person table (limit_subjects_seed=null), "
+                "for debugging purposes."
+            )
+        else:
+            logger.info(
+                f"Limiting to a random sample of {limit} persons, seeded by limit_subjects_seed={limit_seed}, "
+                "for debugging purposes."
+            )
     done_fp = MEDS_input_dir / ".done"
     if done_fp.is_file() and not cfg.do_overwrite:
         logger.info(
@@ -556,6 +682,13 @@ def main(cfg: DictConfig) -> None:
     OMOP_input_dir = unprefixed_view(
         find_omop_root(Path(cfg.raw_input_dir)), MEDS_input_dir / ".omop_input"
     )
+    rewritten_dir = MEDS_input_dir / ".omop_input_rewritten"
+    if cfg.get("pre_meds_rewrite_large_footers", True):
+        OMOP_input_dir = rewrite_large_footers(
+            OMOP_input_dir,
+            rewritten_dir,
+            set(schema_loader.get_table_names()) - set(cfg["tables_to_ignore"]),
+        )
     all_fps = []
     # Every table of the OMOP version, in the order of its CDM specification.
     for table in schema_loader.get_table_names():
@@ -584,6 +717,13 @@ def main(cfg: DictConfig) -> None:
             return None
         return MEDS_input_dir / SOURCE_VALUES_DIR / f"{table_name}.parquet"
 
+    # Per table, the CDM datetimes its block's `start_datetime_cols` and `end_datetime_cols` replace, and by what.
+    table_datetime_cols: dict[str, dict[str, list[str]]] = {}
+    # Per table, its CDM start datetime and its block's `milestone_datetime_cols`, which must not precede the start.
+    table_milestones: dict[str, tuple[str, list[str]]] = {}
+    # Per table, its block's `placeholder_cols`: columns whose `placeholder_values` are nulled.
+    table_placeholder_cols: dict[str, list[str]] = {}
+
     def add_preprocessor(
         table_name,
         preprocessor_cfg,
@@ -594,6 +734,57 @@ def main(cfg: DictConfig) -> None:
             c for group in configured_columns(preprocessor_cfg).values() for c in group
         ]
         datetime_resolver_cfg = preprocessor_cfg.pop("datetime_resolver", None)
+        cdm_schema = schema_loader.get_polars_schema(table_name)
+        table_datetime_cols[table_name] = datetime_cols(
+            table_name,
+            preprocessor_cfg,
+            [renames.get(c, c) for c in cdm_schema],
+        )
+        milestones = milestone_datetime_cols(
+            table_name, preprocessor_cfg, [renames.get(c, c) for c in cdm_schema]
+        )
+        placeholder_cols = [
+            str(c) for c in preprocessor_cfg.get(PLACEHOLDER_COLS_KEY) or []
+        ]
+        for key in (
+            *DATETIME_COLS_KEYS.values(),
+            MILESTONE_DATETIME_COLS_KEY,
+            PLACEHOLDER_COLS_KEY,
+        ):
+            preprocessor_cfg.pop(key, None)
+        if table_name == "note" and not keep_note_text:
+            # Most of the note table's size, and its most identifying text: left on disk only while needed.
+            preprocessor_cfg["output_data_cols"] = [
+                c
+                for c in preprocessor_cfg.get("output_data_cols") or []
+                if c != NOTE_TEXT
+            ]
+        if placeholder_cols:
+            # Listing a column is enough: a site spec selects on it, so it is kept.
+            output_data_cols = list(preprocessor_cfg.get("output_data_cols") or [])
+            preprocessor_cfg["output_data_cols"] = output_data_cols + [
+                c for c in placeholder_cols if c not in output_data_cols
+            ]
+            if placeholder_values:
+                table_placeholder_cols[table_name] = placeholder_cols
+            else:
+                logger.warning(
+                    f"{table_name}: `{PLACEHOLDER_COLS_KEY}` lists {placeholder_cols}, but the site config sets no "
+                    "`placeholder_values`: nothing is nulled."
+                )
+        if milestones:
+            table_milestones[table_name] = milestones
+            # Listing a milestone is enough: the site spec reads it, so it is kept.
+            output_data_cols = list(preprocessor_cfg.get("output_data_cols") or [])
+            preprocessor_cfg["output_data_cols"] = output_data_cols + [
+                c for c in milestones[1] if c not in output_data_cols
+            ]
+        if table_datetime_cols[table_name]:
+            # Kept for a site spec to read: where each custom-timed event's time came from (`datetime_sources`).
+            preprocessor_cfg["output_data_cols"] = [
+                *(preprocessor_cfg.get("output_data_cols") or []),
+                *datetime_source_cols(table_name),
+            ]
         functions[table_name] = join_concept(
             table_name=table_name,
             **preprocessor_cfg,
@@ -602,9 +793,19 @@ def main(cfg: DictConfig) -> None:
             source_values_fp=source_values_fp(table_name),
             source_value_lookup_fp=lookup_fp(table_name),
         )
+        if milestones:
+            # Inside the start columns and the end-before-start correction, so that it compares with the final start.
+            functions[table_name] = wrap_with_null_milestones_before_start(
+                functions[table_name], table_name
+            )
         if table_name in END_BEFORE_START_TABLES:
             # Inside the midnight nulling below, so that it compares with the start as its event is timed.
             functions[table_name] = wrap_with_correct_end_before_start(
+                functions[table_name], table_name
+            )
+        if table_datetime_cols[table_name]:
+            # Between the midnight nulling and the end-before-start correction, so that both apply to the times used.
+            functions[table_name] = wrap_with_datetime_cols(
                 functions[table_name], table_name
             )
         if midnight_is_unknown_time is not False:
@@ -618,12 +819,14 @@ def main(cfg: DictConfig) -> None:
                 functions[table_name], datetime_resolver_cfg
             )
         base_fn = functions[table_name]
-        cdm_schema = schema_loader.get_polars_schema(table_name)
 
         def canonical_fn(
             df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
         ) -> pl.LazyFrame:
             df = to_canonical_columns(df, columns, renames, cdm_schema)
+            if listed := table_placeholder_cols.get(table_name):
+                count_placeholder_values(table_name, df, listed)
+                df = null_placeholders(df, listed, placeholder_values)
             return base_fn(df, concept_df, person_df)
 
         functions[table_name] = canonical_fn
@@ -643,6 +846,27 @@ def main(cfg: DictConfig) -> None:
 
         return fn
 
+    def datetime_source_cols(table_name: str) -> list[str]:
+        targets = list(table_datetime_cols[table_name])
+        if prefix := END_BEFORE_START_TABLES.get(table_name):
+            targets += [f"{prefix}_start_datetime", f"{prefix}_end_datetime"]
+        return [f"{t}_source" for t in dict.fromkeys(targets)]
+
+    def wrap_with_datetime_cols(base_fn, table_name: str):
+        def fn(
+            df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
+        ) -> pl.LazyFrame:
+            df = take_datetime_cols(df, table_datetime_cols[table_name])
+            # Right before the end-before-start correction, so the end's source tells what it did.
+            df = datetime_sources(
+                df,
+                table_datetime_cols[table_name],
+                END_BEFORE_START_TABLES.get(table_name),
+            )
+            return base_fn(df, concept_df, person_df)
+
+        return fn
+
     # Per table, the rows whose end preceded their start: (end time before the start, end date before it).
     end_before_start_counts: dict[str, tuple[int, int]] = {}
 
@@ -652,6 +876,12 @@ def main(cfg: DictConfig) -> None:
         def fn(
             df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
         ) -> pl.LazyFrame:
+            if limit > 0:
+                # Only the sampled persons' rows are converted (`join_concept` keeps them): count and correct
+                # those, not the whole table.
+                df = df.with_columns(pl.col(SUBJECT_ID).cast(pl.Int64)).join(
+                    person_df.select(SUBJECT_ID), on=SUBJECT_ID, how="semi"
+                )
             n_time, n_date = count_end_before_start(df, prefix)
             done_time, done_date = end_before_start_counts.get(table_name, (0, 0))
             end_before_start_counts[table_name] = (
@@ -674,6 +904,65 @@ def main(cfg: DictConfig) -> None:
                 f"{table_name}: {n_date:,} rows end on a date before their start date; their end is placed at "
                 f"their start."
             )
+
+    # Per table and listed milestone, the rows whose milestone preceded their start.
+    milestones_before_start_counts: dict[str, dict[str, int]] = {}
+
+    def wrap_with_null_milestones_before_start(base_fn, table_name: str):
+        start, milestones = table_milestones[table_name]
+        start_of_day = table_name in VISIT_TABLES
+
+        def fn(
+            df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
+        ) -> pl.LazyFrame:
+            counts = milestones_before_start_counts.setdefault(table_name, {})
+            for c, n in count_milestones_before_start(
+                df, start, milestones, start_of_day
+            ).items():
+                counts[c] = counts.get(c, 0) + n
+            return base_fn(
+                null_milestones_before_start(df, start, milestones, start_of_day),
+                concept_df,
+                person_df,
+            )
+
+        return fn
+
+    # Per table (or lookup) and column, the placeholders nulled (`placeholder_values`, `placeholder_ids`).
+    placeholder_counts: dict[str, dict[str, int]] = {}
+
+    def count_placeholder_values(
+        table_name: str,
+        df: pl.LazyFrame,
+        columns: Iterable[str],
+        id_column: str | None = None,
+    ) -> None:
+        counts = placeholder_counts.setdefault(table_name, {})
+        for c, n in count_placeholders(
+            df, columns, placeholder_values, id_column, placeholder_ids
+        ).items():
+            counts[c] = counts.get(c, 0) + n
+
+    def log_placeholders(table_name: str, id_column: str | None = None) -> None:
+        for c, n in placeholder_counts.pop(table_name, {}).items():
+            if c == id_column:
+                logger.info(
+                    f"{table_name}: {n:,} rows have a placeholder {c} (placeholder_ids) and are left out."
+                )
+            else:
+                logger.info(
+                    f"{table_name}: {n:,} values of {c} are placeholders (placeholder_values), nulled."
+                )
+
+    def log_milestones_before_start(table_name: str) -> None:
+        for c, n in milestones_before_start_counts.pop(table_name, {}).items():
+            if n:
+                logger.warning(
+                    f"{table_name}: {n:,} rows have a {c} before their start; it is treated as unknown (nulled), so "
+                    "it gives no event."
+                )
+            else:
+                logger.info(f"{table_name}: no row has a {c} before its start.")
 
     def wrap_with_datetime_resolver(
         base_fn,
@@ -774,9 +1063,28 @@ def main(cfg: DictConfig) -> None:
         batch_input_rows=int(cfg["pre_meds_batch_input_rows"]),
     )
 
+    if reference_source_values is not None:
+        # Every table's list, also of the tables this input lacks, so that this build records the reference's.
+        for table in reference_source_values["table"].unique().sort():
+            write_reference_source_values(
+                reference_source_values, source_values_fp(table), table
+            )
+
     # Decisions of an earlier `auto` run describe that run's tables only.
     (MEDS_input_dir / DECISIONS_FILE).unlink(missing_ok=True)
-    if midnight_is_unknown_time == "auto":
+    if midnight_is_unknown_time == "auto" and reference is not None:
+        # The reference's decisions, verbatim: profiling this input would judge a subset's few rows on their own.
+        from .reference import describe_reference_rules, rules_from_decisions
+
+        midnight_rules = rules_from_decisions(reference.midnight_decisions)
+        write_decisions(MEDS_input_dir, reference.midnight_decisions)
+        logger.info(
+            "midnight_is_unknown_time=auto, with the reference's decisions (a type concept it did not judge takes "
+            "its column's decision; a column it did not judge keeps its midnights):"
+        )
+        for line in describe_reference_rules(midnight_rules):
+            logger.info(f"  {line}")
+    elif midnight_is_unknown_time == "auto":
         midnight_rules = decide_unknown_midnights(
             OMOP_input_dir,
             MEDS_input_dir,
@@ -793,6 +1101,7 @@ def main(cfg: DictConfig) -> None:
         do_overwrite=cfg.do_overwrite,
         OMOP_input_dir=OMOP_input_dir,
         limit=limit,
+        limit_seed=limit_seed,
         schema_loader=schema_loader,
         join_on_visit=cfg.join_on_visit,
         null_midnights=lambda df: null_midnights(df, "death"),
@@ -816,6 +1125,25 @@ def main(cfg: DictConfig) -> None:
             bool(cfg.prefer_source),
             source_value_lookup_fp,
         )
+
+    def without_placeholders(table: str, df: pl.LazyFrame) -> pl.LazyFrame:
+        """A provider or care_site table (a lookup, or as written for the spec) without the rows whose ID is one
+        of `placeholder_ids` (a site's dummy row), and with its text values that are `placeholder_values` nulled:
+        events joined to it get no value. Counted and logged. As is when neither is set."""
+        if not (placeholder_values or placeholder_ids):
+            return df
+        id_column = f"{table}_id"
+        # Its text columns, not IDs, which a CSV input has as strings too.
+        text = [
+            c
+            for c, t in df.collect_schema().items()
+            if t == pl.String and not c.endswith("_id")
+        ]
+        count_placeholder_values(table, df, text, id_column)
+        log_placeholders(table, id_column)
+        if placeholder_ids:
+            df = df.filter(~is_placeholder_id(id_column, placeholder_ids))
+        return null_placeholders(df, text, placeholder_values)
 
     # Cache care_site lookup once per run; False means unavailable and skip subsequent attempts.
     care_site_lookup: pl.LazyFrame | bool | None = None
@@ -849,7 +1177,9 @@ def main(cfg: DictConfig) -> None:
                 care_site_lookup = False
                 return table_df.with_columns(care_site_name=pl.col("care_site_id"))
 
-            care_site_lookup = loaded.select(["care_site_id", "care_site_name"])
+            care_site_lookup = without_placeholders(
+                "care_site", loaded.select(["care_site_id", "care_site_name"])
+            )
 
         return table_df.join(care_site_lookup, on="care_site_id", how="left")
 
@@ -872,8 +1202,20 @@ def main(cfg: DictConfig) -> None:
                 specialty_lookup = False
             else:
                 # One row per provider, joined to every batch of the large event tables: read it once.
+                if placeholder_values or placeholder_ids:
+                    count_placeholder_values(
+                        "provider",
+                        provider_df,
+                        ["specialty_source_value"],
+                        "provider_id",
+                    )
+                    log_placeholders("provider", "provider_id")
                 specialty_lookup = (
-                    provider_specialty_lookup(provider_df, concept_df).collect().lazy()
+                    provider_specialty_lookup(
+                        provider_df, concept_df, placeholder_values, placeholder_ids
+                    )
+                    .collect()
+                    .lazy()
                 )
         if (
             not on
@@ -906,12 +1248,163 @@ def main(cfg: DictConfig) -> None:
             "the guard would move."
         )
     visit_end_lookup: pl.LazyFrame | bool | None = None
+    # Such rows of a visit without an end (an admission still ongoing at export) cannot be moved to it: kept at
+    # their time by default (`keep`), placed at the time their table was queried from the source database
+    # (`query_time`), or left out (`drop`); see `open_visit_known_at_end`. With `open_visit_stale_days`, a visit
+    # without an end that started long before the query time is a data error: its end is its last event.
+    open_visit_mode = str(cfg.get("open_visit_known_at_end", "keep")).lower()
+    if open_visit_mode not in OPEN_VISIT_MODES:
+        raise ValueError(
+            f"open_visit_known_at_end must be one of {OPEN_VISIT_MODES}, not {open_visit_mode!r}."
+        )
+    stale_days = cfg.get("open_visit_stale_days")
+    stale_days = None if stale_days in (None, "") else int(stale_days)
+    if stale_days is not None and stale_days < 0:
+        raise ValueError(
+            f"open_visit_stale_days must be a number of days >= 0 or null, not {stale_days}."
+        )
+    handles_open_visits = open_visit_mode != "keep" or stale_days is not None
+    if handles_open_visits and not leak_guard_rules:
+        logger.warning(
+            f"open_visit_known_at_end={open_visit_mode} and open_visit_stale_days={stale_days} apply only with "
+            "billing_leak_guard on: no row of a visit without an end is moved or left out."
+        )
+        handles_open_visits = False
+    query_times: QueryTimes | None = None
+    if handles_open_visits and (
+        open_visit_mode == "query_time" or stale_days is not None
+    ):
+        query_times = resolve_query_times(
+            cfg.get("query_time"),
+            dict.fromkeys(
+                [Path(cfg.raw_input_dir), find_omop_root(Path(cfg.raw_input_dir))]
+            ),
+            cfg.get("dataset_version"),
+        )
+        if query_times is None:
+            needs = (
+                "open_visit_known_at_end=query_time"
+                if open_visit_mode == "query_time"
+                else "open_visit_stale_days"
+            )
+            raise ValueError(
+                f"{needs} needs the time the input was queried from its source database: set the omop_pre_meds "
+                f"option query_time (an ISO datetime in the data's local time, or now), export with a {MANIFEST_FILE} "
+                "(tables.<table>.queried_until), or name the build by its export date (dataset_version=YYYY-MM-DD)."
+            )
+    # Visits without an end whose rows `open_visit_known_at_end` places (not stale), and the substitute ends of
+    # the stale ones (`visit_occurrence_id`, `_visit_end`): read once, with the visits' ends.
+    open_visit_ids: pl.Series | None = None
+    stale_visit_ends: pl.DataFrame | None = None
+    open_visits_fp = MEDS_input_dir / OPEN_VISITS_FILE
+    # A partial run's earlier tables are not converted again: their counts stay.
+    open_visit_record: dict[str, Any] = (
+        json.loads(open_visits_fp.read_text())
+        if handles_open_visits and open_visits_fp.is_file()
+        else {}
+    )
+    open_visit_rows: dict[str, dict[str, int]] = open_visit_record.setdefault(
+        "rows", {}
+    )
+    if not handles_open_visits:
+        open_visits_fp.unlink(missing_ok=True)
 
-    def maybe_move_to_visit_end(table_df: pl.LazyFrame) -> pl.LazyFrame:
-        """`move_to_visit_end` with the visits' ends, if `billing_leak_guard` is on and there is a visit table."""
+    def stale_last_events(stale: pl.DataFrame, end_dtype: pl.DataType) -> pl.DataFrame:
+        """The substitute end of each stale visit without an end: the latest of its start and its last event in
+        the converted tables with a visit (`last_event_times`), at most the visit table's query time. One
+        streaming pass over those tables' visit and date columns, only when some visit is stale."""
+        ids = stale.get_column(ADMISSION_ID)
+        parts = [
+            stale.select(ADMISSION_ID, pl.col("_visit_start").alias("_last_event"))
+        ]
+        for fp in all_fps:
+            table = table_name_from_path(fp)
+            if (
+                table not in functions
+                or table in off_tables
+                or table == "visit_occurrence"
+            ):
+                continue
+            for batch in data_loader.iter_table_batches(table, fp):
+                last = last_event_times(
+                    take_datetime_cols(
+                        null_midnights(batch, table), table_datetime_cols.get(table, {})
+                    ),
+                    ids,
+                )
+                if last is None:
+                    break
+                parts.append(last.collect(engine="streaming"))
+        cap, _ = query_times.for_table("visit_occurrence")
+        return (
+            pl.concat(parts)
+            .group_by(ADMISSION_ID)
+            .agg(pl.col("_last_event").max())
+            .drop_nulls("_last_event")
+            .select(
+                ADMISSION_ID,
+                pl.min_horizontal("_last_event", pl.lit(cap))
+                .cast(end_dtype)
+                .alias("_visit_end"),
+            )
+        )
+
+    def read_open_visits(
+        corrected_visits: pl.LazyFrame, end_dtype: pl.DataType
+    ) -> None:
+        """Split the visits without an end into the stale ones (`stale_visit_ends`) and the rest
+        (`open_visit_ids`)."""
+        nonlocal open_visit_ids, stale_visit_ends
+        # One small frame of the visits without an end, read once.
+        open_df = open_visits(corrected_visits).collect(engine="streaming")
+        n_stale = 0
+        if stale_days is not None:
+            cutoff = query_times.for_table("visit_occurrence")[0] - timedelta(
+                days=stale_days
+            )
+            open_visit_record.setdefault("query_times", {}).update(
+                query_times.record(["visit_occurrence"])
+            )
+            is_stale = (pl.col("_visit_start") < cutoff).fill_null(False)
+            stale = open_df.filter(is_stale)
+            open_df = open_df.filter(~is_stale)
+            n_stale = stale.height
+            if n_stale:
+                stale_visit_ends = stale_last_events(stale, end_dtype)
+            logger.info(
+                f"open_visit_stale_days={stale_days}: {n_stale:,} visits without an end started before {cutoff} "
+                "and are taken as missing their end: the rows known only at their end are moved to the visit's "
+                "last event."
+            )
+        open_visit_ids = open_df.get_column(ADMISSION_ID)
+        open_visit_record["visits"] = {
+            "without_end": open_df.height + n_stale,
+            "stale": n_stale,
+        }
+        if open_visit_mode != "keep":
+            where = (
+                "placed at the time their table was queried"
+                if open_visit_mode == "query_time"
+                else "left out"
+            )
+            logger.info(
+                f"open_visit_known_at_end={open_visit_mode}: {open_df.height:,} visits have no end; the rows known "
+                f"only at their end are {where}."
+            )
+
+    def maybe_move_to_visit_end(
+        table: str, table_df: pl.LazyFrame
+    ) -> tuple[pl.LazyFrame, pl.LazyFrame | None]:
+        """`move_to_visit_end` with the visits' ends, if `billing_leak_guard` is on and there is a visit table, and
+        the copy keys of the rows it can move, taken before it moves them (`billing_copy_keys`; None if the guard
+        moves nothing in the table): a row without a visit with one of these keys is dropped once the table is
+        written (`drop_billing_copies_from_files`). The rows it would move but whose visit has no end
+        (`open_visit_placement`) go to their visit's last event if it is stale (`open_visit_stale_days`), else to
+        their table's query time (`open_visit_known_at_end=query_time`), are left out (`drop`) or keep their time
+        (`keep`), counted in `open_visit_rows`."""
         nonlocal visit_end_lookup
         if not leak_guard_rules or visit_end_lookup is False:
-            return table_df
+            return table_df, None
         if visit_end_lookup is None:
             visit_fp = get_table_path(OMOP_input_dir, "visit_occurrence")
             visit_df = data_loader.load_table(visit_fp) if visit_fp else None
@@ -920,25 +1413,108 @@ def main(cfg: DictConfig) -> None:
                     "billing_leak_guard: no visit_occurrence table, so no row is moved to its visit's end."
                 )
                 visit_end_lookup = False
-                return table_df
-            # The visits' ends as their end events have them: unknown midnights nulled and an end before the start
-            # corrected, as for the visit_occurrence rows themselves.
-            visit_end_lookup = visit_ends(
-                correct_end_before_start(
+                return table_df, None
+            # The visits' ends as their end events have them: unknown midnights nulled, the site's
+            # `start_datetime_cols` and `end_datetime_cols` taken, and an end before the start corrected, as for the
+            # visit_occurrence rows themselves.
+            corrected_visits = correct_end_before_start(
+                take_datetime_cols(
                     null_midnights(visit_df, "visit_occurrence"),
-                    END_BEFORE_START_TABLES["visit_occurrence"],
-                )
+                    table_datetime_cols.get("visit_occurrence", {}),
+                ),
+                END_BEFORE_START_TABLES["visit_occurrence"],
             )
-        return move_to_visit_end(table_df, visit_end_lookup, leak_guard_rules)
+            visit_end_lookup = visit_ends(corrected_visits)
+            if handles_open_visits:
+                read_open_visits(
+                    corrected_visits, visit_end_lookup.collect_schema()["_visit_end"]
+                )
+        copy_keys = billing_copy_keys(table_df, leak_guard_rules)
+        ends = visit_end_lookup
+        has_open = open_visit_ids is not None and len(open_visit_ids) > 0
+        placement = (
+            open_visit_placement(
+                table_df.collect_schema(),
+                open_visit_ids if open_visit_mode != "keep" else None,
+                None
+                if stale_visit_ends is None
+                else stale_visit_ends.get_column(ADMISSION_ID),
+                leak_guard_rules,
+            )
+            if (has_open and open_visit_mode != "keep") or stale_visit_ends is not None
+            else None
+        )
+        if placement is not None:
+            # One more streaming pass, only when some visit has no end.
+            n_open, n_stale = (
+                table_df.select(
+                    (placement == "open").sum().alias("open"),
+                    (placement == "stale_last_event").sum().alias("stale"),
+                )
+                .collect(engine="streaming")
+                .row(0)
+            )
+            counts = open_visit_rows.setdefault(table, {})
+            if n_stale:
+                counts["stale_last_event"] = counts.get("stale_last_event", 0) + int(
+                    n_stale
+                )
+                ends = pl.concat(
+                    [ends, stale_visit_ends.lazy()], how="vertical_relaxed"
+                )
+            if n_open:
+                counts[open_visit_mode] = counts.get(open_visit_mode, 0) + int(n_open)
+                if open_visit_mode == "drop":
+                    table_df = table_df.filter((placement != "open").fill_null(True))
+                else:
+                    qt, _ = query_times.for_table(table)
+                    ends = pl.concat(
+                        [
+                            ends,
+                            pl.LazyFrame({ADMISSION_ID: open_visit_ids}).with_columns(
+                                pl.lit(qt)
+                                .cast(ends.collect_schema()["_visit_end"])
+                                .alias("_visit_end")
+                            ),
+                        ],
+                        how="vertical_relaxed",
+                    )
+                    open_visit_record.setdefault("query_times", {}).update(
+                        query_times.record([table])
+                    )
+            if not counts:
+                open_visit_rows.pop(table)
+        return (
+            move_to_visit_end(table_df, ends, leak_guard_rules),
+            copy_keys,
+        )
 
-    def join_event_context(table: str, table_df: pl.LazyFrame) -> pl.LazyFrame:
+    def log_open_visit_rows(table: str) -> None:
+        if not handles_open_visits:
+            return
+        for where, n in open_visit_rows.get(table, {}).items():
+            what = {
+                "query_time": "placed at the time the table was queried",
+                "drop": "left out",
+                "stale_last_event": "moved to the last event of their stale visit",
+            }[where]
+            logger.info(
+                f"{table}: {n:,} rows known only at their visit's end whose visit has no end {what}."
+            )
+        open_visits_fp.write_text(json.dumps(open_visit_record))
+
+    def join_event_context(
+        table: str, table_df: pl.LazyFrame
+    ) -> tuple[pl.LazyFrame, pl.LazyFrame | None]:
         """Context the spec reads beyond the table's own columns. Every table gets `record_type`. A visit or
         visit_detail table gets its care site's name and its provider's specialty (`visit_specialty`), the other
         `PROVIDER_TABLES` the specialty of the event's own provider (`provider_specialty`). With
-        `billing_leak_guard`, the rows of the other tables known only at their visit's end are moved there. A device
+        `billing_leak_guard`, the rows of the other tables known only at their visit's end are moved there, and the
+        copy keys of those with a visit are returned too (else None; see `maybe_move_to_visit_end`). A device
         exposure's quantity goes to its start or its end (`split_value_at_end`). A CDM 5.3 procedure has a null end.
         `person` gets each person's birth time and gender as the persons kept have them (`get_patient_link`), for
         the spec's MEDS_BIRTH and GENDER events."""
+        copy_keys = None
         table_df = add_record_type(table_df, concept_df if record_type else None)
         if table == "person":
             # One row per person: a person with several death rows repeats in the persons kept.
@@ -962,7 +1538,7 @@ def main(cfg: DictConfig) -> None:
                     {"visit_specialty": "provider_specialty"},
                     cfg["provider_specialty"],
                 )
-            table_df = maybe_move_to_visit_end(table_df)
+            table_df, copy_keys = maybe_move_to_visit_end(table, table_df)
         if table in VALUE_AT_END_TABLES:
             # After the leak guard, which can move the start and end.
             table_df = split_value_at_end(table_df, *VALUE_AT_END_TABLES[table])
@@ -975,7 +1551,57 @@ def main(cfg: DictConfig) -> None:
                 for c, dtype in PROCEDURE_END_COLUMNS.items()
                 if c not in schema
             )
-        return table_df
+        return table_df, copy_keys
+
+    def drop_visitless_copies(
+        table: str, parts: list[Path], linked_keys: list[Path], work_dir: Path
+    ) -> list[Path]:
+        """With `billing_leak_guard`, drops from the written `parts` of `table` each row known only at its visit's
+        end that has no visit and copies such a row with a visit (same person, time of its first event and code;
+        `drop_billing_copies_from_files`): its original is moved to the visit's end, and the copy would stay before
+        it. FEMR up to June 2024, behind EHRSHOT and INSPECT, drops these copies too. Returns the parts left with
+        rows; the others are deleted."""
+        if not linked_keys:
+            return parts
+        dropped = drop_billing_copies_from_files(
+            parts, linked_keys, leak_guard_rules, work_dir, row_group_size=128_000
+        )
+        if dropped:
+            logger.info(
+                f"billing_leak_guard: dropped {dropped:,} rows of {table} without a visit that copy a row with a "
+                "visit (same person, time and code), which is moved to its visit's end."
+            )
+        kept = []
+        for fp in parts:
+            if pq.ParquetFile(fp).metadata.num_rows:
+                kept.append(fp)
+            else:
+                fp.unlink()
+        return kept
+
+    def write_dropping_visitless_copies(
+        table: str, df: pl.LazyFrame, copy_keys: pl.LazyFrame, out_fp: Path
+    ) -> int:
+        """`sink_parquet_atomic(df, out_fp, skip_empty=True)`, without the rows `drop_visitless_copies` drops: the
+        table and its copy keys are written in one pass, the copies dropped before `out_fp` is published."""
+        work_dir = out_fp.parent / f".{table}_billing_copies"
+        shutil.rmtree(work_dir, ignore_errors=True)
+        work_dir.mkdir(parents=True)
+        # Staged under the output's name, outside the Parquet globs until it is complete and published.
+        staged, keys_fp = work_dir / out_fp.name, work_dir / "keys.parquet"
+        pl.collect_all(
+            [
+                df.sink_parquet(staged, row_group_size=128_000, lazy=True),
+                copy_keys.sink_parquet(keys_fp, lazy=True),
+            ]
+        )
+        rows = 0
+        if pq.ParquetFile(staged).metadata.num_rows:
+            for fp in drop_visitless_copies(table, [staged], [keys_fp], work_dir):
+                rows = pq.ParquetFile(fp).metadata.num_rows
+                fp.replace(out_fp)
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return rows
 
     def write_through(table: str, columns: list[str], keys: list[list[str]]) -> None:
         """Write a table the spec reads but no preprocessor produces, typically a join target (provider,
@@ -997,6 +1623,8 @@ def main(cfg: DictConfig) -> None:
         df = df.select(columns or cs.all()).with_columns(
             pl.col(c).cast(pl.Int64) for c in ids
         )
+        if table in ("provider", "care_site"):
+            df = without_placeholders(table, df)
         out_fp = MEDS_input_dir / f"{table}.parquet"
         sink_parquet_atomic(df, out_fp)
         logger.info(f"Wrote {table} as read, for the spec: columns {columns or 'all'}.")
@@ -1059,6 +1687,8 @@ def main(cfg: DictConfig) -> None:
             source_value_fallback
             and source_value_cols
             and (values_fp := source_values_fp(tbl_prefix)) is not None
+            # With a reference, its lists are written above.
+            and reference_source_values is None
         ):
             write_frequent_source_values(
                 data_loader.iter_table_batches(tbl_prefix, in_fp),
@@ -1086,6 +1716,10 @@ def main(cfg: DictConfig) -> None:
             temp_out_dir.mkdir(parents=True, exist_ok=True)
 
             written_parts: list[Path] = []
+            # The copy keys of each batch (`drop_visitless_copies`), outside the parts' directory.
+            keys_dir = out_fp.parent / f".{tbl_prefix}_billing_copies"
+            shutil.rmtree(keys_dir, ignore_errors=True)
+            linked_keys: list[Path] = []
             batch_iter = data_loader.iter_table_batches(tbl_prefix, in_fp)
             estimated_batches = data_loader.estimate_batches(in_fp)
 
@@ -1100,19 +1734,35 @@ def main(cfg: DictConfig) -> None:
                 ),
                 start=1,
             ):
-                processed_df = join_event_context(
+                processed_df, copy_keys = join_event_context(
                     tbl_prefix, fn(df, concept_df, patient_df)
                 )
 
                 processed_df = processed_df.with_columns(table_name=pl.lit(tbl_prefix))
                 part_fp = temp_out_dir / f"part_{batch_idx:05d}.parquet"
-                processed_df.sink_parquet(part_fp, row_group_size=128_000)
+                sinks = [
+                    processed_df.sink_parquet(
+                        part_fp, row_group_size=128_000, lazy=True
+                    )
+                ]
+                if copy_keys is not None:
+                    # In the same pass as the part: the keys are taken before the leak guard moves the rows.
+                    keys_dir.mkdir(parents=True, exist_ok=True)
+                    linked_keys.append(keys_dir / f"part_{batch_idx:05d}.parquet")
+                    sinks.append(copy_keys.sink_parquet(linked_keys[-1], lazy=True))
+                pl.collect_all(sinks)
                 # A zero-row parquet file still has a footer, so check rows, not bytes: an all-empty table is
                 # then skipped like in the non-batched path below instead of being written as empty parts.
                 if part_fp.exists() and pq.ParquetFile(part_fp).metadata.num_rows > 0:
                     written_parts.append(part_fp)
                 elif part_fp.exists():
                     part_fp.unlink()
+
+            # Before the parts are published: a copy and its original may be in different batches.
+            written_parts = drop_visitless_copies(
+                tbl_prefix, written_parts, linked_keys, keys_dir
+            )
+            shutil.rmtree(keys_dir, ignore_errors=True)
 
             if not written_parts:
                 logger.warning(
@@ -1141,12 +1791,18 @@ def main(cfg: DictConfig) -> None:
                 )
                 continue
 
-            processed_df = join_event_context(
+            processed_df, copy_keys = join_event_context(
                 tbl_prefix, fn(df, concept_df, patient_df)
-            ).with_columns(table_name=pl.lit(tbl_prefix))
-            rows = sink_parquet_atomic(
-                processed_df, out_fp, row_group_size=128_000, skip_empty=True
             )
+            processed_df = processed_df.with_columns(table_name=pl.lit(tbl_prefix))
+            if copy_keys is None:
+                rows = sink_parquet_atomic(
+                    processed_df, out_fp, row_group_size=128_000, skip_empty=True
+                )
+            else:
+                rows = write_dropping_visitless_copies(
+                    tbl_prefix, processed_df, copy_keys, out_fp
+                )
             if not rows:
                 logger.warning(
                     f"Skipping {tbl_prefix} as it is empty after preprocessing (potentially due to filtering subjects)."
@@ -1158,6 +1814,9 @@ def main(cfg: DictConfig) -> None:
                 f"{str(out_fp.resolve())} in {datetime.now() - st}"
             )
         log_end_before_start(tbl_prefix)
+        log_milestones_before_start(tbl_prefix)
+        log_placeholders(tbl_prefix)
+        log_open_visit_rows(tbl_prefix)
 
     required = cfg.get("required_tables") or []
     for table in required:
@@ -1191,13 +1850,17 @@ def main(cfg: DictConfig) -> None:
             continue
         # The same steps as for a table with rows, on no rows, give the table its full pre-MEDS schema.
         empty = pl.LazyFrame(schema=table_schema.get_polars_schema(table))
-        processed_df = join_event_context(table, fn(empty, concept_df, patient_df))
+        processed_df, _ = join_event_context(table, fn(empty, concept_df, patient_df))
         sink_parquet_atomic(
             processed_df.with_columns(table_name=pl.lit(table)),
             MEDS_input_dir / f"{table}.parquet",
         )
         logger.info(f"Wrote {table} without rows, as the input has none or it is off.")
 
+    if handles_open_visits:
+        open_visits_fp.write_text(json.dumps(open_visit_record))
+    # The rewrites of tables with large footers are not read after pre-MEDS.
+    shutil.rmtree(rewritten_dir, ignore_errors=True)
     logger.info(
         f"Done! All dataframes processed and written to {str(MEDS_input_dir.resolve())}"
     )

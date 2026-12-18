@@ -74,6 +74,8 @@ def test_repeated_runs_keep_note_preferred_time_and_package_config(
 
     assert OmegaConf.to_container(premeds_cfg) == before
     assert all("preferred_time" in n.columns for n in notes)
+    # No event reads the text: it is left out of the pre-MEDS table unless note_text_output or a site spec needs it.
+    assert not any("note_text" in n.columns for n in notes)
     assert _sorted(notes[0]).equals(_sorted(notes[1]))  # row order is not deterministic
 
 
@@ -379,6 +381,43 @@ def test_limit_subjects_restricts_every_table(raw: Path, tmp_path: Path):
             assert set(pl.read_parquet(out)["person_id"]) <= persons, table
 
 
+def test_seeded_limit_subjects_keeps_all_events_of_the_sampled_persons_only(
+    raw: Path, tmp_path: Path
+):
+    everyone_raw = stage_local_demo_omop(tmp_path / "raw_everyone")
+    pre_meds_main(_cfg(everyone_raw, tmp_path / "everyone"))
+    _shard_as_parquet(raw, "observation", n_shards=3)
+
+    pre_meds_main(
+        _cfg(
+            raw,
+            tmp_path / "sample",
+            limit_subjects=20,
+            limit_subjects_seed=4,
+            pre_meds_chunked_tables=["observation", "note"],
+            **BATCH_EVERY_SHARD,
+        )
+    )
+
+    sample_dir = tmp_path / "sample" / "pre_MEDS"
+    sample = set(pl.read_parquet(sample_dir / "person.parquet")["person_id"])
+    first_rows = pl.read_csv(raw / "person.csv")["person_id"].head(20)
+    assert len(sample) == 20 and sample != set(first_rows)
+    # The observations are batched per shard; the notes go through the note time resolver.
+    for table, sample_fp in [
+        ("observation", sample_dir / "observation" / "*.parquet"),
+        ("note", sample_dir / "note.parquet"),
+        ("visit_occurrence", sample_dir / "visit_occurrence.parquet"),
+    ]:
+        everyone = pl.read_parquet(
+            tmp_path / "everyone" / "pre_MEDS" / f"{table}.parquet"
+        )
+        expected = everyone.filter(pl.col("person_id").is_in(list(sample)))
+        sampled = pl.read_parquet(sample_fp).select(expected.columns)
+        assert expected.height > 0, table
+        assert _sorted(sampled).equals(_sorted(expected)), table
+
+
 def test_unhandled_table_stays_visible_in_logs(raw: Path, tmp_path: Path, caplog):
     pl.DataFrame({"domain_id": ["Visit"], "domain_name": ["Visit"]}).write_csv(
         raw / "domain.csv"
@@ -539,15 +578,16 @@ def _meds_events(root: Path) -> pl.DataFrame:
     return read_events(root)
 
 
-def test_batched_pre_meds_output_converts_like_unbatched(tmp_path: Path):
+def test_batched_pre_meds_output_converts_like_unbatched(
+    tmp_path: Path, local_demo_run
+):
     # MEDS-Extract >= 0.7 only reads `<table>/*.parquet` or `<table>.parquet`; the pre-0.7 batched layout
     # (`<table>.parquet/`) made the whole run fail with "No source files found for prefix 'observation'".
-    unbatched_raw = stage_local_demo_omop(tmp_path / "raw_unbatched")
+    # Unbatched: the shared run of the same demo resources with the default options.
     batched_raw = stage_local_demo_omop(tmp_path / "raw_batched")
     _shard_as_parquet(batched_raw, "observation", n_shards=3)
 
     skip = "skip_stages=[sumeds_enrich]"
-    run_omop(tmp_path / "unbatched", unbatched_raw, skip)
     # Keep the pre-MEDS tables, which the spec deletes after a successful run by default.
     batching = [
         "cleanup_intermediates=false",
@@ -557,7 +597,7 @@ def test_batched_pre_meds_output_converts_like_unbatched(tmp_path: Path):
     run_omop(tmp_path / "batched", batched_raw, skip, overrides)
 
     assert (tmp_path / "batched" / PRE_MEDS_STAGE / "observation").is_dir()
-    unbatched = _meds_events(tmp_path / "unbatched")
+    unbatched = _meds_events(local_demo_run.out)
     batched = _meds_events(tmp_path / "batched")
     assert batched.height == unbatched.height > 0
     assert _sorted(batched).equals(_sorted(unbatched.select(batched.columns)))

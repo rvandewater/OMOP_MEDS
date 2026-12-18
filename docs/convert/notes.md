@@ -11,8 +11,8 @@ The [`note`](https://ohdsi.github.io/CommonDataModel/cdm54.html#note) table beco
 | `visit_occurrence_id` | the note's visit                                                                                                        |
 
 The note text (`note_text`) is **not** put into the MEDS events: join it back from your OMOP `note` table through
-`link_id` when a model needs it. Notes hold the most identifying text of an EHR; never print or log them
-from real data.
+`link_id`, or have the ETL write it next to the data with [`note_text_output`](#note-text-note_text_output). Notes
+hold the most identifying text of an EHR; never print or log them from real data.
 
 ## Leakage-safe note times
 
@@ -52,6 +52,38 @@ If your export names them differently, change the `datetime_resolver` in your co
 [custom configs tutorial](../tutorials/custom-config.md#change-the-pre-meds-table-configs)).
 `OMOP_MEDS.pre_meds_utils.build_preferred_event_datetime` implements the rule; see the
 [API reference](../api/OMOP_MEDS/pre_meds_utils.md).
+
+## Note text (`note_text_output`)
+
+By default the text never reaches the output, nor the pre-MEDS `note` table: `omop_pre_meds` keeps `note_text` only
+when something reads it (`note_text_output`, or a site spec whose `note` block reads `$note_text`), and logs
+`note_text not kept in pre-MEDS` otherwise. On a large export the text is most of the pre-MEDS output.
+
+With `note_text_output=true`, `omop_codes_metadata` writes, after the subject split, one file per data shard:
+
+```text
+OUTPUT_DIR/
+  data/<split>/<shard>.parquet      # the events
+  notes/<split>/<shard>.parquet     # the text of the note events of data/<split>/<shard>.parquet
+```
+
+```bash
+meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMOP_DIR \
+	"overrides=['++stage_cfg.note_text_output=true']"
+```
+
+Each row is one note event, in the order of its data shard: `subject_id`, `time` (the event's leakage-safe
+`preferred_time`), `link_id` (`note_id`), `code`, `note_title` and `note_text`, from the pre-MEDS note table joined
+on `link_id`. A subject's notes are in the same split and shard as their events, so a model reading them cannot mix
+splits. `metadata/dataset.json` records `note_text_output`, the rows written (`note_texts_written`) and those
+without text (`notes_without_text`). The text is read from the pre-MEDS table before it is cleaned up, so it needs
+a whole run, not a rerun of `omop_codes_metadata` alone after a cleaned-up run.
+
+!!! warning "notes/ holds identifying text"
+
+    Protect the `notes/` folder like the OMOP export itself: do not share it with the de-identified events, and
+    keep it out of version control and logs. The text is also on disk in the pre-MEDS `note` table during the run
+    (until `cleanup_intermediates` removes it).
 
 ## Concepts extracted from notes (`note_nlp`)
 

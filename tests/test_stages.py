@@ -19,6 +19,7 @@ import polars as pl
 import pytest
 from meds import DatasetMetadataSchema
 from MEDS_extract.config import MessyConfig
+from MEDS_extract.download.spec import source_from_config
 from omegaconf import OmegaConf
 from helpers import stage_local_demo_omop
 from omop_run import _pipeline_log, run_omop
@@ -50,10 +51,9 @@ def raw(tmp_path_factory) -> Path:
 
 
 @pytest.fixture(scope="module")
-def plain_cohort(tmp_path_factory, raw: Path) -> Path:
-    cohort = tmp_path_factory.mktemp("plain") / "MEDS_cohort"
-    run_omop(cohort, raw, "skip_stages=[sumeds_enrich]")
-    return cohort
+def plain_cohort(local_demo_run) -> Path:
+    """The ETL over the same demo resources as `raw`, with the default options (shared)."""
+    return local_demo_run.out
 
 
 def _events(cohort: Path) -> pl.DataFrame:
@@ -183,6 +183,13 @@ def test_demo_download_layout_and_missing_tables_convert(
     assert codes["description"].is_not_null().sum() > 0
 
 
+def test_demo_source_builds_with_its_retry_budget():
+    """MEDS-Extract passes a source entry's keys to its backend: a key it does not take fails only at download."""
+    (entry,) = OmegaConf.to_container(OmegaConf.load(EVENT_CFG).sources.demo)
+    assert entry["max_attempts"] == 8
+    source_from_config(entry).close()
+
+
 # Synthetic OMOP metadata tables (no real source).
 CDM_SOURCE = (
     "cdm_source_name,cdm_source_abbreviation,cdm_release_date,cdm_version,vocabulary_version\n"
@@ -228,6 +235,7 @@ def test_pre_stage_records_the_run_not_the_package_defaults(
         tables,
         stage_cfg={
             "prefer_source": True,
+            "limit_subjects_seed": 7,
             "tables_to_ignore": [t for t in ignored if t != "cost"] + ["specimen"],
         },
         stages=["omop_pre_meds", {"split_and_shard_subjects": split_overrides}],
@@ -239,6 +247,7 @@ def test_pre_stage_records_the_run_not_the_package_defaults(
         "omop_version": "5.4",
         "prefer_source": True,
         "join_on_visit": False,
+        "limit_subjects_seed": 7,
         "tables_to_ignore_added": ["specimen"],
         "tables_to_ignore_removed": ["cost"],
         "tables_converted": ["death", "person"],
@@ -549,6 +558,7 @@ def test_provenance_is_recorded_keeping_the_other_keys_idempotently(tmp_path: Pa
         "meds_transforms_version": version("MEDS_transforms"),
         "athena_fallback": True,
         "visit_specialty_on_all_events": False,
+        "visit_columns_on_all_events": [],
         "columns_left_out": [],
     }
     assert sorted(p.name for p in fp.parent.iterdir()) == ["dataset.json"]
@@ -566,6 +576,7 @@ def test_provenance_without_settings_records_the_versions(tmp_path: Path, caplog
         "meds_transforms_version",
         "athena_fallback",
         "visit_specialty_on_all_events",
+        "visit_columns_on_all_events",
         "columns_left_out",
     }
 

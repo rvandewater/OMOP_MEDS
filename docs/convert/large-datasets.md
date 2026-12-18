@@ -6,13 +6,33 @@ Try a run on a few persons first (`++stage_cfg.limit_subjects=50`, see [Debug on
 
 ## Where the time and memory go
 
-| Stage                                                          | Work                                                              | Scales with                                           |
-| -------------------------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------- |
-| `omop_pre_meds`                                                | joins every table to its concepts, one table at a time, streaming | the largest table; [batching](#batching-large-tables) |
-| `convert_to_parquet` ... `merge_to_MEDS_cohort` (MEDS-Extract) | rewrites the tables, shards them by subject and builds the events | subjects per shard; [workers](#parallel-workers)      |
-| `omop_codes_metadata`, `sumeds_enrich`                         | one row per code                                                  | the number of distinct codes                          |
+| Stage                                                          | Work                                                              | Scales with                                                                              |
+| -------------------------------------------------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `omop_pre_meds`                                                | joins every table to its concepts, one table at a time, streaming | the largest table; [batching](#batching-large-tables)                                    |
+| `convert_to_parquet` ... `merge_to_MEDS_cohort` (MEDS-Extract) | rewrites the tables, shards them by subject and builds the events | subjects per shard; [workers](#parallel-workers)                                         |
+| `omop_codes_metadata`                                          | one rewrite of each data shard; one row per code                  | the data shards, [in parallel](#rewriting-the-data-shards); the number of distinct codes |
+| `sumeds_enrich`                                                | one row per code                                                  | the number of distinct codes                                                             |
 
-The OMOP stages run as a single process; MEDS-Extract's stages can run in parallel.
+`omop_pre_meds` and `sumeds_enrich` run as a single process; MEDS-Extract's stages can run in parallel, and
+`omop_codes_metadata` rewrites the data shards in parallel on its own.
+
+### Rewriting the data shards
+
+`omop_codes_metadata` rewrites every data shard once, to give every event of a visit the visit's columns
+(`visit_specialty_on_all_events`, `visit_columns_on_all_events`) and to leave out the columns of options that are
+off (found empty from the Parquet footers, without reading the data). It needs no setting:
+
+- **Workers**: shards are rewritten in worker processes, largest first, as many as fit in the job's CPUs and in
+    65% of its memory (LSF's `LSB_DJOB_NUMPROC`, SLURM's variables, the cgroup's limits and CPU affinity, as the
+    [pre-check](precheck.md) detects them), each with its share of the CPUs as `POLARS_MAX_THREADS`. Fewer run at
+    once when a worker's measured peak memory shows they do not fit, and a killed worker (out of memory) halves
+    them. The log says what it chose, e.g.
+    `omop_codes_metadata: 1298 data shards, 412 already done, 886 to rewrite: 8 workers (8 CPUs LSB_DJOB_NUMPROC, ...)`.
+- **Resume**: each shard done is recorded in `$MEDS_DIR/omop_codes_metadata/data_shards.jsonl`. When the job is
+    killed during the stage, rerunning the same command skips the shards already rewritten; other settings start
+    over.
+
+The output is the same with any number of workers.
 
 ## Batching large tables
 
@@ -33,10 +53,12 @@ caution.
     row budget.
 - `auto` uses `by_rows` when `pre_meds_batch_input_rows` is above 0, else `by_shards` when
     `pre_meds_batch_size_shards` is above 1, else `per_shard`. With the defaults it is `by_rows`.
-- Batching needs a **directory of Parquet shards**: row counts come from the Parquet footers. Single files are
-    read as one table. In a directory with both formats, CSV shards take precedence and are read as one table.
-    Convert large CSV tables to Parquet shards first (see [Input files](input-formats.md)).
-- Shards are never split, so very large shards still form one batch: re-shard them if one does not fit in memory.
+- Batching needs **Parquet** input: row counts come from the Parquet footers. In a directory with both formats, CSV
+    shards take precedence and are read as one table. Convert large CSV tables to Parquet first (see
+    [Input files](input-formats.md)).
+- A file with more rows than `pre_meds_batch_input_rows`, a single-file table (as a Redivis download writes each
+    table) or a large shard, is read in consecutive row ranges of that many rows, each a batch. Without a row budget, a
+    single-file table uses `pre_meds_batching_row_threshold` rows per range and shards are not split.
 
 ```bash
 meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMOP_DIR \
@@ -44,6 +66,20 @@ meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMO
 ```
 
 Batching does not change the output, so the batching options are not recorded in `dataset.json`.
+
+A file written in many small row groups has a large Parquet footer (INSPECT's `measurement.parquet`: 140,000 row
+groups, a 358 MiB footer). Reading it costs several times its footer in memory, once per row range, whatever the
+batch size, and that memory stays in use for the rest of pre-MEDS. So pre-MEDS first rewrites a single-file table
+whose footer is above 64 MB with larger row groups, in a child process whose memory is returned when it exits,
+reads the rewrite, and deletes it when done (`pre_meds_rewrite_large_footers: false` turns this off). On INSPECT,
+the rewrite of `measurement` (footer 358 MiB to 4.6 MiB) takes 16 s with a 1.9 GB peak, and until
+`condition_occurrence` is written the peak falls from 10.2 GB to 7.3 GB and the time from 68 s to 34 s. It needs
+disk space for a copy of the table in the pre-MEDS directory. A shard with a large footer is not rewritten (pre-MEDS
+warns); rewrite it once yourself:
+
+```bash
+python -c "import polars as pl; pl.scan_parquet('part-0.parquet').sink_parquet('part-0_new.parquet')"
+```
 
 ## Subjects per shard
 
