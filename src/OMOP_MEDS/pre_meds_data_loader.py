@@ -1,4 +1,8 @@
 import logging
+import os
+import subprocess
+import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Iterable, Iterator, NamedTuple
@@ -18,6 +22,10 @@ FOOTER_READ_THREADS = 32
 # A file read in row ranges decodes its Parquet footer again for every range. A footer this large (a file written in
 # many small row groups) costs several times its size in memory per range, whatever the batch size: warn about it.
 LARGE_FOOTER_BYTES = 64 * 2**20
+# Rewrites one Parquet file with polars' default row groups, in a child process (see `rewrite_large_footers`).
+_REWRITE = (
+    "import sys, polars as pl; pl.scan_parquet(sys.argv[1]).sink_parquet(sys.argv[2])"
+)
 
 
 class RowRange(NamedTuple):
@@ -47,6 +55,81 @@ def footer_bytes(path: Path) -> int | None:
     except OSError:
         return None
     return int.from_bytes(tail[:4], "little") if tail[4:] == b"PAR1" else None
+
+
+def rewrite_large_footers(
+    omop_dir: Path, view_dir: Path, tables: Iterable[str]
+) -> Path:
+    """`omop_dir`, or, when a single-file table among `tables` has a Parquet footer above `LARGE_FOOTER_BYTES`, a
+    directory of links to `omop_dir`'s entries in which each such table is a rewrite with larger row groups.
+
+    A file written in many small row groups (INSPECT's `measurement.parquet`: 140,000 row groups, a 358 MiB footer)
+    costs several times its footer in memory whenever it is read, once per row range when batched, and that memory
+    stays in use for the rest of pre-MEDS (about 3 GB more for every later table). The rewrite runs in a child
+    process, so the memory of decoding the footer is returned when it exits; the rewritten file's footer is small.
+    It is written to a temporary name and then renamed, so a rewrite newer than its source is complete and is
+    reused by a resumed run. When a rewrite fails, the table is read as is, with a warning.
+
+    Examples:
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     d = Path(d)
+        ...     (d / "raw").mkdir()
+        ...     pl.DataFrame({"person_id": [1]}).write_parquet(d / "raw" / "measurement.parquet")
+        ...     rewrite_large_footers(d / "raw", d / "view", ["measurement"]) == d / "raw"
+        True
+    """
+    wanted = {table.casefold() for table in tables}
+    entries = sorted(omop_dir.iterdir())
+    large = {
+        entry.name: footer
+        for entry in entries
+        if _is_parquet_file(entry)
+        and entry.name[: -len(".parquet")].casefold() in wanted
+        and (footer := footer_bytes(entry)) is not None
+        and footer > LARGE_FOOTER_BYTES
+    }
+    if not large:
+        return omop_dir
+    view_dir.mkdir(parents=True, exist_ok=True)
+    for old in view_dir.iterdir():
+        if old.is_symlink() or old.name not in large:
+            old.unlink()
+    for entry in entries:
+        target = view_dir / entry.name
+        if entry.name not in large:
+            os.symlink(entry.resolve(), target)
+        elif target.exists() and target.stat().st_mtime >= entry.stat().st_mtime:
+            logger.info(f"Reading the rewrite of {entry.name} made by an earlier run.")
+        elif not _rewrite(entry, target, large[entry.name]):
+            os.symlink(entry.resolve(), target)
+    return view_dir
+
+
+def _rewrite(source: Path, target: Path, footer: int) -> bool:
+    """Rewrite `source` to `target` in a child process; False (with a warning) when that fails."""
+    tmp = target.with_name(f".{target.name}.tmp")
+    start = time.monotonic()
+    # -P: the child does not put the working directory on its path.
+    child = subprocess.run(
+        [sys.executable, "-P", "-c", _REWRITE, str(source), str(tmp)],
+        capture_output=True,
+        text=True,
+    )
+    if child.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        logger.warning(
+            f"Could not rewrite {source.name} (a {footer / 2**20:,.0f} MB Parquet footer), so it is read as is: "
+            f"{child.stderr.strip()[-1000:]}"
+        )
+        return False
+    os.replace(tmp, target)
+    logger.info(
+        f"Rewrote {source.name}, whose Parquet footer is {footer / 2**20:,.0f} MB, with larger row groups "
+        f"({footer_bytes(target) / 2**20:,.1f} MB footer) in {time.monotonic() - start:,.0f} s; pre-MEDS reads "
+        "the rewrite and deletes it when done."
+    )
+    return True
 
 
 def _parquet_rows(path: Path) -> int | None:
@@ -255,7 +338,8 @@ class ShardedTableDataLoader:
                 logger.warning(
                     f"{table_name}: {path.name} has a {footer / 2**20:,.0f} MB Parquet footer (many small row "
                     f"groups), which each of its {len(parts)} ranges decodes again, at several times that size in "
-                    "memory whatever the batch size. Rewrite it once with larger row groups to lower the peak "
+                    "memory whatever the batch size. Rewrite it once with larger row groups to lower the peak; "
+                    "pre-MEDS does so for a single-file table unless pre_meds_rewrite_large_footers is false "
                     "(https://rvandewater.github.io/OMOP_MEDS/convert/large-datasets/)."
                 )
 

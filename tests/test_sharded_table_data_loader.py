@@ -2,7 +2,9 @@ from pathlib import Path
 
 import polars as pl
 import pyarrow as pa
+import pyarrow.parquet as pq
 
+import OMOP_MEDS.pre_meds_data_loader as loader_module
 from OMOP_MEDS.pre_meds_data_loader import ShardedTableDataLoader
 
 
@@ -235,3 +237,41 @@ def test_single_parquet_file_not_batched_for_non_chunked_table(tmp_path: Path):
 
     assert not loader.should_batch("measurement", fp)
     assert len(list(loader.iter_table_batches("measurement", fp))) == 1
+
+
+def test_large_footer_is_rewritten_in_a_child_process_and_reused(
+    tmp_path: Path, monkeypatch
+):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    large = _write_single_file(raw, "measurement", 1_000, row_group_size=10)
+    small = _write_single_file(raw, "observation", 1_000, row_group_size=1_000)
+    (raw / "person.csv").write_text("person_id\n1\n")
+    # Only measurement's footer (100 row groups) is above the threshold.
+    monkeypatch.setattr(
+        loader_module, "LARGE_FOOTER_BYTES", loader_module.footer_bytes(small)
+    )
+    view = tmp_path / "view"
+
+    assert (
+        loader_module.rewrite_large_footers(
+            raw, view, ["measurement", "observation", "person"]
+        )
+        == view
+    )
+    rewritten = view / "measurement.parquet"
+    assert not rewritten.is_symlink()
+    assert (
+        pq.ParquetFile(rewritten).metadata.num_row_groups
+        < pq.ParquetFile(large).metadata.num_row_groups
+    )
+    assert pl.read_parquet(rewritten).equals(pl.read_parquet(large))
+    assert (view / "observation.parquet").resolve() == small.resolve()
+    assert (view / "person.csv").is_symlink()
+
+    # A resumed run reads the earlier rewrite.
+    mtime = rewritten.stat().st_mtime_ns
+    loader_module.rewrite_large_footers(
+        raw, view, ["measurement", "observation", "person"]
+    )
+    assert rewritten.stat().st_mtime_ns == mtime

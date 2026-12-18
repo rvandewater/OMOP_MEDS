@@ -67,13 +67,18 @@ meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMO
 
 Batching does not change the output, so the batching options are not recorded in `dataset.json`.
 
-Each row range decodes its file's Parquet footer again. A file written in many small row groups has a large footer
-(INSPECT's `measurement.parquet`: 140,000 row groups, a 375 MB footer), which costs several times its size in memory
-per range, whatever the batch size, and time on every pass over the table; pre-MEDS warns when a footer is above 64
-MB. Rewrite such a file once with larger row groups (this reads its footer once) and put it in place of the old one:
+A file written in many small row groups has a large Parquet footer (INSPECT's `measurement.parquet`: 140,000 row
+groups, a 358 MiB footer). Reading it costs several times its footer in memory, once per row range, whatever the
+batch size, and that memory stays in use for the rest of pre-MEDS. So pre-MEDS first rewrites a single-file table
+whose footer is above 64 MB with larger row groups, in a child process whose memory is returned when it exits,
+reads the rewrite, and deletes it when done (`pre_meds_rewrite_large_footers: false` turns this off). On INSPECT,
+the rewrite of `measurement` (footer 358 MiB to 4.6 MiB) takes 16 s with a 1.9 GB peak, and until
+`condition_occurrence` is written the peak falls from 10.2 GB to 7.3 GB and the time from 68 s to 34 s. It needs
+disk space for a copy of the table in the pre-MEDS directory. A shard with a large footer is not rewritten (pre-MEDS
+warns); rewrite it once yourself:
 
 ```bash
-python -c "import polars as pl; pl.scan_parquet('measurement.parquet').sink_parquet('measurement_new.parquet', row_group_size=1_000_000)"
+python -c "import polars as pl; pl.scan_parquet('part-0.parquet').sink_parquet('part-0_new.parquet')"
 ```
 
 ## Subjects per shard
