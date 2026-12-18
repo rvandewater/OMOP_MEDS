@@ -28,8 +28,12 @@ classifiers = [
 # Polars >= 2.1: earlier versions (1.x and 2.0) stream a left join whose key column is entirely null pathologically
 # slowly, e.g. the concept join on the source concept ids of an export that has none (INSPECT's visit_detail, 1M
 # rows: more than 20 minutes on 1.41, under a second on 2.1). MEDS-Transforms caps Polars below 3.
+# MEDS-data-quality drops implausible event times in omop_codes_metadata (`event_time_min`, ...) and records them
+# as its own pipelines do. Pinned to a commit until it is released: then `MEDS-data-quality>=0.1,<0.2` (PyPI
+# rejects direct references, so OMOP_MEDS cannot be released before).
 dependencies = [
   "MEDS-extract[download]>=0.9.2,<0.10",
+  "MEDS-data-quality @ git+https://github.com/rvandewater/MEDS_data_quality@a9923e94a58b9ee25f395c893976ed55a89f9483",
   "sumeds>=0.6.11,<0.7",
   "hydra-core", "loguru", "polars>=2.1", "omop_schema>=0.2.0", "meds~=0.4.1",
   "tqdm"

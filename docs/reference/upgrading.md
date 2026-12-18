@@ -34,6 +34,10 @@ comparable to one built by another: rebuild both arms of a comparison with the s
     whose Parquet footer is above 64 MB is first rewritten with larger row groups (`pre_meds_rewrite_large_footers`).
 - **Kept source values under `metadata/`**: with `source_value_fallback`, a build writes the source values it kept to
     `metadata/omop_meds/source_values.parquet`, which [`reference_dataset`](../convert/index.md#rebuild-with-the-settings-of-a-build) reads.
+- **Implausible event times can be dropped**: the new `omop_codes_metadata` options `event_time_min`,
+    `event_time_max` and `drop_events_before_birth` (off by default) drop them with
+    [MEDS-data-quality](https://github.com/rvandewater/MEDS_data_quality), now a dependency, and record the counts
+    under `meds_data_quality` in `metadata/dataset.json` (see [Implausible dates](../convert/times.md#implausible-dates)).
 
 ## Upgrading to 0.7.0
 

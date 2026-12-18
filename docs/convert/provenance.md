@@ -81,7 +81,8 @@ beyond what the OMOP_MEDS version implies:
 
 Paths and row counts are not recorded, nor are empty values other than options (e.g. no `tables_to_ignore_added`
 when the default list is used, no `cdm_metadata` without a `metadata` table). suMEDS adds a `sumeds_enrichment` block (see
-[Was a build enriched?](code-metadata.md#was-a-build-enriched)).
+[Was a build enriched?](code-metadata.md#was-a-build-enriched)), and a build that drops implausible event times a
+`meds_data_quality` list (see [Implausible dates](times.md#implausible-dates)).
 
 ??? example "`dataset.json` of the checked-in demo sample (versions and lists shortened)"
 
