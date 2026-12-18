@@ -53,10 +53,12 @@ caution.
     row budget.
 - `auto` uses `by_rows` when `pre_meds_batch_input_rows` is above 0, else `by_shards` when
     `pre_meds_batch_size_shards` is above 1, else `per_shard`. With the defaults it is `by_rows`.
-- Batching needs a **directory of Parquet shards**: row counts come from the Parquet footers. Single files are
-    read as one table. In a directory with both formats, CSV shards take precedence and are read as one table.
-    Convert large CSV tables to Parquet shards first (see [Input files](input-formats.md)).
-- Shards are never split, so very large shards still form one batch: re-shard them if one does not fit in memory.
+- Batching needs **Parquet** input: row counts come from the Parquet footers. In a directory with both formats, CSV
+    shards take precedence and are read as one table. Convert large CSV tables to Parquet first (see
+    [Input files](input-formats.md)).
+- A file with more rows than `pre_meds_batch_input_rows`, a single-file table (as a Redivis download writes each
+    table) or a large shard, is read in consecutive row ranges of that many rows, each a batch. Without a row budget, a
+    single-file table uses `pre_meds_batching_row_threshold` rows per range and shards are not split.
 
 ```bash
 meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMOP_DIR \
@@ -64,6 +66,20 @@ meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMO
 ```
 
 Batching does not change the output, so the batching options are not recorded in `dataset.json`.
+
+A file written in many small row groups has a large Parquet footer (INSPECT's `measurement.parquet`: 140,000 row
+groups, a 358 MiB footer). Reading it costs several times its footer in memory, once per row range, whatever the
+batch size, and that memory stays in use for the rest of pre-MEDS. So pre-MEDS first rewrites a single-file table
+whose footer is above 64 MB with larger row groups, in a child process whose memory is returned when it exits,
+reads the rewrite, and deletes it when done (`pre_meds_rewrite_large_footers: false` turns this off). On INSPECT,
+the rewrite of `measurement` (footer 358 MiB to 4.6 MiB) takes 16 s with a 1.9 GB peak, and until
+`condition_occurrence` is written the peak falls from 10.2 GB to 7.3 GB and the time from 68 s to 34 s. It needs
+disk space for a copy of the table in the pre-MEDS directory. A shard with a large footer is not rewritten (pre-MEDS
+warns); rewrite it once yourself:
+
+```bash
+python -c "import polars as pl; pl.scan_parquet('part-0.parquet').sink_parquet('part-0_new.parquet')"
+```
 
 ## Subjects per shard
 

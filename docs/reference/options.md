@@ -66,6 +66,7 @@ Batching options, for very large tables (see [Large datasets](../convert/large-d
 | `pre_meds_batch_mode`             | `auto`                                       | `auto`, `per_shard`, `by_shards`, or `by_rows` |
 | `pre_meds_batch_size_shards`      | `1`                                          | shards per batch in `by_shards` mode           |
 | `pre_meds_batch_input_rows`       | `10000000`                                   | max rows per batch in `by_rows` mode           |
+| `pre_meds_rewrite_large_footers`  | `true`                                       | rewrite single files with footers above 64 MB  |
 
 ## `omop_codes_metadata`
 

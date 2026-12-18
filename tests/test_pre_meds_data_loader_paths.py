@@ -8,7 +8,11 @@ import pyarrow as pa
 import pytest
 from omop_schema.utils import get_schema_loader
 
-from OMOP_MEDS.pre_meds_data_loader import ShardedTableDataLoader, load_raw_file
+from OMOP_MEDS.pre_meds_data_loader import (
+    RowRange,
+    ShardedTableDataLoader,
+    load_raw_file,
+)
 
 OMOP_53 = get_schema_loader(5.3)
 CARE_SITE_COLUMNS = [
@@ -283,25 +287,47 @@ def test_estimate_batches_without_parquet_files_is_none(tmp_path):
         ({"batch_mode": "by_shards", "batch_size_shards": 2}, [[0, 1], [2, 3], [4]]),
         # Shards hold 2, 3, 1, 4, 2 rows; a batch closes once it reaches 4 rows.
         ({"batch_mode": "by_rows", "batch_input_rows": 4}, [[0, 1], [2, 3], [4]]),
+        # A shard above the row target is read in row ranges, each a batch of its own (index, offset, length).
+        (
+            {"batch_mode": "by_rows", "batch_input_rows": 3},
+            [[0, 1], [2], (3, 0, 3), (3, 3, 1), [4]],
+        ),
         # A non-positive row target degenerates to one shard per batch.
         ({"batch_mode": "by_rows", "batch_input_rows": 0}, [[0], [1], [2], [3], [4]]),
         # Unknown modes fall back to one shard per batch.
         ({"batch_mode": "something_else"}, [[0], [1], [2], [3], [4]]),
     ],
-    ids=["per_shard", "by_shards", "by_rows", "by_rows_without_target", "unknown_mode"],
+    ids=[
+        "per_shard",
+        "by_shards",
+        "by_rows",
+        "by_rows_splits_a_shard",
+        "by_rows_without_target",
+        "unknown_mode",
+    ],
 )
 def test_batch_boundaries_and_estimates_agree(tmp_path, kwargs, expected_batches):
     table_dir = tmp_path / "measurement"
-    shards = _write_shards(table_dir, [2, 3, 1, 4, 2])
+    row_counts = [2, 3, 1, 4, 2]
+    shards = _write_shards(table_dir, row_counts)
     loader = _loader(chunked_tables=["measurement"], batching_row_threshold=0, **kwargs)
 
     batches = loader._build_batches(shards)
 
-    assert [[shards.index(p) for p in b] for b in batches] == expected_batches
+    assert [
+        (shards.index(b.path), b.offset, b.length)
+        if isinstance(b, RowRange)
+        else [shards.index(p) for p in b]
+        for b in batches
+    ] == expected_batches
     assert loader.estimate_batches(table_dir) == len(expected_batches)
-    frames = list(loader.iter_table_batches("measurement", table_dir))
-    assert [f.collect()["value"].unique().sort().to_list() for f in frames] == [
-        sorted(b) for b in expected_batches
+    frames = [f.collect() for f in loader.iter_table_batches("measurement", table_dir)]
+    assert [f["value"].unique().sort().to_list() for f in frames] == [
+        [b[0]] if isinstance(b, tuple) else sorted(b) for b in expected_batches
+    ]
+    assert [f.height for f in frames] == [
+        b[2] if isinstance(b, tuple) else sum(row_counts[i] for i in b)
+        for b in expected_batches
     ]
 
 
