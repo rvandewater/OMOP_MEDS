@@ -120,7 +120,8 @@ The pipeline is `meds-extract-run spec=OMOP`, in four phases:
     `sumeds_enrich` enriches it in place with the rules registered as `OMOP` and, as its Athena source
     (`athena_csv`), the pre-MEDS `concept` and `concept_ancestor` (every code's ancestors), and records that in
     `metadata/dataset.json`. A failed enrichment is recorded without failing the run unless the stage's `strict`
-    option is set; `skip_stages=[sumeds_enrich]` leaves it out. Tests run it offline, against a local pack
+    option is set; ontology packs that cannot be read give a partial enrichment, with the ancestors from
+    `athena_csv`. `skip_stages=[sumeds_enrich]` leaves it out. Tests run it offline, against a local pack
     fixture (`tests/test_run_with_enrichment.py`).
 
 Preserve these invariants:

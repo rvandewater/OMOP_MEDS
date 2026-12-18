@@ -58,6 +58,10 @@ and suMEDS reads only the rows of the concepts of the data's codes. `parent_code
 listed in `dataset.json` as `missing_vocabulary_tables`). To leave them out:
 `"overrides=['++stage_cfg.athena_csv=null']"`.
 
+These ancestors need no network: when the [ontology packs](#ontology-packs) cannot be read, suMEDS still adds
+them, and records the enrichment as partial, to be completed later (see
+[Was a build enriched?](#was-a-build-enriched)).
+
 ### Concepts missing from the instance
 
 suMEDS only fills and appends, so a build can be enriched later from a full
@@ -104,36 +108,59 @@ meds-extract-run spec=OMOP ... "overrides=['++stage_cfg.loinc_hierarchy=true']"
 
 ### Was a build enriched?
 
-Enrichment never fails the run: if it fails, for example on a hospital server without internet access,
-`metadata/codes.parquet` stays as the ETL wrote it, without the ancestors, and the failure is recorded. Whether a build was enriched is
-recorded in `metadata/dataset.json`:
+Enrichment never fails the run (unless [`strict`](#turn-it-off-or-make-it-strict)). What it did is recorded in
+`metadata/dataset.json`, as the `status` of its `sumeds_enrichment` block:
+
+| `status`   | When                                                                                        | `codes.parquet`                                                                      | To finish it                                                             |
+| ---------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------ |
+| `complete` | every source was read                                                                       | ancestors from the source's own vocabulary and from the packs, and the packs' titles | nothing                                                                  |
+| `partial`  | the packs could not be read (no internet, or `offline` with an empty cache)                 | ancestors from the source's own vocabulary, without the packs' titles and ancestors  | [`suMEDS-enrich $MEDS_DIR`](#complete-a-partial-enrichment)              |
+| `failed`   | enrichment failed otherwise, or the packs could not be read in a run with `athena_csv=null` | as the ETL wrote it, without the ancestors                                           | [`suMEDS-enrich $MEDS_DIR --athena-csv DIR`](#retry-a-failed-enrichment) |
 
 ```bash
-python -c "import json, sys; print(json.load(open(sys.argv[1]))['sumeds_enrichment']['enriched'])" \
+python -c "import json, sys; print(json.load(open(sys.argv[1]))['sumeds_enrichment']['status'])" \
 	$MEDS_DIR/metadata/dataset.json
 ```
 
-(`true`, or `false` with the `error` and the `retry` command.) The warning is written to
-`$MEDS_DIR/.logs/pipeline.log`, not to the console. Running `meds-extract-run` again does not retry a failed
-enrichment (the stage is done); to enrich a build afterwards, with the rules and options of the run, and update
-`dataset.json` to match:
+`enriched` is `true` for a complete or partial enrichment, `false` for a failed one. A complete or partial record
+lists each source in `sources`: `athena` (here the source's own vocabulary), `rules` and `packs`, each `applied` or
+`failed` with a one-line `error`. A partial or failed record gives the command that finishes it, `retry`; a failed
+one also has the `error`. The warning is written to `$MEDS_DIR/.logs/pipeline.log`, not to the console. Running
+`meds-extract-run` again does not retry the enrichment (the stage is done); `suMEDS-enrich` does, with the rules
+and options of the run, and updates `dataset.json` to match.
+
+#### Complete a partial enrichment
+
+Where the packs can be read (with internet, or with `--ontology-source`, see
+[below](#sites-and-compute-nodes-without-internet)):
 
 ```bash
 suMEDS-enrich $MEDS_DIR
 ```
 
+It needs no Athena source: the ancestors from the source's own vocabulary are already in `codes.parquet`, and suMEDS
+only adds to it, so the pre-MEDS folder, deleted after the run, is not needed. The packs add their titles and
+ancestors, the record becomes `complete` and keeps the partial one in `history`. If the packs still cannot be
+read, it exits with an error and leaves both files as they were. See the
+[suMEDS guide](https://github.com/rvandewater/SumMEDS/blob/main/docs/usage.md#offline-builds-and-completing-enrichment-later).
+
+#### Retry a failed enrichment
+
 The run's Athena source, the source's own vocabulary, was in the pre-MEDS folder, which is deleted after the run
-(its path is not recorded), so suMEDS asks for it: pass `--athena-csv` with a folder holding the source's `concept`
-and `concept_ancestor` as Parquet (the input itself if it is Parquet, or the `omop_pre_meds` folder of a run with
-`"overrides=['cleanup_intermediates=false']"`), or an Athena download.
+(its path is not recorded), so `suMEDS-enrich $MEDS_DIR` asks for it: pass `--athena-csv` with a folder holding
+the source's `concept` and `concept_ancestor`. That can be the OMOP input itself (Parquet, CSV, gzipped CSV or
+folders of shards; suMEDS finds the tables by name), the `omop_pre_meds` folder of a run with
+`"overrides=['cleanup_intermediates=false']"`, or an Athena download. A run with `athena_csv=null` needs none.
 
 ### Turn it off, or make it strict
 
 - **Without enrichment:** add `'skip_stages=[sumeds_enrich]'`. `suMEDS-enrich $MEDS_DIR --rules OMOP` enriches such
-    a build later.
-- **Fail instead:** `"overrides=['++stage_cfg.strict=true']"` makes a failed enrichment fail the run.
+    a build later, with `--athena-csv` ([above](#retry-a-failed-enrichment)) for the ancestors from the source's
+    own vocabulary.
+- **Fail instead:** `"overrides=['++stage_cfg.strict=true']"` makes a failed enrichment fail the run, and packs
+    that cannot be read as well, instead of giving a partial enrichment.
 - **Only the source's own vocabulary, without packs:** `"overrides=['++stage_cfg.packs=false']"` needs no
-    internet.
+    internet, and the enrichment is complete without them.
 
 The options of the `sumeds_enrich` stage (`strict`, `offline`, `ontology_source`, `loinc_hierarchy`, ...) are those
 of `suMEDS-enrich`, spelled with underscores; set them for one run with
@@ -143,8 +170,11 @@ of `suMEDS-enrich`, spelled with underscores; set them for one run with
 ### Sites and compute nodes without internet
 
 suMEDS enrichment does not need an Athena download: its vocabulary data (ontology packs) comes from GitHub and is
-cached. On compute nodes without internet (e.g. HPC), fill the pack cache on a machine with internet, such as a login
-node, with the same cache directory, then run offline, so that nothing waits on the network:
+cached. Without internet and without a cached pack, a build still gets the ancestors from the source's own
+vocabulary, as a [partial enrichment](#complete-a-partial-enrichment) that `suMEDS-enrich $MEDS_DIR` completes
+later on a machine with internet. To get the packs in the run itself on compute nodes without internet (e.g. HPC),
+fill the pack cache on a machine with internet, such as a login node, with the same cache directory, then run
+offline, so that nothing waits on the network:
 
 ```bash
 export XDG_CACHE_HOME=/shared/project/cache # the same on the login and the compute nodes

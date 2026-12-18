@@ -80,7 +80,9 @@ beyond what the OMOP_MEDS version implies:
     event of a visit got from its start event).
 
 Paths and row counts are not recorded, nor are empty values other than options (e.g. no `tables_to_ignore_added`
-when the default list is used, no `cdm_metadata` without a `metadata` table). suMEDS adds a `sumeds_enrichment` block (see
+when the default list is used, no `cdm_metadata` without a `metadata` table). suMEDS adds a `sumeds_enrichment` block:
+its `status` (`complete`, `partial` when the ontology packs could not be read, or `failed`), the `sources` it applied,
+and for an unfinished enrichment the `retry` command (see
 [Was a build enriched?](code-metadata.md#was-a-build-enriched)).
 
 ??? example "`dataset.json` of the checked-in demo sample (versions and lists shortened)"

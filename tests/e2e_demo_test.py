@@ -7,6 +7,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from meds import CodeMetadataSchema
+from sumeds.cli import enrich_main
+from sumeds.testing import write_ontology_source
 from helpers import DEMO_RESOURCES_DIR, stage_demo_with_hierarchy
 from omop_run import run_omop
 
@@ -89,7 +91,8 @@ def assert_demo_cohort(
     assert (dataset["etl_name"], dataset["etl_version"]) == ("OMOP_MEDS", __version__)
     assert dataset["dataset_version"] == f"{source_version}:{__version__}"
     if enriched:
-        # Enriched, or soft-failed (e.g. GitHub unreachable): either way the run succeeds and says so.
+        # Enriched, partially (packs unreachable, e.g. GitHub) or not at all (soft-failed): either way the run
+        # succeeds and says so.
         assert dataset["sumeds_enrichment"]["rules"] == "OMOP"
     else:
         assert "sumeds_enrichment" not in dataset
@@ -283,12 +286,19 @@ HIERARCHY_PARENTS = {
 def test_local_e2e_demo_codes_get_their_ancestors_from_the_source_vocabulary(
     tmp_path: Path, local_demo_cohort: Path
 ):
-    """The demo with a synthetic vocabulary hierarchy, converted by the spec with its suMEDS enrichment (offline,
-    without packs): each code, at its start and end, gets the parents of `HIERARCHY_PARENTS`; the demo's own codes
-    keep theirs, and dataset.json records the enrichment without a path."""
+    """The demo with a synthetic vocabulary hierarchy, converted by the spec with its suMEDS enrichment while the
+    ontology packs cannot be read (`offline`, empty cache): each code, at its start and end, gets the parents of
+    `HIERARCHY_PARENTS` from the source's own vocabulary; the demo's own codes keep theirs. dataset.json records a
+    partial enrichment without the build's paths, which `suMEDS-enrich MEDS_ROOT` completes without that
+    vocabulary (deleted with the intermediates)."""
     raw = stage_demo_with_hierarchy(tmp_path / "raw")
     out = tmp_path / "out"
-    run_omop(out, raw, "overrides=['++stage_cfg.packs=false']")
+    run_omop(
+        out,
+        raw,
+        "overrides=['++stage_cfg.offline=true']",
+        env={"XDG_CACHE_HOME": str(tmp_path / "empty_cache")},
+    )
 
     codes = pl.read_parquet(out / "metadata" / "codes.parquet")
     parents = dict(codes.select("code", pl.col("parent_codes").list.sort()).rows())
@@ -302,9 +312,24 @@ def test_local_e2e_demo_codes_get_their_ancestors_from_the_source_vocabulary(
     )
     assert {c: parents[c] for c in plain} == plain
     dataset = json.loads((out / "metadata" / "dataset.json").read_text())
-    assert dataset["sumeds_enrichment"]["enriched"] is True
-    assert dataset["sumeds_enrichment"]["athena"] is True
-    assert str(tmp_path) not in json.dumps(dataset)
+    record = dataset["sumeds_enrichment"]
+    assert record["enriched"] and record["athena"] and record["status"] == "partial"
+    sources = {name: s["status"] for name, s in record["sources"].items()}
+    assert sources == {"athena": "applied", "rules": "applied", "packs": "failed"}
+    assert record["retry"] == "suMEDS-enrich <MEDS_ROOT>"
+    # suMEDS's packs error names the cache folder it looked in, but no path of the build.
+    assert str(raw) not in json.dumps(dataset) and str(out) not in json.dumps(dataset)
+
+    # Completed once the packs can be read: the pre-MEDS vocabulary is gone, and not needed.
+    packs = {"ICD10CM": {"I50": None, "I50.1": "I50"}}
+    source = write_ontology_source(tmp_path / "packs", packs)
+    assert enrich_main([str(out), "--ontology-source", str(source)]) == 0
+    dataset = json.loads((out / "metadata" / "dataset.json").read_text())
+    assert dataset["sumeds_enrichment"]["status"] == "complete"
+    codes = pl.read_parquet(out / "metadata" / "codes.parquet")
+    parents = dict(codes.select("code", pl.col("parent_codes").list.sort()).rows())
+    expected = ["ICD10CM//I50", *HIERARCHY_PARENTS["ICD10CM//I50.1"]]
+    assert parents["ICD10CM//I50.1//start"] == expected
 
 
 def test_local_e2e_demo_passes_the_postcheck(
