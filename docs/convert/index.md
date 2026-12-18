@@ -126,6 +126,46 @@ The run then:
 A subset converted this way has the events the reference has for the same persons. Pass the same site
 `pre_meds_config` as the reference, if it had one: the strict check compares the hash of the configs.
 
+## Convert a few persons in one process
+
+`meds-extract-run` starts each stage as a process of its own and splits the subjects into train, tuning and
+held-out sets: on a few persons it takes 15-20 seconds, nearly all of it process start-up, and its default split
+needs at least three subjects. [`convert_in_process`](../api/OMOP_MEDS/in_process.md) converts a small input in the
+Python process that calls it, in well under a second on a few persons. It runs the same code, the pre-MEDS
+conversion and MEDS-Extract's event extraction of the spec, with
+[the settings of a reference build](#rebuild-with-the-settings-of-a-build), and returns the events as one Polars
+frame. It writes no splits, shards or metadata:
+
+```python
+from OMOP_MEDS import convert_in_process
+
+events = convert_in_process(
+    "/path/to/few_persons_omop",  # the OMOP tables of a few persons
+    "/path/to/meds/metadata/dataset.json",  # the batch build to take the settings from
+    vocabulary_dir="/path/to/meds/omop_pre_meds",  # optional: its pre-MEDS vocabulary
+)
+```
+
+or, writing a Parquet file:
+
+```bash
+omop-meds-convert-in-process --input-dir $FEW_OMOP_DIR --reference $MEDS_DIR/metadata/dataset.json \
+	--vocabulary-dir $MEDS_DIR/omop_pre_meds --out events.parquet
+```
+
+- The events are those the reference's batch build has for these persons: the same rows, columns and types, sorted
+    by `subject_id` and `time` as in a MEDS data shard. The order of a subject's events at the same time can differ,
+    as it can between two batch runs. Columns such as `visit_specialty` that the reference gave every event of a
+    visit (`visit_columns_on_all_events`) are filled the same way, and the columns it left out are left out.
+- `vocabulary_dir` is the reference's pre-MEDS vocabulary: `concept.parquet`, `concept_relationship.parquet` and
+    `codes.parquet` in its `omop_pre_meds` directory, which a build keeps with `"overrides=['cleanup_intermediates=false']"`
+    (copy those three files and delete the rest). The input then needs no concept tables, and a whole vocabulary,
+    most of the work on a small input, is not converted again.
+- `spec` and `pre_meds_config` name a site's spec and pre-MEDS config, as for the batch build; `options` sets
+    further [`omop_pre_meds` options](../reference/options.md#omop_pre_meds), such as `reference_strict`.
+- Temporary files go to a new temporary directory, or under `work_dir`, and are deleted when done.
+- Everything is read into memory: convert whole datasets with `meds-extract-run`.
+
 ## Intermediate outputs and resuming
 
 **By default, a successful run keeps only the MEDS cohort**: `data/` and `metadata/`, with the run's logs in

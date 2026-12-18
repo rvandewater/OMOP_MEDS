@@ -89,7 +89,7 @@ from .unknown_times import (
     profile_midnights,
     write_decisions,
 )
-from .pre_meds_data_loader import ShardedTableDataLoader
+from .pre_meds_data_loader import ShardedTableDataLoader, rewrite_large_footers
 from .query_time import MANIFEST_FILE, QueryTimes, resolve_query_times
 from tqdm import tqdm
 
@@ -697,6 +697,13 @@ def main(cfg: DictConfig) -> None:
     OMOP_input_dir = unprefixed_view(
         find_omop_root(Path(cfg.raw_input_dir)), MEDS_input_dir / ".omop_input"
     )
+    rewritten_dir = MEDS_input_dir / ".omop_input_rewritten"
+    if cfg.get("pre_meds_rewrite_large_footers", True):
+        OMOP_input_dir = rewrite_large_footers(
+            OMOP_input_dir,
+            rewritten_dir,
+            set(schema_loader.get_table_names()) - set(cfg["tables_to_ignore"]),
+        )
     all_fps = []
     # Every table of the OMOP version, in the order of its CDM specification.
     for table in schema_loader.get_table_names():
@@ -1886,6 +1893,8 @@ def main(cfg: DictConfig) -> None:
 
     if handles_open_visits:
         open_visits_fp.write_text(json.dumps(open_visit_record))
+    # The rewrites of tables with large footers are not read after pre-MEDS.
+    shutil.rmtree(rewritten_dir, ignore_errors=True)
     logger.info(
         f"Done! All dataframes processed and written to {str(MEDS_input_dir.resolve())}"
     )

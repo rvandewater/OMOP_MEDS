@@ -28,6 +28,10 @@ comparable to one built by another: rebuild both arms of a comparison with the s
     ([#135](https://github.com/rvandewater/OMOP_MEDS/pull/135)): the cut-off is `dataset_version` when it is a date
     (`YYYY-MM-DD`), else `cdm_source`'s release date, and events are counted after that date, per table and month, not
     after its year.
+- **Large Parquet files are read in row ranges** ([#150](https://github.com/rvandewater/OMOP_MEDS/pull/150)): a
+    batched table's file with more rows than `pre_meds_batch_input_rows`, a single-file table or a shard, is now read
+    in ranges of that many rows instead of whole; its pre-MEDS output becomes a directory of parts. A single-file table
+    whose Parquet footer is above 64 MB is first rewritten with larger row groups (`pre_meds_rewrite_large_footers`).
 - **Code ancestors from the source's own vocabulary**: the spec's `sumeds_enrich` stage now reads the source's
     `concept` and `concept_ancestor` (`athena_csv`, the pre-MEDS folder), so `codes.parquet` lists every code's
     ancestors in `parent_codes` and is larger. An instance without `concept_ancestor` gets none (listed in

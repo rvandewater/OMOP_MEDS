@@ -15,9 +15,12 @@ from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wai
 from concurrent.futures.process import BrokenProcessPool
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pyarrow.parquet as pq
+
+if TYPE_CHECKING:
+    import polars as pl
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +72,58 @@ def _empty_columns(
     return out
 
 
+def visit_columns_present(schema: Any, columns: list[str]) -> list[str]:
+    """The `columns` events of `schema` (column names) have, if they have a `visit_occurrence_id` to fill them by
+    (else none): the columns `with_visit_columns` fills."""
+    if "visit_occurrence_id" not in schema:
+        return []
+    return [c for c in columns if c in schema]
+
+
+def with_visit_columns(
+    df: pl.DataFrame, fill: list[str], where: str = "the events"
+) -> tuple[pl.DataFrame, dict[str, int]]:
+    """`df` (the events of whole subjects) with every event of a visit given the visit's values of the `fill`
+    columns, which `df` must have (`visit_columns_present`), and per column the number of events that got one; row
+    and column order are kept. The one implementation of `visit_columns_on_all_events`, for the data shards
+    (`rewrite_shard`) and for `OMOP_MEDS.in_process.convert_in_process`; see `OMOP_MEDS.utils.fill_visit_columns`."""
+    import polars as pl
+
+    from .utils import event_table
+
+    if not fill:
+        return df, {}
+    # `min` skips nulls: a visit's value comes from its visit_occurrence event that has one.
+    visits = (
+        df.lazy()
+        .filter(event_table(df.schema) == "visit_occurrence")
+        .group_by("visit_occurrence_id")
+        .agg(pl.col(c).min().alias(f"_visit_{c}") for c in fill)
+    )
+    # Only the key is joined (one row per event, in order), so the other columns are not copied.
+    values = (
+        df.lazy()
+        .select("visit_occurrence_id")
+        .join(visits, on="visit_occurrence_id", how="left", maintain_order="left")
+        .drop("visit_occurrence_id")
+        .collect()
+    )
+    if values.height != df.height:
+        raise RuntimeError(f"Joining the visits of {where} changed its number of rows.")
+    counts = (
+        pl.concat([df.select(fill), values], how="horizontal")
+        .select(
+            (pl.col(c).is_null() & pl.col(f"_visit_{c}").is_not_null()).sum().alias(c)
+            for c in fill
+        )
+        .row(0, named=True)
+    )
+    df = df.with_columns(
+        pl.coalesce(df[c], values[f"_visit_{c}"]).alias(c) for c in fill
+    )
+    return df, {c: int(counts[c]) for c in fill}
+
+
 def rewrite_shard(fp: str, fill: list[str], drop: list[str]) -> dict[str, Any]:
     """Rewrite one data shard to a temporary file next to it: `fill` columns get their visit's value (see
     `OMOP_MEDS.utils.fill_visit_columns`), `drop` columns are left out, row and column order are kept. Returns the
@@ -77,44 +132,10 @@ def rewrite_shard(fp: str, fill: list[str], drop: list[str]) -> dict[str, Any]:
     import polars as pl
 
     from .resources import peak_rss
-    from .utils import event_table
 
     path = Path(fp)
     df = pl.read_parquet(path)
-    counts: dict[str, int] = {}
-    if fill:
-        # `min` skips nulls: a visit's value comes from its visit_occurrence event that has one.
-        visits = (
-            df.lazy()
-            .filter(event_table(df.schema) == "visit_occurrence")
-            .group_by("visit_occurrence_id")
-            .agg(pl.col(c).min().alias(f"_visit_{c}") for c in fill)
-        )
-        # Only the key is joined (one row per event, in order), so the other columns are not copied.
-        values = (
-            df.lazy()
-            .select("visit_occurrence_id")
-            .join(visits, on="visit_occurrence_id", how="left", maintain_order="left")
-            .drop("visit_occurrence_id")
-            .collect()
-        )
-        if values.height != df.height:
-            raise RuntimeError(
-                f"Joining the visits of {path} changed its number of rows."
-            )
-        counts = (
-            pl.concat([df.select(fill), values], how="horizontal")
-            .select(
-                (pl.col(c).is_null() & pl.col(f"_visit_{c}").is_not_null())
-                .sum()
-                .alias(c)
-                for c in fill
-            )
-            .row(0, named=True)
-        )
-        df = df.with_columns(
-            pl.coalesce(df[c], values[f"_visit_{c}"]).alias(c) for c in fill
-        )
+    df, counts = with_visit_columns(df, fill, where=str(path))
     df = df.drop(drop)
     tmp = path.with_name(f".{path.name}.tmp")
     df.write_parquet(tmp)
@@ -287,11 +308,7 @@ def finish_data_shards(
         if fp in done:
             continue
         here = names[fp]
-        fill = (
-            [c for c in fill_columns if c in here]
-            if "visit_occurrence_id" in here
-            else []
-        )
+        fill = visit_columns_present(here, fill_columns)
         drop_here = [c for c in drop if c in here]
         if fill or drop_here:
             tasks.append((fp, rel, fill, drop_here))

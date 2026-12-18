@@ -197,6 +197,9 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     "pre_meds_batch_mode": "auto",
     "pre_meds_batch_size_shards": 1,
     "pre_meds_batch_input_rows": 10_000_000,
+    # Rewrite a single-file table whose Parquet footer is above 64 MB with larger row groups, in a child process,
+    # before reading it (docs: convert/large-datasets.md).
+    "pre_meds_rewrite_large_footers": True,
 }
 
 #: Options of `omop_codes_metadata`.
