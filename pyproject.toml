@@ -69,6 +69,8 @@ omop-meds-precheck = "OMOP_MEDS.precheck:main"
 OMOP_MEDS-precheck = "OMOP_MEDS.precheck:main"
 OMOP_MEDS-postcheck = "OMOP_MEDS.postcheck:main"
 omop-meds-postcheck = "OMOP_MEDS.postcheck:main"
+# Converts a small OMOP input (e.g. a few persons) in one process, with a reference build's settings.
+omop-meds-convert-in-process = "OMOP_MEDS.in_process:main"
 
 # The ETL is one MEDS-Extract spec, registered as `OMOP`: `meds-extract-run spec=OMOP ...`. Its OMOP steps are
 # MEDS-Extract extension stages registered below, and suMEDS's `sumeds_enrich` stage enriches the result with
