@@ -289,7 +289,8 @@ def test_demo_build_drops_implausible_times(tmp_path):
         "omop_codes_metadata",
         "2180-01-01T23:59:59.999999",
     )
-    assert dataset["etl_name"] == "OMOP_MEDS" and "omop_meds" in dataset
+    # The options as given, with the other options of the build.
+    assert dataset["omop_meds"]["event_time_max"] == "dataset_version"
 
     events = pl.read_parquet(out / "data" / "**" / "*.parquet")
     counts = record["counts"]

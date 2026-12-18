@@ -770,13 +770,14 @@ def _codes_metadata(cfg: DictConfig) -> None:
     from .data_shards import finish_data_shards
 
     dataset_fp = cohort_dir / dataset_metadata_filepath
+    event_time_options = {
+        k: OmegaConf.to_container(v) if OmegaConf.is_config(v) else v
+        for k in EVENT_TIME_OPTIONS
+        for v in [stage_cfg.get(k, CODES_METADATA_DEFAULTS[k])]
+    }
     # Resolved first: a bad value (e.g. event_time_max=dataset_version without a date) stops before any rewrite.
     window = resolve_window(
-        {
-            k: OmegaConf.to_container(v) if OmegaConf.is_config(v) else v
-            for k in EVENT_TIME_OPTIONS
-            for v in [stage_cfg.get(k, CODES_METADATA_DEFAULTS[k])]
-        },
+        event_time_options,
         json.loads(dataset_fp.read_text()) if dataset_fp.is_file() else None,
     )
     # One parallel rewrite of the data shards, resumable from the stage's own folder.
@@ -824,6 +825,7 @@ def _codes_metadata(cfg: DictConfig) -> None:
         visit_columns_on_all_events=[c for c in visit_columns if c not in left_out],
         columns_left_out=left_out,
         note_texts=note_texts,
+        event_time_options=event_time_options,
     )
     if event_times is not None:
         from MEDS_data_quality.record import append_records
@@ -840,6 +842,7 @@ def record_provenance(
     columns_left_out: list[str] | None = None,
     visit_columns_on_all_events: list[str] | None = None,
     note_texts: dict[str, int] | None = None,
+    event_time_options: dict[str, Any] | None = None,
 ) -> None:
     """Record in `metadata/dataset.json` which OMOP_MEDS version and settings built the dataset.
 
@@ -849,7 +852,8 @@ def record_provenance(
     specialty (`visit_specialty_on_all_events`), the columns every event of a visit got from its start event
     (`visit_columns_on_all_events`) and the columns of options that are off, which the data leaves out
     (`columns_left_out`; they are also removed from the `*_columns` lists MEDS-Extract wrote) and, with
-    `note_text_output`, the counts `OMOP_MEDS.utils.write_note_texts` returned (`note_texts`). With
+    `note_text_output`, the counts `OMOP_MEDS.utils.write_note_texts` returned (`note_texts`), and the
+    `EVENT_TIME_OPTIONS` as given (`event_time_options`; their counts are MEDS-data-quality's record). With
     `source_value_fallback`, the kept source values are written to `metadata/omop_meds/source_values.parquet`
     (`persist_source_values`), named by `source_values_file`. A build without
     `dataset_version=` is
@@ -899,6 +903,7 @@ def record_provenance(
         "visit_columns_on_all_events": list(visit_columns_on_all_events or []),
         "columns_left_out": sorted(columns_left_out or []),
         **(note_texts or {}),
+        **(event_time_options or {}),
     }
     dataset = json.loads(dataset_fp.read_text())
     # MEDS-Extract listed the extension columns before they were left out.
