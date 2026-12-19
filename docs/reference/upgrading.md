@@ -18,9 +18,12 @@ comparable to one built by another: rebuild both arms of a comparison with the s
 
 ### Configuration and commands
 
-- **The pre-MEDS `note` table no longer holds `note_text`** unless the NLP features, a site spec or the new
+- **The pre-MEDS `note` table no longer holds `note_text`** unless a site spec or the new
     [`note_text_output`](../convert/notes.md#note-text-note_text_output) (which writes it to `notes/`) read it; the
     MEDS data is unchanged.
+- **`nlp_features` is removed** ([#116](https://github.com/rvandewater/OMOP_MEDS/issues/116),
+    [#124](https://github.com/rvandewater/OMOP_MEDS/pull/124)): enabled, it broke the pre-MEDS step for every table,
+    and no event read its columns. A site pre-MEDS config that still sets it runs, with a warning; remove the key.
 - **`limit_subjects` takes a seeded sample** ([#131](https://github.com/rvandewater/OMOP_MEDS/pull/131)):
     `limit_subjects` now converts a seeded random sample of persons (`limit_subjects_seed`, default `0`) instead of
     the first N rows of `person`; set `limit_subjects_seed: null` for the old behaviour.

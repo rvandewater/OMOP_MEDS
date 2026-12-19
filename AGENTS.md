@@ -172,7 +172,6 @@ Choose tests based on the risk of the change.
 - Patient/person filtering: run `tests/test_get_patient_link_join_on_visit.py`.
 - Concept joins and batch safety: run `tests/test_join_concept_batch_safety.py`.
 - Sharded or large-table loading: run `tests/test_sharded_table_data_loader.py`.
-- NLP note feature extraction: run `tests/test_nlp_feature_extraction.py` and avoid exposing raw note contents in logs.
 - End-to-end or config changes: run `tests/e2e_demo_test.py::test_local_e2e_demo_resources`.
 - OMOP version configs and schemas: run `tests/test_omop_versions.py`.
 - Public examples/docstrings: run the CI-style doctest command over `src/` and `tests/`.

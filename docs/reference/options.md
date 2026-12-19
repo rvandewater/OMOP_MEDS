@@ -226,9 +226,9 @@ The log counts the values and rows nulled per table and column, and `dataset.jso
 configs, so its counts do not reflect these settings.
 
 `configs/pre_MEDS/common.yaml` holds the settings shared by every version: `subject_id` (`person_id`),
-`admission_id` (`visit_occurrence_id`), `raw_data_extensions`, the optional `nlp_features`, and the
-`known_at_visit_end` rules of `billing_leak_guard`. A site file given as [`pre_meds_config`](#omop_pre_meds) may
-replace table blocks, the last two settings, and set [`placeholder_values` and `placeholder_ids`](#placeholder-values-and-ids)
+`admission_id` (`visit_occurrence_id`), `raw_data_extensions`, and the `known_at_visit_end` rules of
+`billing_leak_guard`. A site file given as [`pre_meds_config`](#omop_pre_meds) may replace table blocks and the
+last setting, and set [`placeholder_values` and `placeholder_ids`](#placeholder-values-and-ids)
 (`OMOP_MEDS.omop_versions.load_pre_meds_config`).
 
 Every column of an input table is read, extension columns (`xtn_`, `etl_`, ...) included; only the columns its

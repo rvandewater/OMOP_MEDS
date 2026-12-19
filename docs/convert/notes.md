@@ -56,9 +56,8 @@ If your export names them differently, change the `datetime_resolver` in your co
 ## Note text (`note_text_output`)
 
 By default the text never reaches the output, nor the pre-MEDS `note` table: `omop_pre_meds` keeps `note_text` only
-when something reads it (`note_text_output`, the [note features](#note-features-experimental), or a site spec
-whose `note` block reads `$note_text`), and logs `note_text not kept in pre-MEDS` otherwise. On a large export the
-text is most of the pre-MEDS output.
+when something reads it (`note_text_output`, or a site spec whose `note` block reads `$note_text`), and logs
+`note_text not kept in pre-MEDS` otherwise. On a large export the text is most of the pre-MEDS output.
 
 With `note_text_output=true`, `omop_codes_metadata` writes, after the subject split, one file per data shard:
 
@@ -92,12 +91,6 @@ With `note_nlp=true` (off by default), each term an NLP system extracted from a 
 `NOTE_NLP//<vocabulary_id>//<concept_code>` event at its note's `preferred_time`, never at `nlp_date`, and with its
 `note_id` as `link_id`. Negated terms (`term_exists = 'N'`) are dropped, and the snippets are never read. See
 [NLP terms](optional-tables.md#note_nlp-concepts-extracted-from-notes).
-
-## Note features (experimental)
-
-`configs/pre_MEDS/common.yaml` has a commented-out `nlp_features` block that adds simple text statistics (word
-count, character count, lexical diversity) of `note_text` to the pre-MEDS `note` table
-(`OMOP_MEDS.pre_meds_utils.extract_nlp_features`). No event reads them in the shipped spec. The features replace the text in the pre-MEDS table, so they do not combine with `note_text_output`.
 
 ## Without notes
 

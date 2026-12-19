@@ -179,8 +179,8 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     "episode": False,
     # Write the note text next to the MEDS data, as `notes/<split>/<shard>.parquet`: one row per note event of the
     # data shard of the same name (subject_id, time, link_id, code, note_title, note_text), so a subject's notes are
-    # in the split of their events. Off: the text is not even kept in the pre-MEDS note table (unless the
-    # `nlp_features` or a site spec read it). The notes/ folder holds identifying text: protect it like the export.
+    # in the split of their events. Off: the text is not even kept in the pre-MEDS note table (unless a site spec
+    # reads it). The notes/ folder holds identifying text: protect it like the export.
     "note_text_output": False,
     # The metadata/dataset.json of an earlier build, to build with its settings (see `OMOP_MEDS.reference`): its
     # recorded options (an option left at its default takes the reference's value; another value than both is kept

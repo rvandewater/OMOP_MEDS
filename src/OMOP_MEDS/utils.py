@@ -272,8 +272,7 @@ def write_note_texts(cohort_dir: Path, pre_MEDS_dir: Path) -> dict[str, int]:
     if "note_text" not in notes.collect_schema():
         raise ValueError(
             f"note_text_output: the pre-MEDS note table in {pre_MEDS_dir} has no note_text column (a site "
-            "pre-MEDS config without note_text in the note block's output_data_cols, or nlp_features, which "
-            "replace the text by its features)."
+            "pre-MEDS config without note_text in the note block's output_data_cols)."
         )
     shards = sorted((cohort_dir / "data").rglob("*.parquet"))
     out_dir = cohort_dir / NOTES_DIR

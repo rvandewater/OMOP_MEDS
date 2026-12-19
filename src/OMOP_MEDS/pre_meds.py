@@ -49,7 +49,6 @@ from .pre_meds_utils import (
     get_table_path,
     join_concept,
     set_up_metadata,
-    extract_nlp_features,
     build_preferred_event_datetime,
     note_nlp_with_parent_note,
     null_unknown_midnight,
@@ -137,31 +136,24 @@ OPEN_VISITS_FILE = "open_visits.json"
 OPEN_VISIT_MODES = ("keep", "query_time", "drop")
 
 
-def keeps_note_text(cfg: Mapping, nlp_config: Mapping | None) -> bool:
+def keeps_note_text(cfg: Mapping) -> bool:
     """Whether the pre-MEDS note table keeps `note_text`: with `note_text_output` on (the post-stage writes it to
-    `notes/`), with the `nlp_features` reading it, or when the spec's note block reads it (`required_tables`,
-    the columns per table of the spec, as the `omop_pre_meds` stage passes them).
+    `notes/`), or when the spec's note block reads it (`required_tables`, the columns per table of the spec, as the
+    `omop_pre_meds` stage passes them).
 
     Examples:
-        >>> keeps_note_text({"required_tables": {"note": ["note_id", "note_title"]}}, None)
+        >>> keeps_note_text({"required_tables": {"note": ["note_id", "note_title"]}})
         False
-        >>> keeps_note_text({"required_tables": {"note": ["note_id", "note_text"]}}, None)
+        >>> keeps_note_text({"required_tables": {"note": ["note_id", "note_text"]}})
         True
-        >>> keeps_note_text({"note_text_output": True}, None)
-        True
-        >>> keeps_note_text({}, {"enabled": True, "text_column": "note_text"})
+        >>> keeps_note_text({"note_text_output": True})
         True
     """
     required = cfg.get("required_tables") or {}
     spec_reads = isinstance(required, Mapping) and NOTE_TEXT in (
         required.get("note") or []
     )
-    nlp_reads = bool(
-        nlp_config
-        and nlp_config.get("enabled", False)
-        and nlp_config.get("text_column") == NOTE_TEXT
-    )
-    return bool(cfg.get("note_text_output", False)) or spec_reads or nlp_reads
+    return bool(cfg.get("note_text_output", False)) or spec_reads
 
 
 def optional_tables_off(options: Mapping, omop_version: str) -> set[str]:
@@ -591,11 +583,10 @@ def main(cfg: DictConfig) -> None:
         logger.info(f"Layered the site pre-MEDS config {site_config} over them.")
     functions = {}
     schema_loader = get_schema_loader(omop_version)
-    nlp_config = common.get("nlp_features", None)
-    keep_note_text = keeps_note_text(cfg, nlp_config)
+    keep_note_text = keeps_note_text(cfg)
     if not keep_note_text:
         logger.info(
-            f"{NOTE_TEXT} not kept in pre-MEDS (no NLP features, no note text output, spec doesn't read it)."
+            f"{NOTE_TEXT} not kept in pre-MEDS (no note text output, spec doesn't read it)."
         )
     elif cfg.get("note_text_output", False):
         logger.warning(
@@ -1042,25 +1033,6 @@ def main(cfg: DictConfig) -> None:
                     output_file.unlink()
                 elif output_file.is_dir():
                     shutil.rmtree(output_file)
-
-        # Compose two functions
-        def composed_fn(
-            df: pl.LazyFrame, concept_df: pl.LazyFrame, person_df: pl.LazyFrame
-        ) -> pl.LazyFrame:
-            df = base_fn(df, concept_df, person_df)
-            return nlp_fn(df, person_df)
-
-        # If NLP features are configured, wrap the function
-        if nlp_config and nlp_config.get("enabled", False):
-            base_fn = functions[table_name]
-            nlp_fn = extract_nlp_features(
-                table_name=table_name,
-                text_column=nlp_config["text_column"],
-                features=nlp_config.get("features"),
-                prefix=nlp_config.get("prefix", ""),
-                output_data_cols=nlp_config.get("output_data_cols", []),
-            )
-            functions[table_name] = composed_fn
 
     def parent_notes() -> pl.LazyFrame | None:
         """The pre-MEDS note table, written before note_nlp (which follows note in every CDM), if there is one."""

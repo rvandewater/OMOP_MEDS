@@ -74,7 +74,7 @@ def test_repeated_runs_keep_note_preferred_time_and_package_config(
 
     assert OmegaConf.to_container(premeds_cfg) == before
     assert all("preferred_time" in n.columns for n in notes)
-    # No event reads the text: it is left out of the pre-MEDS table unless note_text_output or NLP features need it.
+    # No event reads the text: it is left out of the pre-MEDS table unless note_text_output or a site spec needs it.
     assert not any("note_text" in n.columns for n in notes)
     assert _sorted(notes[0]).equals(_sorted(notes[1]))  # row order is not deterministic
 
