@@ -1,5 +1,5 @@
 """The rewrite of the MEDS data shards in `omop_codes_metadata`: visit columns filled, empty option columns left out,
-and, when its options ask for it, events with implausible times dropped (MEDS-data-quality's `event_times` check).
+and, when its options ask for it, events with implausible times dropped (meds_data_quality's `event_times` check).
 
 Each data shard is read and written once, in parallel worker processes, and a manifest in the stage's own folder
 records each shard done, so a rerun after an interruption carries on where it stopped. See `finish_data_shards`.
@@ -23,7 +23,7 @@ import pyarrow.parquet as pq
 
 if TYPE_CHECKING:
     import polars as pl
-    from MEDS_data_quality.event_times import TimeWindow
+    from meds_data_quality.event_times import TimeWindow
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +138,7 @@ def rewrite_shard(
     fp: str, fill: list[str], drop: list[str], window: TimeWindow | None = None
 ) -> dict[str, Any]:
     """Rewrite one data shard to a temporary file next to it: with `window`, the events it rules out are dropped
-    (`MEDS_data_quality.event_times.filter_event_times`); `fill` columns get their visit's value (see
+    (`meds_data_quality.event_times.filter_event_times`); `fill` columns get their visit's value (see
     `OMOP_MEDS.utils.fill_visit_columns`), `drop` columns are left out, row and column order are kept. Returns the
     temporary file (`tmp`; None when nothing changes, and the shard is not rewritten), its `size` and `mtime_ns`, per
     `fill` column the number of events `filled`, the `window`'s counts (`event_times`, None without a window) and
@@ -151,7 +151,7 @@ def rewrite_shard(
     df = pl.read_parquet(path)
     kept, event_times = df, None
     if window is not None:
-        from MEDS_data_quality.event_times import filter_event_times
+        from meds_data_quality.event_times import filter_event_times
 
         kept, event_times = filter_event_times(df, window)
     # A visit's values come from all of its events, those dropped too: its start event can be one.
@@ -247,13 +247,13 @@ def finish_data_shards(
     4. With `work_dir`, each shard done is recorded in its `MANIFEST_FILE`; a rerun with the same columns and
        shards skips the shards recorded (if they are unchanged since) and keeps the counts and decisions recorded.
        Other settings or shards start over.
-    5. With an active `window` (`MEDS_data_quality.event_times.TimeWindow`), every shard is read, and its events
+    5. With an active `window` (`meds_data_quality.event_times.TimeWindow`), every shard is read, and its events
        before the window's minimum, after its maximum or before birth are dropped
-       (`MEDS_data_quality.event_times.filter_event_times`) before its visit columns are filled, from all the
+       (`meds_data_quality.event_times.filter_event_times`) before its visit columns are filled, from all the
        events of the visit. A shard that loses no event and has nothing else to change is not rewritten. Each
-       shard's counts go to `work_dir/dq_counts/` (`MEDS_data_quality.record.write_shard_counts`) before it is
+       shard's counts go to `work_dir/dq_counts/` (`meds_data_quality.record.write_shard_counts`) before it is
        recorded as done, so a rerun's totals count the shards an earlier attempt finished; the record returned is
-       their sum (`MEDS_data_quality.record.merge_stage_counts`), as MEDS-data-quality's `dq_filter_event_times`
+       their sum (`meds_data_quality.record.merge_stage_counts`), as meds_data_quality's `dq_filter_event_times`
        stage records it. The window's settings are part of the settings; `work_dir` is required.
 
     Examples:
@@ -287,7 +287,7 @@ def finish_data_shards(
         "off": list(off_columns),
         "shards": rels,
     }
-    from MEDS_data_quality.record import COUNTS_DIRNAME
+    from meds_data_quality.record import COUNTS_DIRNAME
 
     counts_root = work_dir / COUNTS_DIRNAME if work_dir is not None else None
     if window is not None and not window.active:
@@ -295,7 +295,7 @@ def finish_data_shards(
     # Where each shard's window counts go, and their header.
     dq: tuple[Path, dict[str, Any]] | None = None
     if window is not None:
-        from MEDS_data_quality.event_times import counts_header
+        from meds_data_quality.event_times import counts_header
 
         from .stages import CODES_METADATA_STAGE
 
@@ -388,7 +388,7 @@ def finish_data_shards(
         )
     record = None
     if dq is not None:
-        from MEDS_data_quality.record import merge_stage_counts
+        from meds_data_quality.record import merge_stage_counts
 
         record = merge_stage_counts(dq[0])
         if record is None or record["shards"] != len(shards):
@@ -419,7 +419,7 @@ def _run(
 
     def finish(fp: Path, rel: str, result: dict[str, Any]) -> None:
         if counts is not None:
-            from MEDS_data_quality.record import write_shard_counts
+            from meds_data_quality.record import write_shard_counts
 
             write_shard_counts(
                 counts[0],

@@ -36,7 +36,7 @@ comparable to one built by another: rebuild both arms of a comparison with the s
     `metadata/omop_meds/source_values.parquet`, which [`reference_dataset`](../convert/index.md#rebuild-with-the-settings-of-a-build) reads.
 - **Implausible event times can be dropped**: the new `omop_codes_metadata` options `event_time_min`,
     `event_time_max` and `drop_events_before_birth` (off by default) drop them with
-    [MEDS-data-quality](https://github.com/rvandewater/MEDS_data_quality), now a dependency, and record the counts
+    [meds_data_quality](https://github.com/rvandewater/meds_data_quality), now a dependency, and record the counts
     under `meds_data_quality` in `metadata/dataset.json` (see [Implausible dates](../convert/times.md#implausible-dates)).
 
 ## Upgrading to 0.7.0

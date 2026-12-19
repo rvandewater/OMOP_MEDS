@@ -1,5 +1,5 @@
 """The one rewrite of the data shards in `omop_codes_metadata`: parallel output equals serial, it resumes, and it
-drops implausible event times with MEDS-data-quality, counting them per shard."""
+drops implausible event times with meds_data_quality, counting them per shard."""
 
 import json
 import shutil
@@ -10,7 +10,7 @@ import meds
 import polars as pl
 import pytest
 from helpers import stage_local_demo_omop
-from MEDS_data_quality.event_times import resolve_window
+from meds_data_quality.event_times import resolve_window
 from OMOP_MEDS import data_shards
 from OMOP_MEDS.data_shards import MANIFEST_FILE, finish_data_shards
 from omop_run import run_omop
@@ -184,7 +184,7 @@ def test_rerun_resumes_from_the_manifest(tmp_path, monkeypatch):
 
 def test_event_times_dropped_in_the_rewrite(tmp_path):
     """The window drops the same events in workers as in this process, keeps the anchors, fills the visit columns
-    from a dropped start event and returns the summed counts as MEDS-data-quality records them."""
+    from a dropped start event and returns the summed counts as meds_data_quality records them."""
     _write_shards(tmp_path / "src", anchors=True)
     records = {}
     for workers in (1, 2):
@@ -273,7 +273,7 @@ def test_event_time_counts_survive_a_resume(tmp_path, monkeypatch):
 
 def test_demo_build_drops_implausible_times(tmp_path):
     """The options on a demo build (its dates are shifted to 2023-2202): the events outside the window are gone
-    before the code metadata and the note text are written, and `dataset.json` has MEDS-data-quality's record."""
+    before the code metadata and the note text are written, and `dataset.json` has meds_data_quality's record."""
     out = tmp_path / "out"
     run_omop(
         out,

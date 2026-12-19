@@ -212,7 +212,7 @@ CODES_METADATA_DEFAULTS: dict[str, Any] = {
     # Event columns (e.g. a site spec's department on the visit start event) to give every event of a visit, filled
     # the same way from the visit's start event; `visit_specialty_on_all_events` adds `visit_specialty`.
     "visit_columns_on_all_events": [],
-    # Drop events with implausible times in the same rewrite of the data shards, with MEDS-data-quality's
+    # Drop events with implausible times in the same rewrite of the data shards, with meds_data_quality's
     # `event_times` check, and record the counts in metadata/dataset.json under `meds_data_quality` (docs:
     # convert/times.md#implausible-dates). All off. Untimed, MEDS_BIRTH and MEDS_DEATH events are never dropped,
     # nor are subjects. Timed events before this ISO date or datetime (e.g. 1900-01-01):
@@ -227,8 +227,8 @@ CODES_METADATA_DEFAULTS: dict[str, Any] = {
     # With a rule above on, count (never drop) the subjects born in these years, or before event_time_min's year.
     "report_placeholder_birth_years": [1900],
 }
-#: The `omop_codes_metadata` options of MEDS-data-quality's `event_times` check
-#: (`MEDS_data_quality.event_times.resolve_window`).
+#: The `omop_codes_metadata` options of meds_data_quality's `event_times` check
+#: (`meds_data_quality.event_times.resolve_window`).
 EVENT_TIME_OPTIONS = (
     "event_time_min",
     "event_time_max",
@@ -735,7 +735,7 @@ def _codes_metadata(cfg: DictConfig) -> None:
 
     With the `EVENT_TIME_OPTIONS`, the events with implausible times are dropped in the rewrite of the data shards
     (`OMOP_MEDS.data_shards.finish_data_shards`), before anything else reads them, and the counts are recorded in
-    `metadata/dataset.json` as MEDS-data-quality records them (`MEDS_data_quality.record.append_records`).
+    `metadata/dataset.json` as meds_data_quality records them (`meds_data_quality.record.append_records`).
     """
     if cfg.worker != 0:
         return
@@ -765,7 +765,7 @@ def _codes_metadata(cfg: DictConfig) -> None:
         for c in columns
     ]
     from meds import dataset_metadata_filepath
-    from MEDS_data_quality.event_times import resolve_window
+    from meds_data_quality.event_times import resolve_window
 
     from .data_shards import finish_data_shards
 
@@ -828,7 +828,7 @@ def _codes_metadata(cfg: DictConfig) -> None:
         event_time_options=event_time_options,
     )
     if event_times is not None:
-        from MEDS_data_quality.record import append_records
+        from meds_data_quality.record import append_records
 
         # Replaced, not added again, when the stage runs again with the same settings.
         append_records(dataset_fp, dataset_fp, [event_times], replace=True)
@@ -853,7 +853,7 @@ def record_provenance(
     (`visit_columns_on_all_events`) and the columns of options that are off, which the data leaves out
     (`columns_left_out`; they are also removed from the `*_columns` lists MEDS-Extract wrote) and, with
     `note_text_output`, the counts `OMOP_MEDS.utils.write_note_texts` returned (`note_texts`), and the
-    `EVENT_TIME_OPTIONS` as given (`event_time_options`; their counts are MEDS-data-quality's record). With
+    `EVENT_TIME_OPTIONS` as given (`event_time_options`; their counts are meds_data_quality's record). With
     `source_value_fallback`, the kept source values are written to `metadata/omop_meds/source_values.parquet`
     (`persist_source_values`), named by `source_values_file`. A build without
     `dataset_version=` is

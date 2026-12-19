@@ -786,7 +786,7 @@ wheels = [
 [[package]]
 name = "meds-data-quality"
 version = "0.1.0"
-source = { git = "https://github.com/rvandewater/MEDS_data_quality?rev=a9923e94a58b9ee25f395c893976ed55a89f9483#a9923e94a58b9ee25f395c893976ed55a89f9483" }
+source = { git = "https://github.com/rvandewater/meds_data_quality?rev=95a5a9ecfb6159e1e3f4e6fd0d4cc1487dac6816#95a5a9ecfb6159e1e3f4e6fd0d4cc1487dac6816" }
 dependencies = [
     { name = "meds" },
     { name = "meds-transforms" },
@@ -1181,7 +1181,7 @@ requires-dist = [
     { name = "loguru" },
     { name = "mdformat-admon", marker = "extra == 'dev'" },
     { name = "meds", specifier = "~=0.4.1" },
-    { name = "meds-data-quality", git = "https://github.com/rvandewater/MEDS_data_quality?rev=a9923e94a58b9ee25f395c893976ed55a89f9483" },
+    { name = "meds-data-quality", git = "https://github.com/rvandewater/meds_data_quality?rev=95a5a9ecfb6159e1e3f4e6fd0d4cc1487dac6816" },
     { name = "meds-extract", extras = ["download"], specifier = ">=0.9.2,<0.10" },
     { name = "meds-extract", extras = ["redivis"], marker = "extra == 'redivis'" },
     { name = "mkdocs", marker = "extra == 'docs'", specifier = ">=1.6,<2" },

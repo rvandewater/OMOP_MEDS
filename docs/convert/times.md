@@ -138,7 +138,7 @@ Exports also carry dates that are not when anything happened, and the conversion
 - **events before birth**: a wrong or placeholder birth date, or prenatal records filed under the child.
 
 The [post-check](postcheck.md) counts them (checks `life` and `after_release`). These `omop_codes_metadata` options
-drop them, with the `event_times` check of [MEDS-data-quality](https://github.com/rvandewater/MEDS_data_quality), in
+drop them, with the `event_times` check of [meds_data_quality](https://github.com/rvandewater/meds_data_quality), in
 the rewrite of the data shards the stage makes anyway (no extra pass). All are off by default, and every OMOP
 version behaves the same.
 
@@ -172,7 +172,7 @@ neonatal data.
 The events are dropped before the stage writes `metadata/codes.parquet` and the
 [note text](notes.md#note-text-note_text_output), so these list only the events left. The post-check's
 `after_release` still counts the deaths after the export date, which are kept. The counts go to the log and, as
-MEDS-data-quality records them, to a list under `meds_data_quality` in `metadata/dataset.json` (aggregates only;
+meds_data_quality records them, to a list under `meds_data_quality` in `metadata/dataset.json` (aggregates only;
 shortened here):
 
 ```json
@@ -219,11 +219,11 @@ build again to get the dropped events back.
 
 ### An existing build
 
-MEDS-data-quality's `event_times` pipeline applies the same check to a build without converting it again. It writes a
+meds_data_quality's `event_times` pipeline applies the same check to a build without converting it again. It writes a
 corrected copy and leaves the build as it is; the record is the same, with `stage: dq_filter_event_times`:
 
 ```bash
-MEDS_transform-pipeline pkg://MEDS_data_quality.pipelines.event_times.yaml --overrides \
+MEDS_transform-pipeline pkg://meds_data_quality.pipelines.event_times.yaml --overrides \
   input_dir=/tmp/omop_meds_output output_dir=/tmp/omop_meds_checked \
   ++stage_cfg.event_time_min=1900-01-01 ++stage_cfg.event_time_max=dataset_version \
   ++stage_cfg.drop_events_before_birth=true
@@ -232,7 +232,7 @@ MEDS_transform-pipeline pkg://MEDS_data_quality.pipelines.event_times.yaml --ove
 A build made without a date as `dataset_version=` needs the export date itself, e.g.
 `++stage_cfg.event_time_max=2026-12-11`. `event_times_report.yaml` only counts, and `event_times_sumeds.yaml` also
 enriches the codes with suMEDS; see the
-[MEDS-data-quality README](https://github.com/rvandewater/MEDS_data_quality#pipelines). The pipelines copy
+[meds_data_quality README](https://github.com/rvandewater/meds_data_quality#pipelines). The pipelines copy
 `metadata/codes.parquet` unchanged, so the copy's code metadata can list codes whose events were all dropped.
 
 ## Related
