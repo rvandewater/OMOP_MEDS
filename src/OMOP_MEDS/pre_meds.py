@@ -637,7 +637,7 @@ def main(cfg: DictConfig) -> None:
         if reference_source_values is None:
             message = (
                 "reference_dataset: the reference recorded no kept source values (omop_meds.source_values_file, "
-                "written from the release after 0.7.1)"
+                "written from 0.8.0)"
             )
             if cfg.get("reference_strict", False):
                 raise ValueError(f"{message} (reference_strict=true).")
