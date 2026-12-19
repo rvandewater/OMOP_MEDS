@@ -523,6 +523,15 @@ def test_codes_metadata_without_description_is_reported_and_without_code_fails_f
         main(["--meds-dir", str(root)])
 
 
+@pytest.mark.parametrize("command", [[], ["run"], ["merge"]])
+def test_help_prints(command: list[str], capsys):
+    """`--help` formats every option's help: in 0.8.0, `run --help` failed on the memory share's "%"."""
+    with pytest.raises(SystemExit) as e:
+        main([*command, "--help"])
+    assert e.value.code == 0
+    assert "usage:" in capsys.readouterr().out
+
+
 def test_strict_exits_nonzero_on_a_failure(tmp_path: Path):
     root = write_dataset(tmp_path, LEAKS["untimed diagnosis"][0](clean_events()))
     with pytest.raises(SystemExit) as e:

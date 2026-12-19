@@ -1818,7 +1818,8 @@ def main(argv: list[str] | None = None) -> None:
         type=float,
         help="the job's memory in GiB, when the post-check cannot see it (default: SLURM's variables, the cgroup's "
         "limit, else the machine's memory); the workers use at most "
-        f"{MEMORY_SHARE:.0%} of it",
+        # argparse %-formats help strings: a bare "%" before "of" would be read as the conversion "% o".
+        f"{MEMORY_SHARE:.0%}% of it",
     )
     merge.add_argument("partials", nargs="+", type=Path)
     argv = sys.argv[1:] if argv is None else list(argv)
