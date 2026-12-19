@@ -212,7 +212,30 @@ CODES_METADATA_DEFAULTS: dict[str, Any] = {
     # Event columns (e.g. a site spec's department on the visit start event) to give every event of a visit, filled
     # the same way from the visit's start event; `visit_specialty_on_all_events` adds `visit_specialty`.
     "visit_columns_on_all_events": [],
+    # Drop events with implausible times in the same rewrite of the data shards, with meds_data_quality's
+    # `event_times` check, and record the counts in metadata/dataset.json under `meds_data_quality` (docs:
+    # convert/times.md#implausible-dates). All off. Untimed, MEDS_BIRTH and MEDS_DEATH events are never dropped,
+    # nor are subjects. Timed events before this ISO date or datetime (e.g. 1900-01-01):
+    "event_time_min": None,
+    # Timed events after this ISO datetime, or after the end of this date; `dataset_version` takes the build's
+    # `dataset_version=`, which must then be a date (the export date):
+    "event_time_max": None,
+    # Timed events earlier than the subject's MEDS_BIRTH minus `birth_margin_days` (e.g. 270 keeps prenatal
+    # records):
+    "drop_events_before_birth": False,
+    "birth_margin_days": 0,
+    # With a rule above on, count (never drop) the subjects born in these years, or before event_time_min's year.
+    "report_placeholder_birth_years": [1900],
 }
+#: The `omop_codes_metadata` options of meds_data_quality's `event_times` check
+#: (`meds_data_quality.event_times.resolve_window`).
+EVENT_TIME_OPTIONS = (
+    "event_time_min",
+    "event_time_max",
+    "drop_events_before_birth",
+    "birth_margin_days",
+    "report_placeholder_birth_years",
+)
 
 
 def pre_meds_config(
@@ -709,6 +732,10 @@ def _codes_metadata(cfg: DictConfig) -> None:
     download. See `OMOP_MEDS.utils.finish_codes_metadata`. With the `omop_pre_meds` option `note_text_output`, it
     also writes the note text of each data shard to `notes/` (`OMOP_MEDS.utils.write_note_texts`), after the
     subject split and before the pre-MEDS tables are cleaned up.
+
+    With the `EVENT_TIME_OPTIONS`, the events with implausible times are dropped in the rewrite of the data shards
+    (`OMOP_MEDS.data_shards.finish_data_shards`), before anything else reads them, and the counts are recorded in
+    `metadata/dataset.json` as meds_data_quality records them (`meds_data_quality.record.append_records`).
     """
     if cfg.worker != 0:
         return
@@ -737,15 +764,38 @@ def _codes_metadata(cfg: DictConfig) -> None:
         if not options.get(option, PRE_MEDS_DEFAULTS[option])
         for c in columns
     ]
+    from meds import dataset_metadata_filepath
+    from meds_data_quality.event_times import resolve_window
+
     from .data_shards import finish_data_shards
 
+    dataset_fp = cohort_dir / dataset_metadata_filepath
+    event_time_options = {
+        k: OmegaConf.to_container(v) if OmegaConf.is_config(v) else v
+        for k in EVENT_TIME_OPTIONS
+        for v in [stage_cfg.get(k, CODES_METADATA_DEFAULTS[k])]
+    }
+    # Resolved first: a bad value (e.g. event_time_max=dataset_version without a date) stops before any rewrite.
+    window = resolve_window(
+        event_time_options,
+        json.loads(dataset_fp.read_text()) if dataset_fp.is_file() else None,
+    )
     # One parallel rewrite of the data shards, resumable from the stage's own folder.
-    filled, left_out = finish_data_shards(
+    filled, left_out, event_times = finish_data_shards(
         cohort_dir,
         visit_columns,
         off_columns,
         work_dir=Path(cfg.output_dir) / CODES_METADATA_STAGE,
+        window=window,
     )
+    if event_times is not None:
+        counts = event_times["counts"]
+        reasons = ", ".join(f"{r} {n:,}" for r, n in counts["by_reason"].items())
+        logger.info(
+            f"Dropped {counts['events_dropped']:,} of {counts['events']:,} events with implausible times "
+            f"({reasons or 'none'}); {counts['placeholder_birth_year_subjects']:,} subjects, kept, were born in "
+            "a placeholder year."
+        )
     for column, n in filled.items():
         logger.info(f"Gave {n:,} more events their visit's {column}.")
     visit_columns = list(filled)
@@ -775,7 +825,13 @@ def _codes_metadata(cfg: DictConfig) -> None:
         visit_columns_on_all_events=[c for c in visit_columns if c not in left_out],
         columns_left_out=left_out,
         note_texts=note_texts,
+        event_time_options=event_time_options,
     )
+    if event_times is not None:
+        from meds_data_quality.record import append_records
+
+        # Replaced, not added again, when the stage runs again with the same settings.
+        append_records(dataset_fp, dataset_fp, [event_times], replace=True)
 
 
 def record_provenance(
@@ -786,6 +842,7 @@ def record_provenance(
     columns_left_out: list[str] | None = None,
     visit_columns_on_all_events: list[str] | None = None,
     note_texts: dict[str, int] | None = None,
+    event_time_options: dict[str, Any] | None = None,
 ) -> None:
     """Record in `metadata/dataset.json` which OMOP_MEDS version and settings built the dataset.
 
@@ -795,7 +852,8 @@ def record_provenance(
     specialty (`visit_specialty_on_all_events`), the columns every event of a visit got from its start event
     (`visit_columns_on_all_events`) and the columns of options that are off, which the data leaves out
     (`columns_left_out`; they are also removed from the `*_columns` lists MEDS-Extract wrote) and, with
-    `note_text_output`, the counts `OMOP_MEDS.utils.write_note_texts` returned (`note_texts`). With
+    `note_text_output`, the counts `OMOP_MEDS.utils.write_note_texts` returned (`note_texts`), and the
+    `EVENT_TIME_OPTIONS` as given (`event_time_options`; their counts are meds_data_quality's record). With
     `source_value_fallback`, the kept source values are written to `metadata/omop_meds/source_values.parquet`
     (`persist_source_values`), named by `source_values_file`. A build without
     `dataset_version=` is
@@ -845,6 +903,7 @@ def record_provenance(
         "visit_columns_on_all_events": list(visit_columns_on_all_events or []),
         "columns_left_out": sorted(columns_left_out or []),
         **(note_texts or {}),
+        **(event_time_options or {}),
     }
     dataset = json.loads(dataset_fp.read_text())
     # MEDS-Extract listed the extension columns before they were left out.

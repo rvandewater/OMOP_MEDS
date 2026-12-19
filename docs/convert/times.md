@@ -126,10 +126,120 @@ rows with its `plausibleStartBeforeEnd` check.
     These ends were kept before 0.7.0, so a build of such an export now has later visit ends: tasks that end or
     trigger at a discharge (e.g. an ACES `hospital_discharge` predicate on `//end`) can change.
 
+## Implausible dates
+
+Exports also carry dates that are not when anything happened, and the conversion keeps them by default:
+
+- **future events**: scheduled appointments (a visit booked for next month is in the export as a visit), planned
+    drug ends and other planned dates after the export date. A model trained on them sees the future: a
+    prediction made on the export date would know which patients have a follow-up booked.
+- **placeholders**: far-past dates for a missing date (such as 1900-01-01, or a birth year of 1900) and far-future
+    ones (a visit or drug ending on 2099-12-31).
+- **events before birth**: a wrong or placeholder birth date, or prenatal records filed under the child.
+
+The [post-check](postcheck.md) counts them (checks `life` and `after_release`). These `omop_codes_metadata` options
+drop them, with the `event_times` check of [meds_data_quality](https://github.com/rvandewater/meds_data_quality), in
+the rewrite of the data shards the stage makes anyway (no extra pass). All are off by default, and every OMOP
+version behaves the same.
+
+| Option                           | Drops                                                                                                                                                           |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `event_time_min`                 | timed events before this ISO date or datetime (`before_min`)                                                                                                    |
+| `event_time_max`                 | timed events after this ISO datetime, or after the end of this date; `dataset_version` takes the build's `dataset_version=` (the end of that day) (`after_max`) |
+| `drop_events_before_birth`       | timed events earlier than the subject's `MEDS_BIRTH` time minus `birth_margin_days` (`before_birth`)                                                            |
+| `birth_margin_days`              | (default 0) how many days before birth are still kept: e.g. `270` keeps prenatal records                                                                        |
+| `report_placeholder_birth_years` | nothing: with one of the options above on, the persons born in these years (default `[1900]`) or before `event_time_min`'s year are counted                     |
+
+Untimed (static) events, such as gender or race, and the `MEDS_BIRTH` and `MEDS_DEATH` events are never dropped, and
+no person is dropped: a person with a placeholder birth year keeps their events, and is counted so that you can
+decide (for example exclude them in your cohort definition). An event that breaks several rules is counted under the
+first of `before_min`, `after_max`, `before_birth`. A visit column given to every event of a visit
+([`visit_columns_on_all_events`](visits.md#provider-specialty)) still comes from the visit's start event when the
+start event is dropped.
+
+For most exports we recommend:
+
+```bash
+meds-extract-run spec=OMOP output_dir=/tmp/omop_meds_output do_download=false input_dir=/path/to/omop_input \
+  dataset_version=2026-12-11 \
+  "overrides=['++stage_cfg.event_time_min=1900-01-01','++stage_cfg.event_time_max=dataset_version','++stage_cfg.drop_events_before_birth=true']"
+```
+
+with `dataset_version=` the export date: `event_time_max: dataset_version` needs it to be a date (or datetime), and
+stops with an error before the stage changes any data otherwise. Add `'++stage_cfg.birth_margin_days=270'` for maternal and
+neonatal data.
+
+The events are dropped before the stage writes `metadata/codes.parquet` and the
+[note text](notes.md#note-text-note_text_output), so these list only the events left. The post-check's
+`after_release` still counts the deaths after the export date, which are kept. The counts go to the log and, as
+meds_data_quality records them, to a list under `meds_data_quality` in `metadata/dataset.json` (aggregates only;
+shortened here):
+
+```json
+{
+  "check": "event_times",
+  "stage": "omop_codes_metadata",
+  "action": "drop",
+  "settings": {
+    "event_time_min": "1900-01-01T00:00:00",
+    "event_time_max": "2026-12-11T23:59:59.999999",
+    "event_time_max_from": "dataset_version",
+    "drop_events_before_birth": true,
+    "birth_margin_days": 0,
+    "report_placeholder_birth_years": [
+      1900
+    ],
+    "group_by": "source_block"
+  },
+  "counts": {
+    "by_group": {
+      "visit_occurrence": {
+        "after_max": 800
+      },
+      "...": {}
+    },
+    "by_reason": {
+      "after_max": 900,
+      "before_birth": 25,
+      "before_min": 10
+    },
+    "events": 500000,
+    "events_dropped": 935,
+    "placeholder_birth_year_subjects": 20,
+    "...": 0
+  },
+  "shards": 3,
+  "meds_data_quality_version": "0.1.0"
+}
+```
+
+`by_group` counts per OMOP table (from `source_block`). The counts of each shard are kept in the stage's folder
+until the run ends, so a run interrupted and started again records the same totals. The shards are changed in place:
+build again to get the dropped events back.
+
+### An existing build
+
+meds_data_quality's `event_times` pipeline applies the same check to a build without converting it again. It writes a
+corrected copy and leaves the build as it is; the record is the same, with `stage: dq_filter_event_times`:
+
+```bash
+MEDS_transform-pipeline pkg://meds_data_quality.pipelines.event_times.yaml --overrides \
+  input_dir=/tmp/omop_meds_output output_dir=/tmp/omop_meds_checked \
+  ++stage_cfg.event_time_min=1900-01-01 ++stage_cfg.event_time_max=dataset_version \
+  ++stage_cfg.drop_events_before_birth=true
+```
+
+A build made without a date as `dataset_version=` needs the export date itself, e.g.
+`++stage_cfg.event_time_max=2026-12-11`. `event_times_report.yaml` only counts, and `event_times_sumeds.yaml` also
+enriches the codes with suMEDS; see the
+[meds_data_quality README](https://github.com/rvandewater/meds_data_quality#pipelines). The pipelines copy
+`metadata/codes.parquet` unchanged, so the copy's code metadata can list codes whose events were all dropped.
+
 ## Related
 
 - [Notes and leakage-safe note times](notes.md): last-edit timestamps.
 - [Differences with meds_etl_omop](../reference/meds-etl-omop.md#prior-art-on-unknown-times): how meds_etl and FEMR
     handle unknown times.
+- [Post-check](postcheck.md): counts events before birth and after the export date.
 - THEMIS conventions on [dates](https://ohdsi.github.io/Themis/tag_dates.html) and
     [observation periods for EHR data](https://ohdsi.github.io/Themis/obs_periods_for_ehr.html).
