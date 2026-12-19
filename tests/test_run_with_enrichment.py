@@ -10,6 +10,9 @@ The ontology source is a tiny pack repository in suMEDS's `sumeds-ontologies/0.1
 from `packs`, so the test reads nothing over the network and does not depend on the published packs. The demo
 resources hold no ICD or LOINC codes, so the packs cover two of their local MIMIC-IV vocabularies instead, with
 made-up titles and parents. suMEDS reads `vocabulary_id//concept_code` codes the same way for every vocabulary.
+
+The contract is about pack enrichment, without an Athena source, so its runs leave out the spec's `athena_csv` (the
+source's own vocabulary); `e2e_demo_test.py` tests the ancestors from it.
 """
 
 from pathlib import Path
@@ -45,6 +48,23 @@ class TestEnrichment(EnrichmentContract):
     }
     # A code of a vocabulary without a pack.
     unenriched_codes = ["mimiciv_meas_chart//225059"]
+
+    @classmethod
+    def run_etl(cls, output_dir: Path, raw_dir: Path, *args: str, **kwargs) -> Path:
+        """The contract's run, without the spec's Athena source: in the contract's own `overrides=[...]`, or in
+        one of its own (`meds-extract-run` takes one `overrides` argument)."""
+        no_athena = "'++stage_cfg.athena_csv=null'"
+        overrides = [a for a in args if a.startswith("overrides=[")]
+        if overrides:
+            args = tuple(
+                a.replace("overrides=[", f"overrides=[{no_athena},", 1)
+                if a == overrides[0]
+                else a
+                for a in args
+            )
+        else:
+            args = (*args, f"overrides=[{no_athena}]")
+        return super().run_etl(output_dir, raw_dir, *args, **kwargs)
 
     @pytest.fixture(scope="class")
     @classmethod

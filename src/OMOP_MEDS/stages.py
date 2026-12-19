@@ -9,8 +9,9 @@ The registered spec `OMOP` (`configs/event_configs.yaml`) runs the whole ETL wit
 2. MEDS-Extract's canonical stages extract the MEDS events;
 3. `omop_codes_metadata` (a post-stage) writes `metadata/codes.parquet`: every code with its OMOP concept's
    description and "Maps to" parents, from the source database's own vocabulary tables;
-4. `sumeds_enrich` (registered by suMEDS) adds vocabulary titles and ancestors, and records the enrichment in
-   `metadata/dataset.json`.
+4. `sumeds_enrich` (registered by suMEDS) adds every code's ancestors from the source's own `concept_ancestor`
+   (the pre-MEDS vocabulary, its `athena_csv`) and vocabulary titles and ancestors from its packs, and records
+   the enrichment in `metadata/dataset.json`.
 
 Every stage process of a pipeline imports this module, so its top-level imports stay light: the pre-MEDS and
 code metadata code is imported when a stage runs.
@@ -46,8 +47,9 @@ OPTION_COLUMNS: dict[str, tuple[str, ...]] = {
 #: Written by `omop_pre_meds` into its output dir: the OMOP_MEDS version and the options that built the pre-MEDS
 #: tables, which `omop_codes_metadata` records in `metadata/dataset.json`.
 SETTINGS_FILE = "omop_meds_settings.json"
-#: The vocabulary tables the ETL reads: without `concept_relationship`, codes have no "Maps to" parents.
-VOCABULARY_TABLES = ("concept", "concept_relationship")
+#: The vocabulary tables the ETL reads: without `concept_relationship`, codes have no "Maps to" parents, without
+#: `concept_ancestor` no ancestors.
+VOCABULARY_TABLES = ("concept", "concept_relationship", "concept_ancestor")
 #: The `cdm_source` fields recorded in `metadata/dataset.json`: names, versions and dates of the source and its
 #: CDM. `source_release_date` is the source's data cut-off, which tells censoring from the absence of an outcome.
 #: The free text (`source_description`) and references (`source_documentation_reference`, `cdm_etl_reference`,
@@ -257,7 +259,8 @@ def _pre_meds(cfg: DictConfig) -> None:
 
     It joins every event table to its concepts (`preferred_vocabulary_name`, `preferred_concept_name`,
     `preferred_concept_id`), resolves note times, links persons to their death and birth, and writes the
-    vocabulary tables the code metadata stage reads (`concept`, `concept_relationship`, `codes`). Every table
+    vocabulary tables the code metadata stages read (`concept`, `concept_relationship`, `codes`, and
+    `concept_ancestor`, without rows when the input has none, for `sumeds_enrich`). Every table
     the spec extracts is written: a table the input lacks, or that has no rows, is written empty, so the one
     registered spec fits every OMOP dataset. See `PRE_MEDS_DEFAULTS` for the options.
     """

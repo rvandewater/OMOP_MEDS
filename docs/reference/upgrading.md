@@ -32,6 +32,14 @@ comparable to one built by another: rebuild both arms of a comparison with the s
     batched table's file with more rows than `pre_meds_batch_input_rows`, a single-file table or a shard, is now read
     in ranges of that many rows instead of whole; its pre-MEDS output becomes a directory of parts. A single-file table
     whose Parquet footer is above 64 MB is first rewritten with larger row groups (`pre_meds_rewrite_large_footers`).
+- **Code ancestors from the source's own vocabulary**: the spec's `sumeds_enrich` stage now reads the source's
+    `concept` and `concept_ancestor` (`athena_csv`, the pre-MEDS folder), so `codes.parquet` lists every code's
+    ancestors in `parent_codes` and is larger. An instance without `concept_ancestor` gets none (listed in
+    `missing_vocabulary_tables`); enrich such a build later with an Athena download
+    (see [Code metadata](../convert/code-metadata.md#concepts-missing-from-the-instance)). When the ontology packs
+    cannot be read, the build keeps these ancestors and `sumeds_enrichment` records `"status": "partial"`, which
+    `suMEDS-enrich $MEDS_DIR` [completes later](../convert/code-metadata.md#complete-a-partial-enrichment); before, the
+    whole enrichment failed.
 - **Kept source values under `metadata/`**: with `source_value_fallback`, a build writes the source values it kept to
     `metadata/omop_meds/source_values.parquet`, which [`reference_dataset`](../convert/index.md#rebuild-with-the-settings-of-a-build) reads.
 

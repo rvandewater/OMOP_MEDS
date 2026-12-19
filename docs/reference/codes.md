@@ -278,7 +278,13 @@ vocabulary tables, each code gets:
 - `parent_codes`: the `vocabulary_id//concept_code` of every concept it "Maps to" in
     [`concept_relationship`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept_relationship). A standard
     concept maps to itself, so a prefixed code (e.g. `CONDITION_ERA//SNOMED//44054006//start`) lists the vocabulary
-    code of its concept (`SNOMED//44054006`), while a code that already is that vocabulary code does not list itself;
+    code of its concept (`SNOMED//44054006`), while a code that already is that vocabulary code does not list itself.
+    The last stage, `sumeds_enrich`, adds every code's ancestors in the source's own
+    [`concept_ancestor`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept_ancestor) (proper ancestors of
+    valid concepts), so a build has the instance's SNOMED, RxNorm, LOINC, ... hierarchy without an Athena download:
+    the descendants of a concept (e.g. every kind of heart failure) are the codes that list it. A non-standard code
+    (e.g. ICD10CM), in no hierarchy itself, gets the ancestors of the concept it "Maps to"; two concepts that are each
+    other's ancestor are left out. See [suMEDS enrichment](../convert/code-metadata.md#sumeds-enrichment);
 - `vocabulary_id` and `concept_code` of the concept;
 - `domain_id`, `concept_class_id` and `standard_concept` of the concept, as strings, to filter codes by domain, class
     or standardness. They are null for a code without a concept (e.g. `MEDS_BIRTH`) or whose concept is not in the
@@ -288,4 +294,4 @@ vocabulary tables, each code gets:
 The file validates against [`meds.CodeMetadataSchema`](https://github.com/Medical-Event-Data-Standard/meds#the-codemetadataschema-schema).
 Concepts missing from the source's `concept` table keep their `concept_id` but get no description; the
 [Athena fallback](../convert/code-metadata.md#athena-fallback) fills them, and
-[suMEDS](../convert/code-metadata.md#sumeds-enrichment) adds vocabulary ancestors.
+[suMEDS](../convert/code-metadata.md#sumeds-enrichment) adds the ancestors.

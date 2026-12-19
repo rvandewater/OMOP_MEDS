@@ -252,7 +252,7 @@ def test_pre_stage_records_the_run_not_the_package_defaults(
         "tables_to_ignore_removed": ["cost"],
         "tables_converted": ["death", "person"],
         "tables_present_not_converted": ["cdm_source", "note_nlp", "vocabulary"],
-        "missing_vocabulary_tables": ["concept_relationship"],
+        "missing_vocabulary_tables": ["concept_relationship", "concept_ancestor"],
         "cdm_source_name": "Synthetic",
         "cdm_source_abbreviation": "SYN",
         "cdm_release_date": "2024-01-31",

@@ -1,8 +1,11 @@
 # suMEDS enrichment rules for OMOP_MEDS code metadata (format `sumeds-rules/0.1`, read by suMEDS >= 0.4;
-# https://github.com/rvandewater/SumMEDS), registered as `OMOP` (see pyproject.toml). The runner's last step
-# applies them to metadata/codes.parquet; for an existing build:
+# https://github.com/rvandewater/SumMEDS), registered as `OMOP` (see pyproject.toml). The spec's last stage,
+# `sumeds_enrich`, applies them to metadata/codes.parquet; for an existing build (the MEDS root), with the rules and
+# options its metadata/dataset.json records:
 #
-#   suMEDS-enrich "$OUT/metadata/codes.parquet" -o "$OUT/metadata/codes.parquet" --rules OMOP
+#   suMEDS-enrich "$OUT"
+#
+# A build without that record (built with `skip_stages=[sumeds_enrich]`) needs `--rules OMOP`.
 #
 # There are deliberately no rules. OMOP codes already are `vocabulary_id//concept_code`, which suMEDS's built-in
 # `VOCABULARY//CODE` layout reads without a rule. suMEDS validates them against its versioned ontology packs

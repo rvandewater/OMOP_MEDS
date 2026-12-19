@@ -97,7 +97,13 @@ logger = logging.getLogger(__name__)
 
 DATA_FILE_EXTENSIONS = premeds_cfg.raw_data_extensions
 #: The tables pre-MEDS writes besides those of its table preprocessors (`set_up_metadata`).
-METADATA_TABLES = ("person_birth_death", "concept", "concept_relationship", "codes")
+METADATA_TABLES = (
+    "person_birth_death",
+    "concept",
+    "concept_relationship",
+    "concept_ancestor",
+    "codes",
+)
 #: Event tables whose events carry the specialty of their own provider (`provider_specialty`), besides the
 #: visit's (`visit_specialty`): the provider is known when the event is recorded.
 PROVIDER_TABLES = (

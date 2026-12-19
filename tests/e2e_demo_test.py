@@ -7,7 +7,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from meds import CodeMetadataSchema
-from helpers import DEMO_RESOURCES_DIR
+from sumeds.cli import enrich_main
+from sumeds.testing import write_ontology_source
+from helpers import DEMO_RESOURCES_DIR, stage_demo_with_hierarchy
 from omop_run import run_omop
 
 from OMOP_MEDS import __version__
@@ -89,7 +91,8 @@ def assert_demo_cohort(
     assert (dataset["etl_name"], dataset["etl_version"]) == ("OMOP_MEDS", __version__)
     assert dataset["dataset_version"] == f"{source_version}:{__version__}"
     if enriched:
-        # Enriched, or soft-failed (e.g. GitHub unreachable): either way the run succeeds and says so.
+        # Enriched, partially (packs unreachable, e.g. GitHub) or not at all (soft-failed): either way the run
+        # succeeds and says so.
         assert dataset["sumeds_enrichment"]["rules"] == "OMOP"
     else:
         assert "sumeds_enrichment" not in dataset
@@ -162,9 +165,10 @@ def test_local_e2e_demo_resources(local_demo_cohort: Path):
         "n_subjects_per_shard": 10_000,
         "external_splits": False,
     }
+    # The demo has no concept_ancestor: its codes get no ancestors.
+    assert settings["missing_vocabulary_tables"] == ["concept_ancestor"]
     for absent in (
         "tables_present_not_converted",
-        "missing_vocabulary_tables",
         "tables_to_ignore_added",
         "tables_to_ignore_removed",
         "custom_config",
@@ -262,6 +266,70 @@ def test_local_e2e_demo_codes_metadata_is_valid_and_described(local_demo_cohort:
     assert observation["domain_id"].is_not_null().sum() > 0
     assert observation["concept_class_id"].is_not_null().sum() > 0
     assert codes_table.schema.field("domain_id").type == pa.string()
+
+
+#: The parent codes of the codes of `helpers.stage_demo_with_hierarchy`'s concepts, from their "Maps to" targets
+#: (`omop_codes_metadata`) and their ancestors in the source's `concept_ancestor` (suMEDS, from the pre-MEDS
+#: vocabulary): proper ancestors only, valid ones only (not the retired S4); a prefixed code (DRUG_ERA//) keeps
+#: its concept's code and gets its ancestors. Two differ from giving each code only its own concept's ancestors:
+#: the non-standard ICD10CM code, in no hierarchy itself, also gets the ancestors of the concept it maps to (S2),
+#: and the pair that is each other's ancestor (X20, X21) is dropped as no hierarchy.
+HIERARCHY_PARENTS = {
+    "SNOMED//S2": ["SNOMED//S1", "SNOMED//S3"],
+    "ICD10CM//I50.1": ["SNOMED//S1", "SNOMED//S2", "SNOMED//S3"],
+    "SNOMED//X21": None,
+    "RxNorm//R10": ["ATC//A11", "ATC//A12"],
+    "DRUG_ERA//RxNorm//R10": ["ATC//A11", "ATC//A12", "RxNorm//R10"],
+}
+
+
+def test_local_e2e_demo_codes_get_their_ancestors_from_the_source_vocabulary(
+    tmp_path: Path, local_demo_cohort: Path
+):
+    """The demo with a synthetic vocabulary hierarchy, converted by the spec with its suMEDS enrichment while the
+    ontology packs cannot be read (`offline`, empty cache): each code, at its start and end, gets the parents of
+    `HIERARCHY_PARENTS` from the source's own vocabulary; the demo's own codes keep theirs. dataset.json records a
+    partial enrichment without the build's paths, which `suMEDS-enrich MEDS_ROOT` completes without that
+    vocabulary (deleted with the intermediates)."""
+    raw = stage_demo_with_hierarchy(tmp_path / "raw")
+    out = tmp_path / "out"
+    run_omop(
+        out,
+        raw,
+        "overrides=['++stage_cfg.offline=true']",
+        env={"XDG_CACHE_HOME": str(tmp_path / "empty_cache")},
+    )
+
+    codes = pl.read_parquet(out / "metadata" / "codes.parquet")
+    parents = dict(codes.select("code", pl.col("parent_codes").list.sort()).rows())
+    for base, expected in HIERARCHY_PARENTS.items():
+        for suffix in ("//start", "//end"):
+            assert parents[base + suffix] == expected, base + suffix
+    plain = dict(
+        pl.read_parquet(local_demo_cohort / "metadata" / "codes.parquet")
+        .select("code", pl.col("parent_codes").list.sort())
+        .rows()
+    )
+    assert {c: parents[c] for c in plain} == plain
+    dataset = json.loads((out / "metadata" / "dataset.json").read_text())
+    record = dataset["sumeds_enrichment"]
+    assert record["enriched"] and record["athena"] and record["status"] == "partial"
+    sources = {name: s["status"] for name, s in record["sources"].items()}
+    assert sources == {"athena": "applied", "rules": "applied", "packs": "failed"}
+    assert record["retry"] == "suMEDS-enrich <MEDS_ROOT>"
+    # suMEDS's packs error names the cache folder it looked in, but no path of the build.
+    assert str(raw) not in json.dumps(dataset) and str(out) not in json.dumps(dataset)
+
+    # Completed once the packs can be read: the pre-MEDS vocabulary is gone, and not needed.
+    packs = {"ICD10CM": {"I50": None, "I50.1": "I50"}}
+    source = write_ontology_source(tmp_path / "packs", packs)
+    assert enrich_main([str(out), "--ontology-source", str(source)]) == 0
+    dataset = json.loads((out / "metadata" / "dataset.json").read_text())
+    assert dataset["sumeds_enrichment"]["status"] == "complete"
+    codes = pl.read_parquet(out / "metadata" / "codes.parquet")
+    parents = dict(codes.select("code", pl.col("parent_codes").list.sort()).rows())
+    expected = ["ICD10CM//I50", *HIERARCHY_PARENTS["ICD10CM//I50.1"]]
+    assert parents["ICD10CM//I50.1//start"] == expected
 
 
 def test_local_e2e_demo_passes_the_postcheck(

@@ -370,6 +370,7 @@ N_DEMO_CONCEPTS = pl.read_csv(DEMO_RESOURCES_DIR / "concept.csv").height
 METADATA_FILES = [
     "codes.parquet",
     "concept.parquet",
+    "concept_ancestor.parquet",
     "concept_relationship.parquet",
     "person_birth_death.parquet",
 ]

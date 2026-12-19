@@ -83,7 +83,9 @@ Defaults are [`CODES_METADATA_DEFAULTS`](../api/OMOP_MEDS/stages.md#OMOP_MEDS.st
 The stage comes from [suMEDS](https://github.com/rvandewater/SumMEDS). Its options (`rules`, `strict`, `offline`,
 `ontology_source`, `loinc_hierarchy`, ...) are those of `suMEDS-enrich`, spelled with underscores; see the
 [suMEDS documentation](https://github.com/rvandewater/SumMEDS/blob/main/docs/usage.md#enrich-inside-a-meds-extract-etl)
-and [suMEDS enrichment](../convert/code-metadata.md#sumeds-enrichment). The spec sets `rules: OMOP`.
+and [suMEDS enrichment](../convert/code-metadata.md#sumeds-enrichment). The spec sets `rules: OMOP` and
+`athena_csv: ${output_dir}/omop_pre_meds`, the source's own vocabulary (`concept`, `concept_ancestor`), from which
+every code gets its ancestors; `"overrides=['++stage_cfg.athena_csv=null']"` leaves it out.
 
 ## MEDS-Extract and runner options
 

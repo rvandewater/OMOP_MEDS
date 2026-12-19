@@ -35,12 +35,13 @@ for:
 ## Vocabulary tables
 
 The [standardized vocabularies](https://ohdsi.github.io/TheBookOfOhdsi/StandardizedVocabularies.html) turn the
-`*_concept_id` of each row into a code. The ETL reads two of their tables:
+`*_concept_id` of each row into a code. The ETL reads three of their tables:
 
-| Table                                                                                             | Needed?      | Without it                                                                                       |
-| ------------------------------------------------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------ |
-| [`concept`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept)                           | **required** | the run stops with `No concept table found in the input directory.`                              |
-| [`concept_relationship`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept_relationship) | recommended  | codes get no "Maps to" parent codes in `codes.parquet`, with a warning; the events are unchanged |
+| Table                                                                                             | Needed?      | Without it                                                                                                 |
+| ------------------------------------------------------------------------------------------------- | ------------ | ---------------------------------------------------------------------------------------------------------- |
+| [`concept`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept)                           | **required** | the run stops with `No concept table found in the input directory.`                                        |
+| [`concept_relationship`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept_relationship) | recommended  | codes get no "Maps to" parent codes in `codes.parquet`, with a warning; the events are unchanged           |
+| [`concept_ancestor`](https://ohdsi.github.io/CommonDataModel/cdm54.html#concept_ancestor)         | recommended  | codes get no [ancestors](../reference/codes.md#code-metadata) in `codes.parquet`; the events are unchanged |
 
 A concept missing from `concept` gives a fallback code (`OMOP_<table>//<column>:<concept_id>`, see
 [How codes are built](../reference/codes.md)), so a partial vocabulary loses names, not events. Missing vocabulary
@@ -48,7 +49,8 @@ tables are listed in `dataset.json` as `missing_vocabulary_tables`.
 
 ### OMOP data without vocabulary tables
 
-Some releases ship only the clinical tables. Take `CONCEPT.csv` and `CONCEPT_RELATIONSHIP.csv` from an
+Some releases ship only the clinical tables. Take `CONCEPT.csv`, `CONCEPT_RELATIONSHIP.csv` and
+`CONCEPT_ANCESTOR.csv` from an
 [OHDSI Athena](https://athena.ohdsi.org) download instead (Athena's
 [vocabulary download](https://ohdsi.github.io/TheBookOfOhdsi/StandardizedVocabularies.html#accessVocabularies)
 is free after registration; some vocabularies, such as CPT4, need a license). Athena's files are tab-separated and
@@ -60,7 +62,7 @@ import polars as pl
 ATHENA_DIR = "/path/to/athena"
 OMOP_DIR = "/path/to/omop"
 
-for name in ("concept", "concept_relationship"):
+for name in ("concept", "concept_relationship", "concept_ancestor"):
     (
         pl.scan_csv(
             f"{ATHENA_DIR}/{name.upper()}.csv",
@@ -69,7 +71,9 @@ for name in ("concept", "concept_relationship"):
             infer_schema_length=0,
         )
         .with_columns(
-            pl.col("valid_start_date", "valid_end_date").str.to_date("%Y%m%d")
+            pl.col(c).str.to_date("%Y%m%d")
+            for c in ("valid_start_date", "valid_end_date")
+            if name != "concept_ancestor"
         )
         .sink_parquet(f"{OMOP_DIR}/{name}.parquet")
     )

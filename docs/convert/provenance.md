@@ -34,7 +34,7 @@ beyond what the OMOP_MEDS version implies:
     the default (`tables_to_ignore_added`, `tables_to_ignore_removed`);
 - the input's tables by name: `tables_converted` (those with a pre-MEDS config that the spec reads),
     `tables_present_not_converted` (those the spec does not read), `missing_vocabulary_tables`
-    (without `concept_relationship`, codes have no "Maps to" parents);
+    (without `concept_relationship`, codes have no "Maps to" parents, without `concept_ancestor` no ancestors);
 - the source release, from [`cdm_source`](https://ohdsi.github.io/CommonDataModel/cdm54.html#cdm_source):
     `cdm_source_name`, `cdm_source_abbreviation`, `cdm_holder`, `source_release_date`, `cdm_release_date`,
     `cdm_version`, `cdm_release_identifier` (CDM 5.5) and `vocabulary_version` (else from the `vocabulary` table).
@@ -80,7 +80,9 @@ beyond what the OMOP_MEDS version implies:
     event of a visit got from its start event).
 
 Paths and row counts are not recorded, nor are empty values other than options (e.g. no `tables_to_ignore_added`
-when the default list is used, no `cdm_metadata` without a `metadata` table). suMEDS adds a `sumeds_enrichment` block (see
+when the default list is used, no `cdm_metadata` without a `metadata` table). suMEDS adds a `sumeds_enrichment` block:
+its `status` (`complete`, `partial` when the ontology packs could not be read, or `failed`), the `sources` it applied,
+and for an unfinished enrichment the `retry` command (see
 [Was a build enriched?](code-metadata.md#was-a-build-enriched)).
 
 ??? example "`dataset.json` of the checked-in demo sample (versions and lists shortened)"
@@ -131,7 +133,8 @@ when the default list is used, no `cdm_metadata` without a `metadata` table). su
           "visit_occurrence"
         ],
         "missing_vocabulary_tables": [
-          "concept_relationship"
+          "concept_relationship",
+          "concept_ancestor"
         ],
         "spec_name": "OMOP",
         "spec_distribution": "OMOP-MEDS",
