@@ -177,6 +177,13 @@ PRE_MEDS_DEFAULTS: dict[str, Any] = {
     # Oncology episodes (CDM 5.4+) as `EPISODE//...//start|end` events. Abstracted after the fact: boundaries and
     # numbers can depend on later data.
     "episode": False,
+    # Condition, drug and dose eras as `CONDITION_ERA//...`, `DRUG_ERA//...` and `DOSE_ERA//...` start and end events:
+    # spans derived from the condition_occurrence and drug_exposure rows, which are converted anyway. Off because they
+    # leak: an era ends only when nothing recurred within its persistence window (30 days), and `billing_leak_guard`
+    # cannot move an era's start, which has no visit and no type concept (#154).
+    "condition_era": False,
+    "drug_era": False,
+    "dose_era": False,
     # Write the note text next to the MEDS data, as `notes/<split>/<shard>.parquet`: one row per note event of the
     # data shard of the same name (subject_id, time, link_id, code, note_title, note_text), so a subject's notes are
     # in the split of their events. Off: the text is not even kept in the pre-MEDS note table (unless a site spec

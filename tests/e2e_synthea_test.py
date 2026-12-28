@@ -164,7 +164,7 @@ def test_e2e_synthea(tmp_path: Path, omop_version: str):
             cohort,
             raw_input_dir,
             "dataset_version=5.4",
-            "overrides=['etl_metadata.dataset_name=SYNTHEA27NJ']",
+            "overrides=['etl_metadata.dataset_name=SYNTHEA27NJ','++stage_cfg.condition_era=true']",
             env={"OMOP_VERSION": omop_version},
             timeout=E2E_TIMEOUT_S,
         )

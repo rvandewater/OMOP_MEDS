@@ -28,7 +28,7 @@ meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMO
 | should keep your local (source) codes instead of standard ones                   | [Standard or source concepts](concepts.md)                        |
 | has dates without times, or times filled with midnight                           | [Date-only and midnight times](times.md)                          |
 | has clinical notes                                                               | [Notes and leakage-safe note times](notes.md)                     |
-| has payer periods, NLP-extracted note terms or oncology episodes                 | [Payer periods, NLP terms and episodes](optional-tables.md)       |
+| has payer periods, NLP-extracted note terms or oncology episodes                 | [Payer periods, NLP terms, episodes and eras](optional-tables.md) |
 | has ICU stays, transfers or care sites                                           | [Visits, visit_detail and care sites](visits.md)                  |
 | has text lab results, drug routes, observation qualifiers or procedure modifiers | [Lab results, drug details, qualifiers and modifiers](values.md)  |
 | has billing or claim records, or discharge diagnoses                             | [Record type, condition status and billing times](record-type.md) |

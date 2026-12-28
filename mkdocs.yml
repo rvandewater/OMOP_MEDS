@@ -24,7 +24,7 @@ nav:
       - Standard or source concepts: convert/concepts.md
       - Date-only and midnight times: convert/times.md
       - Notes and leakage-safe note times: convert/notes.md
-      - Payer periods, NLP terms and episodes: convert/optional-tables.md
+      - Payer periods, NLP terms, episodes and eras: convert/optional-tables.md
       - Visits, visit_detail and care sites: convert/visits.md
       - Lab results, drug details, qualifiers and modifiers: convert/values.md
       - Record type, condition status and billing times: convert/record-type.md

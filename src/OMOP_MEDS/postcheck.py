@@ -79,8 +79,8 @@ TIMING_CLASSES = (
     "after_end_1d",
     "no_visit_end",
 )
-#: Era tables whose events carry a count (`dose_era` carries its constant dose).
-ERA_TABLES = ("condition_era", "drug_era")
+#: The era tables. `with_count` counts the numeric values, for `dose_era` its constant dose.
+ERA_TABLES = ("condition_era", "drug_era", "dose_era")
 #: The event column a site spec puts the source of its custom visit times in (`<x>_start_datetime_source`, ...).
 TIME_SOURCE = "time_source"
 #: Event-per-subject buckets: [2**k, 2**(k+1)).
@@ -1298,17 +1298,16 @@ def report(
     for k, v in c["eras"].items():
         prefix, suffix, what = _unkey(k)
         eras[f"{prefix}//{suffix}"][what] = v
-    counted_starts = {
-        k: r.get("with_count", 0) for k, r in eras.items() if k.endswith("//start")
-    }
     checks.append(
         _check(
             "era_values",
-            "Era starts do not carry what is known only at the era's end",
-            "warn" if any(counted_starts.values()) else ("pass" if eras else "skipped"),
-            "An era's occurrence or exposure count (numeric_value) is known only when the era ends, and an era is "
-            "known to have ended only after its persistence window (30 days in the OHDSI build) has passed without "
-            "a new occurrence. Exclude era events, or their values, from features at times inside the era.",
+            "The build holds no era events, which tell what happens after them",
+            "warn" if eras else "pass",
+            "An era ends only when nothing recurred within its persistence window (30 days in the OHDSI build), so an "
+            "`//end` tells a model about the days after it, and an era's count (numeric_value) is known only at its "
+            "end. An era's start stands at the first row's time, also where billing_leak_guard moved that row to the "
+            "end of its visit. Do not use era events as model inputs; the condition_era, drug_era and dose_era "
+            "options are off by default (#154).",
             **{
                 k: {
                     "events": S(r.get("events", 0)),

@@ -347,7 +347,10 @@ def test_without_the_guard_rows_inside_the_stay_are_only_reported(tmp_path: Path
     assert timing[f"condition_occurrence / {BILLING}"]["share_during"] == 1.0
 
 
-def test_era_starts_with_counts_are_flagged(tmp_path: Path):
+def test_a_build_with_eras_is_flagged(tmp_path: Path):
+    """Eras leak with and without a count (#154), a build without them passes."""
+    clean = postcheck(write_dataset(tmp_path / "clean", clean_events()), exact=True)
+    assert statuses(clean)["era_values"] == "pass"
     events = [
         *clean_events(),
         ev(
@@ -355,7 +358,6 @@ def test_era_starts_with_counts_are_flagged(tmp_path: Path):
             d(2020, 3, 1, 23, 59, 59),
             "CONDITION_ERA//SNOMED//1//start",
             "condition_era",
-            numeric_value=3.0,
         ),
         ev(
             2,
@@ -365,7 +367,7 @@ def test_era_starts_with_counts_are_flagged(tmp_path: Path):
             numeric_value=3.0,
         ),
     ]
-    rep = postcheck(write_dataset(tmp_path, events), exact=True)
+    rep = postcheck(write_dataset(tmp_path / "eras", events), exact=True)
     assert statuses(rep)["era_values"] == "warn"
 
 

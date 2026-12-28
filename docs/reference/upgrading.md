@@ -4,6 +4,23 @@ What changes when you upgrade, release by release, and what to do about it. A da
 comparable to one built by another: rebuild both arms of a comparison with the same version
 (`metadata/dataset.json` records it, see [Provenance](../convert/provenance.md)).
 
+## Upgrading to the next release
+
+### Event counts
+
+- **Eras are off by default** ([#154](https://github.com/rvandewater/OMOP_MEDS/issues/154)): `condition_era`,
+    `drug_era` and `dose_era` are converted only with the option of the same name
+    (`'++stage_cfg.drug_era=true'`), so a default build has no `CONDITION_ERA//`, `DRUG_ERA//` and `DOSE_ERA//`
+    events. An era's end tells that nothing recurred in the 30 days after it, and its start gets past
+    `billing_leak_guard` (see [Eras](../convert/optional-tables.md#condition_era-drug_era-dose_era-eras)). For a build
+    of 0.7 or 0.8, drop these codes from the input of your models and fit them again. Codes of 0.6 have no era prefix:
+    build those again. A run with `reference_dataset` of an earlier build keeps the eras on.
+
+### Configuration and commands
+
+- **The post-check warns about eras**: `era_values` now warns when a build holds era events, not only when era starts
+    carry a count.
+
 ## Upgrading to 0.8.0
 
 ### Event counts

@@ -51,6 +51,9 @@ RUN_OPTIONS = (
     "reference_dataset",
     "reference_strict",
 )
+#: Options of tables that OMOP_MEDS up to 0.8 always converted, without an option to record: a reference without them
+#: was built with them on.
+ONCE_ALWAYS_ON = ("condition_era", "drug_era", "dose_era")
 #: The recorded fields a run compares with the reference's (`check_reference`): a mismatch is a warning, or an
 #: error with `reference_strict`.
 CHECKED_FIELDS = ("vocabulary_version", "config_sha256", "omop_meds_version")
@@ -141,7 +144,8 @@ def recorded_options(
     record: Mapping[str, Any], defaults: Mapping[str, Any]
 ) -> dict[str, Any]:
     """The options a build recorded (`omop_meds` of its `dataset.json`), but the run's own (`RUN_OPTIONS`), with
-    `tables_to_ignore` rebuilt from the recorded difference to the default.
+    `tables_to_ignore` rebuilt from the recorded difference to the default, and the tables on that its version
+    converted without an option (`ONCE_ALWAYS_ON`).
 
     Examples:
         >>> defaults = {"prefer_source": False, "limit_subjects": 0, "tables_to_ignore": ["cost", "location"],
@@ -149,12 +153,20 @@ def recorded_options(
         >>> recorded_options({"prefer_source": True, "limit_subjects": 5, "tables_to_ignore_added": ["note"],
         ...                   "tables_to_ignore_removed": ["cost"]}, defaults)
         {'prefer_source': True, 'tables_to_ignore': ['location', 'note']}
+
+        A build of 0.8, which always converted the eras, and one of a later version:
+
+        >>> recorded_options({"prefer_source": True}, {"prefer_source": False, "drug_era": False})
+        {'prefer_source': True, 'drug_era': True}
+        >>> recorded_options({"drug_era": False}, {"prefer_source": False, "drug_era": False})
+        {'drug_era': False}
     """
     options = {
         k: record[k]
         for k in defaults
         if k in record and k not in RUN_OPTIONS and not k.startswith("pre_meds_")
     }
+    options |= {k: True for k in ONCE_ALWAYS_ON if k in defaults and k not in record}
     if "tables_to_ignore" in defaults:
         ignored = set(defaults["tables_to_ignore"]) - set(
             record.get("tables_to_ignore_removed") or []
