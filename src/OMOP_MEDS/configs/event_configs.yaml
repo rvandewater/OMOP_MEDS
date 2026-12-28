@@ -254,7 +254,8 @@ device_exposure:
 # Eras (dose_era, drug_era, condition_era) are spans the CDM derives by collapsing the drug exposures or condition
 # occurrences of one concept, not new clinical facts. They use the same concepts as those rows, so without the
 # DOSE_ERA, DRUG_ERA and CONDITION_ERA prefixes an era start or end would have the code of a drug exposure or a
-# diagnosis (e.g. SNOMED//44054006//start) and count as one.
+# diagnosis (e.g. SNOMED//44054006//start) and count as one. Converted only when the omop_pre_meds option of the same
+# name is on: they are off by default because an era that ended says that nothing recurred in the 30 days after it.
 dose_era:
   dose_era:
     code: f"DOSE_ERA//{$preferred_vocabulary_name ?? 'UNK'}//{$preferred_concept_name ?? 'UNK'}//start"
@@ -377,7 +378,7 @@ visit_detail:
     visit_detail_id: $visit_detail_id
 
 # The tables below are converted only when their omop_pre_meds option is on (payer_plan_period, note_nlp, episode;
-# all off by default). A table that is off is written without rows and gives no events.
+# all off by default, like the eras above). A table that is off is written without rows and gives no events.
 #
 # Health plan enrolment. A payer without a concept falls back to its source value, as `PAYER//payer_source_value//<text>`.
 # Enrolment can be recorded retroactively (backdated eligibility), so a period may enter the data after its start

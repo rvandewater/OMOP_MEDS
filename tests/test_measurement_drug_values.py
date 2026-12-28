@@ -133,6 +133,7 @@ def events(tmp_path_factory) -> pl.DataFrame:
         tmp / "out",
         tmp / "raw",
         "skip_stages=[sumeds_enrich]",
+        "overrides=['++stage_cfg.condition_era=true','++stage_cfg.drug_era=true']",
         env={"OMOP_VERSION": "5.4"},
     )
     return read_events(tmp / "out")

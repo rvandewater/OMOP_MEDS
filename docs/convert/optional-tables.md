@@ -1,16 +1,19 @@
-# Payer periods, NLP terms and episodes
+# Payer periods, NLP terms, episodes and eras
 
-Three CDM tables are converted only when you turn them on, one `omop_pre_meds` option each. All are off by default,
+Six CDM tables are converted only when you turn them on, one `omop_pre_meds` option each. All are off by default,
 each for its own reason, given in its section: payer periods and episodes can be recorded after the dates they carry
-(a temporal-leakage risk), and NLP terms depend on the NLP system that produced them and repeat what the coded tables
-already hold. Weigh these for your task before turning a table on. With all three off, these tables give no events,
-as in builds before 0.7.0.
+(a temporal-leakage risk), NLP terms depend on the NLP system that produced them and repeat what the coded tables
+already hold, and the three era tables tell a model what happens in the 30 days after them. Weigh these for your task
+before turning a table on.
 
-| Option              | Table                                                                                       | CDM           | MEDS events                                                   |
-| ------------------- | ------------------------------------------------------------------------------------------- | ------------- | ------------------------------------------------------------- |
-| `payer_plan_period` | [`payer_plan_period`](https://ohdsi.github.io/CommonDataModel/cdm54.html#payer_plan_period) | 5.3, 5.4, 5.5 | `PAYER//<vocabulary_id>//<concept_code>//start`, `...//end`   |
-| `note_nlp`          | [`note_nlp`](https://ohdsi.github.io/CommonDataModel/cdm54.html#note_nlp)                   | 5.3, 5.4, 5.5 | `NOTE_NLP//<vocabulary_id>//<concept_code>`                   |
-| `episode`           | [`episode`](https://ohdsi.github.io/CommonDataModel/cdm54.html#episode)                     | 5.4, 5.5      | `EPISODE//<vocabulary_id>//<concept_code>//start`, `...//end` |
+| Option              | Table                                                                                       | CDM           | MEDS events                                                         |
+| ------------------- | ------------------------------------------------------------------------------------------- | ------------- | ------------------------------------------------------------------- |
+| `payer_plan_period` | [`payer_plan_period`](https://ohdsi.github.io/CommonDataModel/cdm54.html#payer_plan_period) | 5.3, 5.4, 5.5 | `PAYER//<vocabulary_id>//<concept_code>//start`, `...//end`         |
+| `note_nlp`          | [`note_nlp`](https://ohdsi.github.io/CommonDataModel/cdm54.html#note_nlp)                   | 5.3, 5.4, 5.5 | `NOTE_NLP//<vocabulary_id>//<concept_code>`                         |
+| `episode`           | [`episode`](https://ohdsi.github.io/CommonDataModel/cdm54.html#episode)                     | 5.4, 5.5      | `EPISODE//<vocabulary_id>//<concept_code>//start`, `...//end`       |
+| `condition_era`     | [`condition_era`](https://ohdsi.github.io/CommonDataModel/cdm54.html#condition_era)         | 5.3, 5.4, 5.5 | `CONDITION_ERA//<vocabulary_id>//<concept_code>//start`, `...//end` |
+| `drug_era`          | [`drug_era`](https://ohdsi.github.io/CommonDataModel/cdm54.html#drug_era)                   | 5.3, 5.4, 5.5 | `DRUG_ERA//<vocabulary_id>//<concept_code>//start`, `...//end`      |
+| `dose_era`          | [`dose_era`](https://ohdsi.github.io/CommonDataModel/cdm54.html#dose_era)                   | 5.3, 5.4, 5.5 | `DOSE_ERA//<vocabulary_id>//<concept_code>//start`, `...//end`      |
 
 ```bash
 meds-extract-run spec=OMOP output_dir=$MEDS_DIR do_download=false input_dir=$OMOP_DIR \
@@ -102,3 +105,28 @@ disease), else `episode_source_concept_id`. Both events carry:
 
 `episode_event` (which events belong to an episode) and `episode_parent_id` are not converted. CDM 5.3 has no
 `episode` table: with `episode=true`, a 5.3 input still converts, without episode events.
+
+## `condition_era`, `drug_era`, `dose_era`: eras
+
+An [era](https://ohdsi.github.io/CommonDataModel/cdm54.html#condition_era) joins the rows of one condition, drug or
+drug dose with at most 30 days between them into one span. It adds no clinical fact: the rows it is made from are in
+`condition_occurrence` and `drug_exposure`, which are converted anyway. Each era gives a `//start` and an `//end`
+event, both at 23:59:59 of their date; [Era prefixes](../reference/codes.md#era-prefixes-condition_era-drug_era-dose_era)
+describes the codes. The end carries the count of rows (`numeric_value`), and a dose era its dose and unit at both
+ends.
+
+!!! warning "Do not use era events as model inputs"
+
+    - **The end tells the future.** An era ends on a date only when the same drug or condition did not come back in
+        the 30 days after it. At a discharge, the ends that are there, or missing, give away part of the answer to
+        "readmission within 30 days".
+    - **The start gets past `billing_leak_guard`.** The guard moves a billing diagnosis to the end of its visit, as it
+        is assigned at or after discharge. The era made from it has no visit and no record type, so its start stays on
+        the first day of the visit, where a model sees the discharge diagnosis.
+
+    Turn an era table on to describe a cohort or to define labels. The [post-check](postcheck.md) warns
+    (`era_values`) when a build holds era events. To leave them out of a model's input, drop the codes that match
+    `^(CONDITION|DRUG|DOSE)_ERA//`.
+
+Up to 0.8.0 the three tables were always converted. A build against such a
+[reference](index.md#rebuild-with-the-settings-of-a-build) keeps them on, so that it has the reference's events.

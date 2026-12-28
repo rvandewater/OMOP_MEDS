@@ -121,7 +121,14 @@ PROCEDURE_END_COLUMNS = {
 }
 #: Tables converted only when the `omop_pre_meds` option of the same name is on (all off by default). The spec reads
 #: them, so a table that is off, or that the input's CDM version lacks (episode before 5.4), is written without rows.
-OPTIONAL_TABLES = ("payer_plan_period", "note_nlp", "episode")
+OPTIONAL_TABLES = (
+    "payer_plan_period",
+    "note_nlp",
+    "episode",
+    "condition_era",
+    "drug_era",
+    "dose_era",
+)
 #: The directory, in the pre-MEDS output, of the source values `source_value_fallback` may use, one file per table.
 SOURCE_VALUES_DIR = ".source_values"
 #: The note's text: the bulk of a note table and its most identifying column. No event of the packaged spec reads
@@ -161,7 +168,7 @@ def optional_tables_off(options: Mapping, omop_version: str) -> set[str]:
 
     Examples:
         >>> sorted(optional_tables_off({"note_nlp": True, "episode": True}, "5.3"))
-        ['episode', 'payer_plan_period']
+        ['condition_era', 'dose_era', 'drug_era', 'episode', 'payer_plan_period']
         >>> optional_tables_off({t: True for t in OPTIONAL_TABLES}, "5.4")
         set()
     """

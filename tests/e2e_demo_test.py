@@ -296,7 +296,7 @@ def test_local_e2e_demo_codes_get_their_ancestors_from_the_source_vocabulary(
     run_omop(
         out,
         raw,
-        "overrides=['++stage_cfg.offline=true']",
+        "overrides=['++stage_cfg.offline=true','++stage_cfg.drug_era=true']",
         env={"XDG_CACHE_HOME": str(tmp_path / "empty_cache")},
     )
 

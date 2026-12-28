@@ -21,8 +21,6 @@ TABLES = {
     "observation": ("O", "#0891b2", False),
     "specimen": ("S", "#db2777", False),
     "note": ("N", "#4f46e5", False),
-    "condition_era": ("CE", "#dc2626", True),
-    "drug_era": ("DE", "#9333ea", True),
     "observation_period": ("OP", "#0d9488", False),
     "death": ("†", "#111827", False),
 }
@@ -84,22 +82,6 @@ EVENTS = [
         "r",
     ),
     (
-        "condition_era",
-        "2023-03-02 23:59:59",
-        "CONDITION_ERA//SNOMED//233604007//start",
-        "",
-        "r",
-    ),
-    (
-        "condition_era",
-        "2023-03-05 23:59:59",
-        "CONDITION_ERA//SNOMED//233604007//end",
-        "",
-        "r",
-    ),
-    ("drug_era", "2023-03-02 23:59:59", "DRUG_ERA//RxNorm//2193//start", "", "r"),
-    ("drug_era", "2023-03-05 23:59:59", "DRUG_ERA//RxNorm//2193//end", "", "r"),
-    (
         "observation_period",
         "2023-03-02 00:00",
         "Type Concept//OMOP4976890//start",
@@ -137,7 +119,7 @@ def x_of(time: str) -> float:
 def badge(
     x: float, y: float, table: str, ghost: bool = False, palette: dict | None = None
 ) -> str:
-    """A circle with the table's letters (from ``palette``, else ``TABLES``); hollow for eras, dashed for a time an
+    """A circle with the table's letters (from ``palette``, else ``TABLES``); hollow for derived tables, dashed for a time an
     event was moved from."""
     letters, colour, hollow = (palette or TABLES)[table]
     fill, ink = ("#fff", colour) if hollow or ghost else (colour, "#fff")

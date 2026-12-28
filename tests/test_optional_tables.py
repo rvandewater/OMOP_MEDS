@@ -1,8 +1,9 @@
-"""payer_plan_period, note_nlp and episode: converted only when their `omop_pre_meds` option is on.
+"""payer_plan_period, note_nlp, episode and the eras: converted only when their `omop_pre_meds` option is on.
 
 Off (the default), each is written without rows and gives no events. On, payer periods become `PAYER//...` start and
 end events, NLP-extracted note concepts `NOTE_NLP//...` events at their note's time, and episodes (CDM 5.4+)
-`EPISODE//...` start and end events with their object as `episode_object`.
+`EPISODE//...` start and end events with their object as `episode_object`, and condition, drug and dose eras
+`CONDITION_ERA//...`, `DRUG_ERA//...` and `DOSE_ERA//...` start and end events (#154: off because they leak).
 """
 
 import json
@@ -30,6 +31,12 @@ CONCEPTS = [
     (FOLFOX, "FOLFOX", "Regimen", "HemOnc", "Regimen", "35100"),
 ]
 SNIPPET = "synthetic snippet text"
+#: The era tables and their concept columns.
+ERAS = {
+    "condition_era": "condition_concept_id",
+    "drug_era": "drug_concept_id",
+    "dose_era": "drug_concept_id",
+}
 ON = [f"'++stage_cfg.{table}=true'" for table in OPTIONAL_TABLES]
 
 
@@ -45,7 +52,8 @@ def _write(raw: Path, version: str, table: str, rows: list[dict]) -> None:
 
 
 def _stage(version: str, raw: Path) -> Path:
-    """The demo resources of `version`, with payer periods, NLP terms of two notes and (5.4+) an episode."""
+    """The demo resources of `version`, with payer periods, NLP terms of two notes, an era of each kind and (5.4+)
+    an episode."""
     stage_demo_as(version, raw)
     concepts = pl.read_csv(raw / "concept.csv", infer_schema=False)
     extra = pl.DataFrame(
@@ -137,6 +145,21 @@ def _stage(version: str, raw: Path) -> Path:
             },
         ],
     )
+    for table, concept_col in ERAS.items():
+        _write(
+            raw,
+            version,
+            table,
+            [
+                {
+                    f"{table}_id": "1",
+                    "person_id": person,
+                    concept_col: str(HEADACHE),
+                    f"{table}_start_date": "2020-03-01",
+                    f"{table}_end_date": "2020-03-09",
+                }
+            ],
+        )
     if "episode" in CDM[version]:
         _write(
             raw,
@@ -318,6 +341,18 @@ def test_episodes_start_and_end_with_their_object(runs):
             "HemOnc//35100",
         ),
     ]
+
+
+@pytest.mark.parametrize("table", ERAS)
+def test_eras_start_and_end_under_their_prefix(runs, table):
+    _, person, on, off = runs
+    eras = on.filter(pl.col("table_name") == table).sort("time")
+    code = f"{table.upper()}//SNOMED//25064002"
+    assert eras.select("subject_id", "code", "time").rows() == [
+        (person, f"{code}//start", datetime(2020, 3, 1, 23, 59, 59)),
+        (person, f"{code}//end", datetime(2020, 3, 9, 23, 59, 59)),
+    ]
+    assert not off["code"].str.contains("_ERA//").any()
 
 
 def test_episode_of_a_5_3_input_is_written_without_rows_like_5_4s(

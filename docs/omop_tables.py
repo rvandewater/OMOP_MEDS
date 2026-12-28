@@ -121,13 +121,22 @@ COMMON_FIELDS = {"code", "time", "subject_id", "source_block", "visit_occurrence
 # Badges of event tables that have no lane in the timeline.
 BADGES = {
     **TABLES,
+    "condition_era": ("CE", "#dc2626", True),
+    "drug_era": ("DE", "#9333ea", True),
     "dose_era": ("DO", "#9333ea", True),
     "payer_plan_period": ("PP", "#5b8a1e", False),
     "note_nlp": ("NL", "#4f46e5", True),
     "episode": ("EP", "#be123c", False),
 }
 # Tables converted only when their omop_pre_meds option is on (pre_meds.OPTIONAL_TABLES): noted on the map.
-OPTIONAL = {"payer_plan_period", "note_nlp", "episode"}
+OPTIONAL = {
+    "payer_plan_period",
+    "note_nlp",
+    "episode",
+    "condition_era",
+    "drug_era",
+    "dose_era",
+}
 METADATA = "#475569"
 NAMES = {"cdm_source": "CDM_source", "note_nlp": "Note_NLP"}
 

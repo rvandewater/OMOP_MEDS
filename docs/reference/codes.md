@@ -58,8 +58,9 @@ one.
 ## Era prefixes: `CONDITION_ERA//`, `DRUG_ERA//`, `DOSE_ERA//`
 
 The [eras](https://ohdsi.github.io/CommonDataModel/cdm54.html#condition_era) are spans the CDM derives by collapsing
-the condition occurrences or drug exposures of one concept with a persistence window, not new clinical facts. They
-use the same concepts as those rows, so their codes carry the era's table as a prefix:
+the condition occurrences or drug exposures of one concept with a persistence window, not new clinical facts. They are
+converted only with the options `condition_era`, `drug_era` and `dose_era`, off by default because
+[they leak](../convert/optional-tables.md#condition_era-drug_era-dose_era-eras). They use the same concepts as those rows, so their codes carry the era's table as a prefix:
 
 | Table                  | Concept         | MEDS codes                                                       |
 | ---------------------- | --------------- | ---------------------------------------------------------------- |
