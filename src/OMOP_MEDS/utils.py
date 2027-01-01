@@ -388,8 +388,17 @@ def code_concept_links(pre_MEDS_dir: Path, event_cfg) -> pl.DataFrame:
             continue
         if not hasattr(events, "items"):
             continue
-        fp = pre_MEDS_dir / f"{table}.parquet"
-        if not fp.exists():
+        # A table written in several batches is a directory of parts named `<table>`; older versions named it
+        # `<table>.parquet/` (see `migrate_legacy_batched_outputs` in `pre_meds.py`).
+        fp = next(
+            (
+                p
+                for p in (pre_MEDS_dir / f"{table}.parquet", pre_MEDS_dir / table)
+                if p.exists()
+            ),
+            None,
+        )
+        if fp is None:
             continue
         df = pl.scan_parquet(fp / "*.parquet" if fp.is_dir() else fp)
         columns = set(df.collect_schema().names())

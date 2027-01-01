@@ -204,6 +204,40 @@ def test_code_lookup_resolves_concept_source_value_and_id(tmp_path: Path):
     ]
 
 
+@pytest.mark.parametrize("name", ["measurement.parquet", "measurement", "legacy"])
+def test_codes_of_batched_tables_are_linked(tmp_path: Path, name: str) -> None:
+    """A table is linked as one file, as a directory of parts `<table>/`, and as the older `<table>.parquet/`."""
+    parts = [
+        pl.DataFrame(
+            {
+                "preferred_vocabulary_name": ["LOINC"],
+                "preferred_concept_name": [code],
+                "preferred_concept_id": [concept_id],
+            }
+        )
+        for code, concept_id in (("718-7", 3000963), ("2160-0", 3016723))
+    ]
+    if name == "measurement.parquet":
+        pl.concat(parts).write_parquet(tmp_path / name)
+    else:
+        folder = tmp_path / ("measurement.parquet" if name == "legacy" else name)
+        folder.mkdir()
+        for i, part in enumerate(parts):
+            part.write_parquet(folder / f"{i}.parquet")
+    spec = {
+        "measurement": {
+            "measurement": {
+                "code": 'f"{$preferred_vocabulary_name}//{$preferred_concept_name}"',
+                "time": "$measurement_datetime",
+            }
+        }
+    }
+    assert sorted(code_concept_links(tmp_path, spec).rows()) == [
+        ("LOINC//2160-0", 3016723),
+        ("LOINC//718-7", 3000963),
+    ]
+
+
 def _stage_categorical_values_and_units(raw: Path) -> None:
     """Adds synthetic concepts, measurements and one categorical observation to staged demo resources."""
     concepts = pl.read_csv(raw / "concept.csv", infer_schema=False)
